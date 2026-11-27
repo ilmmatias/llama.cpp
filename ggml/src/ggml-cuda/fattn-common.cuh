@@ -1938,6 +1938,9 @@ void launch_fattn(
     GGML_ASSERT(block_dim.x % warp_size == 0);
 
     const int64_t step = staged ? staging_rows : n_kv_cols;
+    if (staged && ggml_cuda_qsa_kv_is_paged(K) && ggml_cuda_qsa_kv_is_paged(V)) {
+        ggml_cuda_qsa_kv_ensure_paired(ctx, K, V);
+    }
     for (int64_t start = 0; start < n_kv_cols; start += step) {
         const int64_t rows = staged ? std::min(step, K->ne[1] - start) : n_kv;
 

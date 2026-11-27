@@ -46,3 +46,5 @@ void ggml_cuda_qsa_kv_sync_rows(
 
 void ggml_cuda_qsa_kv_invalidate(ggml_backend_cuda_context & ctx, const ggml_tensor * tensor);
 bool ggml_cuda_qsa_kv_get_view(const ggml_tensor * tensor, ggml_cuda_qsa_kv_view & view);
+void ggml_cuda_qsa_kv_ensure_paired(
+        ggml_backend_cuda_context & ctx, const ggml_tensor * K, const ggml_tensor * V);
