@@ -6980,7 +6980,6 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
                    enum ggml_type src1_q_type, const int32_t * row_map, int64_t cne1,
                    float * dst_data, size_t dst_nb1, size_t dst_nb2,
                    int64_t col_start, int64_t col_end) const override {
-        GGML_UNUSED(repack_in_place);
         if (src1_q_type != PARAM_TYPE) {
             return false;
         }
@@ -6993,17 +6992,24 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
         }
 
         const char * vx = (const char *) expert_data + col_start * src0->nb[1];
+        thread_local std::vector<uint8_t> tl_rep;
         if (!is_repacked) {
             const size_t slice_bytes = (size_t) nc * src0->nb[1];
+            if (!repack_in_place && tl_rep.size() < slice_bytes) {
+                tl_rep.resize(slice_bytes);
+            }
             struct ggml_tensor slice = *src0;
             slice.ne[1] = nc;
             slice.ne[2] = 1;
             slice.ne[3] = 1;
             slice.nb[2] = slice_bytes;
             slice.nb[3] = slice_bytes;
-            slice.data  = const_cast<char *>(vx);
+            slice.data  = repack_in_place ? const_cast<char *>(vx) : (void *) tl_rep.data();
             if (ggml::cpu::repack::repack<BLOC_TYPE, INTER_SIZE, NB_COLS>(&slice, vx, slice_bytes) != 0) {
                 return false;
+            }
+            if (!repack_in_place) {
+                vx = (const char *) tl_rep.data();
             }
         }
 
