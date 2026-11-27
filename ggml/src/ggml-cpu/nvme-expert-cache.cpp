@@ -173,6 +173,7 @@ struct nvme_layer {
     std::vector<std::vector<const void *>> active_ptrs;
     std::vector<std::vector<int8_t>>       active_part_pending; // 1 if io_uring read for [part_idx][expert] is in flight
     std::vector<std::vector<int8_t>>       active_part_repacked; // 1 if [part_idx][expert] was repacked in-place during PP
+    std::vector<int8_t>                    active_part_done; // 1 if part_idx finished executing in current PP layer
     std::vector<int32_t> active_l2_slots;      // pinned L2 slot per expert (-1 if none)
     std::vector<int32_t> active_scratch_slots; // transient scratch slot per expert (-1 if none)
     std::vector<int8_t>  active_admit_l2;      // 1 if active_l2_slots[e] is a newly admitted slot to publish on down end
@@ -462,11 +463,19 @@ struct nvme_expert_cache::impl {
         }
 
         nvme_tensor_info * raw = info.get();
-        raw->part_idx = (int) layer_ptr->parts.size();
         layer_ptr->parts.push_back(raw);
+        // Keep parts in canonical execution order: gate(1) -> up(2) -> gate_up(3) -> down(4)
+        std::sort(layer_ptr->parts.begin(), layer_ptr->parts.end(),
+                [](const nvme_tensor_info * a, const nvme_tensor_info * b) {
+                    return (uint8_t) a->part < (uint8_t) b->part;
+                });
+        for (size_t p = 0; p < layer_ptr->parts.size(); ++p) {
+            layer_ptr->parts[p]->part_idx = (int) p;
+        }
         layer_ptr->active_ptrs.emplace_back((size_t) tensor->ne[2], nullptr);
         layer_ptr->active_part_pending.emplace_back((size_t) tensor->ne[2], 0);
         layer_ptr->active_part_repacked.emplace_back((size_t) tensor->ne[2], 0);
+        layer_ptr->active_part_done.push_back(0);
 
         tensors[tensor] = std::move(info);
     }
@@ -856,10 +865,17 @@ struct nvme_expert_cache::impl {
             for (auto & t : pw_threads) {
                 t.join();
             }
-            stat_repacked_done.store(slot_cursor, std::memory_order_relaxed);
+            uint32_t prewarm_repacked = 0;
+            for (const auto & it : items) {
+                if (layers[it.layer_id]->can_repack_all) {
+                    prewarm_repacked++;
+                }
+            }
+            stat_repacked_done.store(prewarm_repacked, std::memory_order_relaxed);
             const auto t_pw1 = std::chrono::steady_clock::now();
             const double pw_s = std::chrono::duration<double>(t_pw1 - t_pw0).count();
-            fprintf(stderr, "nvme_expert_cache: pre-warmed & AVX-512 repacked %u L2 slots (%.2f GiB) in %.2f s (%.2f GB/s)\n",
+            fprintf(stderr, "nvme_expert_cache: pre-warmed%s %u L2 slots (%.2f GiB) in %.2f s (%.2f GB/s)\n",
+                    prewarm_repacked > 0 ? " & AVX-512 repacked" : "",
                     slot_cursor, (double) l2_pool_bytes / (1024.0 * 1024.0 * 1024.0),
                     pw_s, (double) l2_pool_bytes / 1e9 / std::max(1e-6, pw_s));
         }
@@ -1213,6 +1229,7 @@ struct nvme_expert_cache::impl {
         layer.active = true;
         layer.active_ids = ids;
         layer.active_experts.clear();
+        std::fill(layer.active_part_done.begin(), layer.active_part_done.end(), 0);
 
         const int64_t n_ids = ids->ne[0];
         const int64_t n_tokens = ids->ne[1];
@@ -1636,6 +1653,61 @@ struct nvme_expert_cache::impl {
         }
 
         const int32_t cur_e = active_experts[active_idx];
+        while (layer.active_ptrs[(size_t) p][(size_t) cur_e] == nullptr) {
+#if defined(GGML_USE_IO_URING)
+            if (ring_ready && ring_in_flight >= 192) {
+                while (ring_ready && ring_in_flight >= 192) {
+                    reap_completions(/*block=*/ true);
+                }
+                pp_submit_window(layer, p, active_experts, active_idx, n_active);
+                if (layer.active_ptrs[(size_t) p][(size_t) cur_e] != nullptr) {
+                    break;
+                }
+            }
+            while (ring_ready && ring_in_flight > 0) {
+                reap_completions(/*block=*/ true);
+            }
+#endif
+            // Retry normal window submit once io_uring is drained (covers L2-admitted experts).
+            pp_submit_window(layer, p, active_experts, active_idx, n_active);
+            if (layer.active_ptrs[(size_t) p][(size_t) cur_e] != nullptr) {
+                break;
+            }
+            // All scratch slots are held by other experts; reclaim the furthest future scratch slot.
+            int32_t reclaimed_sc = alloc_scratch_slot();
+            if (reclaimed_sc < 0) {
+                for (int k = n_active - 1; k > active_idx; --k) {
+                    const int32_t ve = active_experts[k];
+                    const int32_t sc = layer.active_scratch_slots[(size_t) ve];
+                    if (sc >= 0) {
+                        layer.active_scratch_slots[(size_t) ve] = -1;
+                        layer.active_ptrs[(size_t) p][(size_t) ve] = nullptr;
+                        layer.active_part_pending[(size_t) p][(size_t) ve] = 0;
+                        reclaimed_sc = sc;
+                        break;
+                    }
+                }
+            }
+            if (reclaimed_sc < 0) {
+                for (int32_t ve = 0; ve < layer.n_expert; ++ve) {
+                    if (ve == cur_e) continue;
+                    const int32_t sc = layer.active_scratch_slots[(size_t) ve];
+                    if (sc >= 0) {
+                        layer.active_scratch_slots[(size_t) ve] = -1;
+                        layer.active_ptrs[(size_t) p][(size_t) ve] = nullptr;
+                        layer.active_part_pending[(size_t) p][(size_t) ve] = 0;
+                        reclaimed_sc = sc;
+                        break;
+                    }
+                }
+            }
+            GGML_ASSERT(reclaimed_sc >= 0 && "nvme_expert_cache: failed to acquire scratch slot in PP");
+            layer.active_scratch_slots[(size_t) cur_e] = reclaimed_sc;
+            stat_l3_misses++;
+            stat_pp_misses++;
+            submit_part_read(layer, p, cur_e, scratch_slots[(size_t) reclaimed_sc].base);
+            flush_ring_submissions();
+        }
         return get_expert(op, cur_e, /*wait=*/ true);
     }
 
@@ -1685,10 +1757,30 @@ struct nvme_expert_cache::impl {
                 std::fill(layer.active_scratch_slots.begin(), layer.active_scratch_slots.end(), -1);
                 std::fill(layer.active_part_pending[(size_t) info.part_idx].begin(),
                           layer.active_part_pending[(size_t) info.part_idx].end(), 0);
-                // Immediately prefetch the next part (e.g. ffn_down_exps) while the CPU/GPU runs
-                // ggml_swiglu_split and quantizes the 8,192 ffn_down input rows (from_float)!
-                if (info.part_idx + 1 < (int) layer.parts.size() && !layer.pp_miss_list.empty()) {
-                    pp_submit_window(layer, info.part_idx + 1, layer.pp_miss_list.data(), 0, (int) layer.pp_miss_list.size());
+                for (int32_t e : layer.pp_miss_list) {
+                    if (layer.active_l2_slots[(size_t) e] < 0) {
+                        layer.active_ptrs[(size_t) info.part_idx][(size_t) e] = nullptr;
+                    }
+                }
+                layer.active_part_done[(size_t) info.part_idx] = 1;
+
+                // Immediately prefetch the next unexecuted part (other non-down part first, e.g. gate -> up,
+                // then down) while the CPU/GPU runs GLU / activation quantization!
+                int next_part_idx = -1;
+                int down_part_idx = -1;
+                for (size_t p = 0; p < layer.parts.size(); ++p) {
+                    if (layer.parts[p]->part == nvme_part::down) {
+                        down_part_idx = (int) p;
+                    } else if (!layer.active_part_done[p]) {
+                        next_part_idx = (int) p;
+                        break;
+                    }
+                }
+                if (next_part_idx < 0) {
+                    next_part_idx = down_part_idx;
+                }
+                if (next_part_idx >= 0 && !layer.pp_miss_list.empty()) {
+                    pp_submit_window(layer, next_part_idx, layer.pp_miss_list.data(), 0, (int) layer.pp_miss_list.size());
                 }
             }
             return;
@@ -1804,6 +1896,7 @@ struct nvme_expert_cache::impl {
             }
         }
         layer.active_experts.clear();
+        std::fill(layer.active_part_done.begin(), layer.active_part_done.end(), 0);
         layer.active = false;
         layer.active_ids = nullptr;
 
