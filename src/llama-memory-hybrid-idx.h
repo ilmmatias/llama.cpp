@@ -207,6 +207,7 @@ private:
     mutable std::map<uint32_t, std::map<llama_seq_id, uint32_t>> qsa_dirty_counts;
     mutable std::map<uint32_t, qsa_slot_state> qsa_slots;
     mutable std::map<uint32_t, qsa_incr_state> qsa_incr;
+    mutable std::array<bool, LLAMA_MAX_SEQ> qsa_seq_has_2d = {};
     mutable qsa_scratch qsa_tmp;
 
 
@@ -290,6 +291,7 @@ public:
             const llama_ubatch & ubatch,
             uint32_t ratio,
             uint32_t n_blocks) const;
+    bool    qsa_has_2d_pos(const llama_ubatch & ubatch) const;
 
     void reset_qsa(uint32_t ratio) const;
 

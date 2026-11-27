@@ -16,6 +16,23 @@
 // llama_memory_hybrid_idx
 //
 
+static bool qsa_ubatch_has_2d_pos(const llama_ubatch & ubatch) {
+    if (!ubatch.is_pos_2d()) {
+        return false;
+    }
+    if (!ubatch.token || ubatch.is_mixed() || ubatch.pos == nullptr) {
+        return true;
+    }
+    const uint32_t n = ubatch.n_tokens;
+    for (uint32_t i = 0; i < n; ++i) {
+        const llama_pos p0 = ubatch.pos[i];
+        if (ubatch.pos[i + n] != p0 || ubatch.pos[i + 2*n] != p0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 llama_memory_hybrid_idx::llama_memory_hybrid_idx(
         const llama_model & model,
                      bool   no_alloc,
@@ -106,7 +123,7 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
             nullptr, filter_idx, nullptr, nullptr, "idx_blk_");
     }()),
     qsa_meta_bufs(no_alloc) {
-    if (offload && unified && model.arch == LLM_ARCH_QWEN4EXP && filter_idx != nullptr && qsa_block_capacity > 0) {
+    if (offload && model.arch == LLM_ARCH_QWEN4EXP && filter_idx != nullptr && qsa_block_capacity > 0) {
         for (uint32_t il = 0; il < model.hparams.n_layer_all; ++il) {
             if (!filter_idx(il)) {
                 continue;
@@ -230,6 +247,7 @@ void llama_memory_hybrid_idx::clear(bool data) {
         }
     }
 
+    qsa_seq_has_2d.fill(false);
     qsa_reset();
 }
 
@@ -288,6 +306,11 @@ bool llama_memory_hybrid_idx::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_po
         }
         mem_idx->seq_rm(seq_id, p0, p1);
         mem_idx_stale_set(seq_id, stale);
+        if (seq_id < 0) {
+            qsa_seq_has_2d.fill(false);
+        } else if (seq_id < LLAMA_MAX_SEQ && mem_idx->seq_pos_max(seq_id) < 0) {
+            qsa_seq_has_2d[seq_id] = false;
+        }
     }
 
     return get_mem_attn()->seq_rm(seq_id, p0, p1);
@@ -306,6 +329,10 @@ void llama_memory_hybrid_idx::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_i
         mem_idx_stale_set(seq_id_dst, 0);
     }
 
+    if (seq_id_src >= 0 && seq_id_src < LLAMA_MAX_SEQ && seq_id_dst >= 0 && seq_id_dst < LLAMA_MAX_SEQ) {
+        qsa_seq_has_2d[seq_id_dst] = qsa_seq_has_2d[seq_id_src];
+    }
+
     qsa_reset();
 }
 
@@ -316,6 +343,12 @@ void llama_memory_hybrid_idx::seq_keep(llama_seq_id seq_id) {
         mem_idx->seq_keep(seq_id);
         // every other sequence loses its cells, so their layouts must rebuild
         mem_idx_stale_set(-1, 0);
+    }
+
+    const bool keep_2d = seq_id >= 0 && seq_id < LLAMA_MAX_SEQ ? qsa_seq_has_2d[seq_id] : false;
+    qsa_seq_has_2d.fill(false);
+    if (seq_id >= 0 && seq_id < LLAMA_MAX_SEQ) {
+        qsa_seq_has_2d[seq_id] = keep_2d;
     }
 
     qsa_reset();
@@ -396,6 +429,24 @@ void llama_memory_hybrid_idx::state_read(llama_io_read_i & io, llama_seq_id seq_
             if (!sinfos_attn.empty()) {
                 mem_idx_stale_set(seq_id, 0);
             }
+            if (seq_id >= 0 && seq_id < LLAMA_MAX_SEQ) {
+                bool has_2d = false;
+                if (hparams_idx.n_pos_per_embd() >= 3) {
+                    const auto & cells = mem_idx->get_cells(seq_id);
+                    const uint32_t sz = mem_idx->get_size();
+                    for (uint32_t j = 0; j < sz; ++j) {
+                        if (!cells.is_empty(j) && cells.seq_has(j, seq_id)) {
+                            const llama_pos p = cells.pos_get(j);
+                            const auto & e = cells.ext_get(j);
+                            if (e.x != p || e.y != p) {
+                                has_2d = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                qsa_seq_has_2d[seq_id] = has_2d;
+            }
         }
 
     } catch (...) {
@@ -423,6 +474,10 @@ void llama_memory_hybrid_idx::state_drop(llama_seq_id seq_id) {
     if (mem_idx) {
         mem_idx->state_clear(seq_id);
         mem_idx_stale_set(seq_id, 0);
+    }
+
+    if (seq_id < LLAMA_MAX_SEQ) {
+        qsa_seq_has_2d[seq_id] = false;
     }
 
     qsa_reset();
@@ -690,6 +745,22 @@ const llama_memory_hybrid_idx::qsa_meta_dev * llama_memory_hybrid_idx_context::g
     return &meta;
 }
 
+bool llama_memory_hybrid_idx_context::qsa_has_2d_pos(const llama_ubatch & ubatch) const {
+    if (qsa_ubatch_has_2d_pos(ubatch)) {
+        return true;
+    }
+    if (mem == nullptr || ubatch.seq_id_unq == nullptr) {
+        return false;
+    }
+    for (uint32_t s = 0; s < ubatch.n_seqs_unq; ++s) {
+        const llama_seq_id sid = ubatch.seq_id_unq[s];
+        if (sid >= 0 && sid < LLAMA_MAX_SEQ && mem->qsa_seq_has_2d[sid]) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool llama_memory_hybrid_idx_context::qsa_meta_can_incremental(
         const llama_ubatch & ubatch,
         uint32_t ratio,
@@ -698,7 +769,7 @@ bool llama_memory_hybrid_idx_context::qsa_meta_can_incremental(
     out_needed = (int64_t) n_blocks;
     const llama_kv_cache_context * idx_ctx = get_idx();
     if (mem == nullptr || idx_ctx == nullptr || mem->get_mem_idx() == nullptr || ubatch.n_seqs_unq != 1 ||
-        !ubatch.seq_id || !ubatch.seq_id[0] || !ubatch.pos || ubatch.is_pos_2d()) {
+        !ubatch.seq_id || !ubatch.seq_id[0] || !ubatch.pos || qsa_has_2d_pos(ubatch)) {
         return false;
     }
     const auto it = mem->qsa_incr.find(ratio);
@@ -765,7 +836,10 @@ bool llama_memory_hybrid_idx_context::can_reuse_qsa_meta(
         return false;
     }
     int64_t needed = (int64_t) n_blocks;
-    qsa_meta_can_incremental(ubatch, ratio, n_blocks, needed);
+    const bool can_incr = qsa_meta_can_incremental(ubatch, ratio, n_blocks, needed);
+    if (can_incr && ubatch.n_tokens <= 8 && meta_cells->ne[1] > 64 && needed <= 16) {
+        return false;
+    }
     return needed <= meta_cells->ne[1];
 }
 
@@ -1001,11 +1075,22 @@ bool llama_memory_hybrid_idx_context::apply() {
 
     if (ctx_idx) {
         res = res & ctx_idx->apply();
-        if (res && mem != nullptr && mem->mem_qsa_blocks != nullptr) {
-            if (!sinfos_kpool.empty()) {
-                mem->qsa_incr_record_apply(sinfos_kpool[i_cur]);
-            } else {
+        if (res && mem != nullptr) {
+            const auto & ub = get_ubatch();
+            if (qsa_ubatch_has_2d_pos(ub)) {
+                for (uint32_t s = 0; s < ub.n_seqs_unq; ++s) {
+                    const llama_seq_id sid = ub.seq_id_unq[s];
+                    if (sid >= 0 && sid < LLAMA_MAX_SEQ) {
+                        mem->qsa_seq_has_2d[sid] = true;
+                    }
+                }
                 mem->qsa_incr_invalidate();
+            } else if (mem->mem_qsa_blocks != nullptr) {
+                if (!sinfos_kpool.empty()) {
+                    mem->qsa_incr_record_apply(sinfos_kpool[i_cur]);
+                } else {
+                    mem->qsa_incr_invalidate();
+                }
             }
         }
     }
@@ -1148,8 +1233,9 @@ void llama_memory_hybrid_idx_context::set_input_qsa(
         GGML_ASSERT(block_key_cells->ne[0] == n_blocks && block_key_cells->ne[1] == n_ns);
     }
     const int64_t n_tps = n_tokens/n_ns;             // tokens per stream
+    const bool has_2d = qsa_has_2d_pos(*ubatch);
     if (blk_bounds != nullptr) {
-        GGML_ASSERT(blk_bias && !ubatch->is_pos_2d());
+        GGML_ASSERT(blk_bias && !has_2d);
         GGML_ASSERT(blk_bounds->type == GGML_TYPE_I32 && blk_bounds->ne[0] == 2 && blk_bounds->ne[1] == n_tps && blk_bounds->ne[2] == n_ns);
     }
     int32_t * dst_cell_blk = cell_blk != nullptr ? (int32_t *) cell_blk->data : nullptr;
@@ -1323,7 +1409,7 @@ void llama_memory_hybrid_idx_context::set_input_qsa(
         ggml_backend_tensor_set(meta_idxs,      inc.gpu_meta_idxs.data(),      0, ggml_nbytes(meta_idxs));
     };
 
-    if (inc.valid && n_ns == 1 && !ubatch->is_pos_2d() && blk_bias && (dst_block_cells != nullptr || use_gpu_meta)) {
+    if (inc.valid && n_ns == 1 && !has_2d && blk_bias && (dst_block_cells != nullptr || use_gpu_meta)) {
         const llama_seq_id seq_of_stream = ubatch->seq_id[0][0];
         const auto & cells = mem_idx->get_cells(seq_of_stream);
         int n_seq_present = 0;
@@ -1529,7 +1615,7 @@ void llama_memory_hybrid_idx_context::set_input_qsa(
         base_blk_bias.resize(n_blocks);
     }
 
-    bool can_cache_incr = n_ns == 1 && !ubatch->is_pos_2d() && blk_bias && dst_block_cells != nullptr;
+    bool can_cache_incr = n_ns == 1 && !has_2d && blk_bias && dst_block_cells != nullptr;
 
     for (int64_t s = 0; s < n_ns; ++s) {
         // ubatch index s*n_tps belongs to this stream; ask which cells array it uses
@@ -1596,6 +1682,9 @@ void llama_memory_hybrid_idx_context::set_input_qsa(
 
         group_cells();
 
+        if (dup && ubatch->is_pos_2d() && seq_of_stream >= 0 && seq_of_stream < LLAMA_MAX_SEQ) {
+            mem->qsa_seq_has_2d[seq_of_stream] = true;
+        }
         // mrope repeats one position across an image, so rank cells instead of using the position
         if (dup && ubatch->is_pos_2d() && one_seq) {
             order.clear();
@@ -1831,6 +1920,9 @@ void llama_memory_hybrid_idx_context::set_input_qsa(
 
     finish_updates(have_fallback, fallback_idx, fallback_cells_ptr, fallback_pos);
     if (use_gpu_meta) {
+        if (meta_base_bias != nullptr && blk_bias) {
+            inc.base_blk_bias.assign(base_blk_bias.begin(), base_blk_bias.begin() + n_blocks);
+        }
         upload_gpu_meta(false);
         inc.gpu_valid    = inc.valid;
         inc.gpu_n_blocks = inc.valid ? n_blocks : 0;

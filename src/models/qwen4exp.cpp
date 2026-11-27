@@ -891,6 +891,7 @@ public:
             res &= cell_blk->ne[1] == n_stream;
         }
         if (blk_bounds != nullptr) {
+            res &= !mctx->qsa_has_2d_pos(params.ubatch);
             res &= bias == nullptr && base_blk_bias != nullptr;
             res &= base_blk_bias->ne[0] == n_blocks;
             res &= blk_bounds->ne[0] == 2;
@@ -1001,7 +1002,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
                 mctx_hyb->get_qsa_block_storage(il)->type == GGML_TYPE_F32 &&
                 idx_dim == 128 && n_idx_h == 4 && n_stream == 1 && n_blocks >= 4096 && n_tps >= 128;
             const bool use_compact_bounds = compact_select && meta_dev != nullptr && n_meta_updates > 0 &&
-                !ubatch.is_pos_2d() && !use_fused_lid;
+                !mctx_hyb->qsa_has_2d_pos(ubatch) && !use_fused_lid;
             if (compact_select && meta_dev != nullptr && n_meta_updates > 0) {
                 qsa->meta_cells     = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, r, n_meta_updates);
                 qsa->meta_cell_bias = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, r, n_meta_updates);
