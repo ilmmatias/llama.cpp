@@ -270,15 +270,15 @@ static __device__ __forceinline__ void load_v_tile_to_smem(
 template <int D, int ncols1, int ncols2, ggml_type TK, ggml_type TV, bool use_sparse, bool use_paged>
 __launch_bounds__(D, 2)
 static __global__ void flash_attn_qsa_hip_prefill(
-        const char * __restrict__ Q_ptr,
-        const char * __restrict__ K_ptr,
-        const char * __restrict__ V_ptr,
-        const char * __restrict__ mask_ptr,
-        const char * __restrict__ sinks_ptr,
-        const int  * __restrict__ KV_max_ptr,
-        const int  * __restrict__ KV_rows_ptr,
-        float      * __restrict__ dst_ptr,
-        float2     * __restrict__ dst_meta_ptr,
+        const float2 * __restrict__ Q_ptr_f2,
+        const char   * __restrict__ K_ptr,
+        const char   * __restrict__ V_ptr,
+        const half   * __restrict__ mask_ptr_h,
+        const float  * __restrict__ sinks_ptr_f,
+        const int    * __restrict__ KV_max_ptr,
+        const int    * __restrict__ KV_rows_ptr,
+        float        * __restrict__ dst_ptr,
+        float2       * __restrict__ dst_meta_ptr,
         const float scale,
         const float max_bias,
         const float m0,
@@ -286,15 +286,25 @@ static __global__ void flash_attn_qsa_hip_prefill(
         const uint32_t n_head_log2,
         const float logit_softcap,
         const int32_t ne00, const uint3 ne01, const int32_t ne02, const int32_t ne03,
-        const int32_t nb01, const int32_t nb02, const int32_t nb03,
+        const int32_t s01,  const int32_t s02,  const int32_t s03,
         const int32_t ne10, const int32_t ne11, const int32_t ne12, const int32_t ne13,
         const int32_t nb11, const int32_t nb12, const int64_t nb13,
         const int32_t nb21, const int32_t nb22, const int64_t nb23,
         const int32_t ne31, const int32_t ne32, const int32_t ne33,
-        const int32_t nb31, const int64_t nb32, const int64_t nb33,
+        const int32_t s31,  const int64_t s32,  const int64_t s33,
+        const fattn_bias_indexed bias,
         ggml_cuda_qsa_kv_view K_cache, ggml_cuda_qsa_kv_view V_cache,
         ggml_cuda_fattn_visibility visibility) {
-    GGML_UNUSED_VARS(KV_rows_ptr, max_bias, m0, m1, n_head_log2, logit_softcap, ne00, ne03, ne10, ne13, ne31);
+    GGML_UNUSED_VARS(KV_rows_ptr, max_bias, m0, m1, n_head_log2, logit_softcap, ne00, ne03, ne10, ne13, ne31, bias);
+    const char * Q_ptr     = (const char *) Q_ptr_f2;
+    const char * mask_ptr  = (const char *) mask_ptr_h;
+    const char * sinks_ptr = (const char *) sinks_ptr_f;
+    const int32_t nb01 = s01 * (int32_t) sizeof(float2);
+    const int32_t nb02 = s02 * (int32_t) sizeof(float2);
+    const int32_t nb03 = s03 * (int32_t) sizeof(float2);
+    const int32_t nb31 = s31 * (int32_t) sizeof(half);
+    const int64_t nb32 = s32 * (int64_t) sizeof(half);
+    const int64_t nb33 = s33 * (int64_t) sizeof(half);
 
     constexpr int WARP  = 32;
     constexpr int NW    = D / 32;
@@ -715,15 +725,15 @@ static __device__ __forceinline__ void decode_load_vec_h2(const char * row_p, in
 template <int D, int ncols2, ggml_type TK, ggml_type TV, bool use_sparse, bool use_paged>
 __launch_bounds__(128, 4)
 static __global__ void flash_attn_qsa_hip_decode(
-        const char * __restrict__ Q_ptr,
-        const char * __restrict__ K_ptr,
-        const char * __restrict__ V_ptr,
-        const char * __restrict__ mask_ptr,
-        const char * __restrict__ sinks_ptr,
-        const int  * __restrict__ KV_max_ptr,
-        const int  * __restrict__ KV_rows_ptr,
-        float      * __restrict__ dst_ptr,
-        float2     * __restrict__ dst_meta_ptr,
+        const float2 * __restrict__ Q_ptr_f2,
+        const char   * __restrict__ K_ptr,
+        const char   * __restrict__ V_ptr,
+        const half   * __restrict__ mask_ptr_h,
+        const float  * __restrict__ sinks_ptr_f,
+        const int    * __restrict__ KV_max_ptr,
+        const int    * __restrict__ KV_rows_ptr,
+        float        * __restrict__ dst_ptr,
+        float2       * __restrict__ dst_meta_ptr,
         const float scale,
         const float max_bias,
         const float m0,
@@ -731,15 +741,25 @@ static __global__ void flash_attn_qsa_hip_decode(
         const uint32_t n_head_log2,
         const float logit_softcap,
         const int32_t ne00, const uint3 ne01, const int32_t ne02, const int32_t ne03,
-        const int32_t nb01, const int32_t nb02, const int32_t nb03,
+        const int32_t s01,  const int32_t s02,  const int32_t s03,
         const int32_t ne10, const int32_t ne11, const int32_t ne12, const int32_t ne13,
         const int32_t nb11, const int32_t nb12, const int64_t nb13,
         const int32_t nb21, const int32_t nb22, const int64_t nb23,
         const int32_t ne31, const int32_t ne32, const int32_t ne33,
-        const int32_t nb31, const int64_t nb32, const int64_t nb33,
+        const int32_t s31,  const int64_t s32,  const int64_t s33,
+        const fattn_bias_indexed bias,
         ggml_cuda_qsa_kv_view K_cache, ggml_cuda_qsa_kv_view V_cache,
         ggml_cuda_fattn_visibility visibility) {
-    GGML_UNUSED_VARS(KV_rows_ptr, max_bias, m0, m1, n_head_log2, logit_softcap, ne00, ne03, ne10, ne13, ne31);
+    GGML_UNUSED_VARS(KV_rows_ptr, max_bias, m0, m1, n_head_log2, logit_softcap, ne00, ne03, ne10, ne13, ne31, bias);
+    const char * Q_ptr     = (const char *) Q_ptr_f2;
+    const char * mask_ptr  = (const char *) mask_ptr_h;
+    const char * sinks_ptr = (const char *) sinks_ptr_f;
+    const int32_t nb01 = s01 * (int32_t) sizeof(float2);
+    const int32_t nb02 = s02 * (int32_t) sizeof(float2);
+    const int32_t nb03 = s03 * (int32_t) sizeof(float2);
+    const int32_t nb31 = s31 * (int32_t) sizeof(half);
+    const int64_t nb32 = s32 * (int64_t) sizeof(half);
+    const int64_t nb33 = s33 * (int64_t) sizeof(half);
 
     constexpr int NW = 4;
     constexpr int E  = D / 32; // 8 (D=256) or 4 (D=128)
@@ -1209,7 +1229,7 @@ bool ggml_cuda_flash_attn_ext_qsa_hip_supported(const ggml_tensor * dst) {
     const ggml_tensor * V    = dst->src[2];
     const ggml_tensor * mask = dst->src[3];
 
-    if (dst->src[7] != nullptr || K->ne[0] != V->ne[0] || (K->ne[0] != 256 && K->ne[0] != 128)) {
+    if (dst->src[5] != nullptr || dst->src[6] != nullptr || K->ne[0] != V->ne[0] || (K->ne[0] != 256 && K->ne[0] != 128)) {
         return false;
     }
     if (Q->ne[2] % K->ne[2] != 0) {
@@ -1239,7 +1259,7 @@ bool ggml_cuda_flash_attn_ext_qsa_hip_supported(const ggml_tensor * dst) {
 
     const int ncols2 = qsa_hip_select_ncols2(dst, max_bias);
     const int full_c1 = (ncols2 == 12 || ncols2 == 8) ? 2 : (ncols2 == 4 ? 4 : 8);
-    const int sparse_c1 = (dst->src[5] == nullptr && ggml_cuda_flash_attn_ext_tile_shall_use_sparse(dst, 2)) ? 2 : full_c1;
+    const int sparse_c1 = (dst->src[8] == nullptr && ggml_cuda_flash_attn_ext_tile_shall_use_sparse(dst, 2)) ? 2 : full_c1;
     const bool use_sparse = (Q->ne[1] <= 8)
         ? ggml_cuda_flash_attn_ext_tile_shall_use_sparse(dst, 1)
         : ggml_cuda_flash_attn_ext_tile_shall_use_sparse(dst, sparse_c1);
@@ -1269,7 +1289,7 @@ void ggml_cuda_flash_attn_ext_qsa_hip(ggml_backend_cuda_context & ctx, ggml_tens
     const bool use_prefill = Q->ne[1] >= 9;
     const int  full_c1     = (ncols2 == 12 || ncols2 == 8) ? 2 : (ncols2 == 4 ? 4 : 8);
     const int  c1_prefill  = !use_prefill ? 1 :
-        ((dst->src[5] == nullptr && ggml_cuda_flash_attn_ext_tile_shall_use_sparse(dst, 2)) ? 2 : full_c1);
+        ((dst->src[8] == nullptr && ggml_cuda_flash_attn_ext_tile_shall_use_sparse(dst, 2)) ? 2 : full_c1);
 
     const bool use_paged  = ggml_cuda_fattn_use_paged(dst);
     const bool use_sparse = ggml_cuda_flash_attn_ext_tile_shall_use_sparse(dst, use_prefill ? c1_prefill : 1);

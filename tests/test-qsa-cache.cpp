@@ -52,7 +52,7 @@ struct fixture {
         hp.dsv4_compress_ratios[0] = 4;
         mem.reset(new llama_memory_hybrid_idx(*model, false,
                 type, type, false, 512, 0, LLAMA_SWA_TYPE_NONE,
-                GGML_TYPE_F32, GGML_TYPE_F32, 2, 2, 0, false, unified,
+                GGML_TYPE_F32, GGML_TYPE_F32, 2, 2, 0, false, false, unified,
                 [](uint32_t) { return true; }, [](uint32_t) { return false; }, [](uint32_t) { return true; }));
     }
 

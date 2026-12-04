@@ -1,923 +1,1191 @@
+// Test suite for scheduler and backend behavior
+
+// Towards formalized scheduling behavior:
+// - a single inference pass can run on several backends. The subset of nodes running on a single backend is a split
+// - synchronous backends:
+//      - explicit synchronization (ggml_backend_synchronize()) is required between each operation
+// - asynchronous backends:
+//      - Activations from one split can be copied asynchronously to the next (output of split N -> input of split N+1)
+//      - Several scheduling patterns must be supported by async backends. The scheduler may:
+//          - not explicitly synchronize between CPU->backend memcpy and graph execution on backend
+//          - dispatch several parallel memcpys to the same backend at once
+//          - schedule splits without inputs at any point in the graph
+
 #include "ggml.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
-#include "ggml-cpu.h"
+#include "ggml-cpp.h"
 
 #include <algorithm>
-#include <cmath>
+#include <cinttypes>
+#include <cstdarg>
 #include <cstdio>
 #include <cstring>
 #include <random>
 #include <vector>
 
-static void test_round_trip(ggml_backend_dev_t dev, bool parallel, bool mixed_sources, int64_t n) {
-    ggml_backend_t gpu = ggml_backend_dev_init(dev, nullptr);
-    ggml_backend_t other = mixed_sources ? ggml_backend_dev_init(dev, nullptr) : nullptr;
-    ggml_backend_t cpu = ggml_backend_cpu_init();
-    GGML_ASSERT(gpu && cpu && (!mixed_sources || other));
-    ggml_backend_cpu_set_n_threads(cpu, 4);
 
-    ggml_backend_t backends[] = { gpu, mixed_sources ? other : cpu, cpu };
-    ggml_backend_sched_t sched = ggml_backend_sched_new(backends, nullptr, mixed_sources ? 3 : 2, 128, parallel, true);
-    GGML_ASSERT(sched);
 
-    ggml_context * inputs = ggml_init({ 2*ggml_tensor_overhead(), nullptr, true });
-    ggml_tensor * x = ggml_new_tensor_1d(inputs, GGML_TYPE_F32, n + 8);
-    ggml_tensor * y = ggml_new_tensor_1d(inputs, GGML_TYPE_F32, n + 8);
-    ggml_set_input(x);
-    ggml_set_input(y);
+enum test_result {
+    TEST_FAIL = 0,
+    TEST_OK   = 1,
+    TEST_SKIP = 2, // in case a backend does not support a required OP (e.g. OP_SLEEP)
+};
 
-    ggml_backend_buffer_t input_buffer = ggml_backend_alloc_ctx_tensors(inputs, cpu);
-    GGML_ASSERT(input_buffer);
+// global counters for pass/fail/skip
+static int n_ok   = 0;
+static int n_skip = 0;
+static int n_test = 0;
 
-    ggml_context * ctx = ggml_init({ 32*ggml_tensor_overhead() + ggml_graph_overhead_custom(128, false), nullptr, true });
-    ggml_tensor * a = ggml_scale(ctx, x, 1.25f);
-    ggml_tensor * b = ggml_scale(ctx, y, -0.75f);
-    ggml_backend_sched_set_tensor_backend(sched, a, gpu);
-    ggml_backend_sched_set_tensor_backend(sched, b, mixed_sources ? other : gpu);
+// default silent on success; --verbose / -v prints progress
+static bool print_log = false;
 
-    a = ggml_view_1d(ctx, a, n, 3*sizeof(float));
-    b = ggml_view_1d(ctx, b, n, 5*sizeof(float));
-
-    ggml_tensor * c = ggml_add(ctx, a, b);
-    ggml_tensor * d = ggml_sub(ctx, a, b);
-    ggml_backend_sched_set_tensor_backend(sched, c, cpu);
-    ggml_backend_sched_set_tensor_backend(sched, d, cpu);
-
-    ggml_tensor * e = ggml_mul(ctx, c, d);
-    ggml_tensor * f = ggml_add(ctx, c, d);
-    ggml_backend_sched_set_tensor_backend(sched, e, gpu);
-    ggml_backend_sched_set_tensor_backend(sched, f, mixed_sources ? other : gpu);
-
-    ggml_tensor * g = ggml_add(ctx, e, f);
-    ggml_tensor * h = ggml_sub(ctx, e, f);
-    ggml_backend_sched_set_tensor_backend(sched, g, cpu);
-    ggml_backend_sched_set_tensor_backend(sched, h, cpu);
-
-    ggml_tensor * out = ggml_add(ctx, g, h);
-    ggml_backend_sched_set_tensor_backend(sched, out, gpu);
-    ggml_set_output(out);
-
-    ggml_cgraph * graph = ggml_new_graph_custom(ctx, 128, false);
-    ggml_build_forward_expand(graph, out);
-    GGML_ASSERT(ggml_backend_sched_alloc_graph(sched, graph));
-
-    std::vector<float> xv(n + 8), yv(n + 8), actual(n);
-    float error = 0;
-    for (int iteration = 0; iteration < 12; ++iteration) {
-        for (int64_t i = 0; i < n + 8; ++i) {
-            xv[i] = float((i + iteration*3) % 31 - 15)/16;
-            yv[i] = float((i*7 + iteration) % 37 - 18)/32;
-        }
-
-        ggml_backend_tensor_set(x, xv.data(), 0, ggml_nbytes(x));
-        ggml_backend_tensor_set(y, yv.data(), 0, ggml_nbytes(y));
-        GGML_ASSERT(ggml_backend_sched_graph_compute_async(sched, graph) == GGML_STATUS_SUCCESS);
-
-        // Overwrite user inputs across several queued evaluations and copy-ring wraparound.
-        if (iteration % 6 != 5) {
-            continue;
-        }
-
-        ggml_backend_sched_synchronize(sched);
-        ggml_backend_tensor_get(out, actual.data(), 0, ggml_nbytes(out));
-
-        for (int64_t i = 0; i < n; ++i) {
-            const float av = 1.25f*xv[i + 3];
-            const float bv = -0.75f*yv[i + 5];
-            const float expected = 2*(av + bv)*(av - bv);
-
-            GGML_ASSERT(std::isfinite(actual[i]));
-            error = std::max(error, std::abs(actual[i] - expected));
-        }
-
-        GGML_ASSERT(error <= 3e-6f);
+GGML_ATTRIBUTE_FORMAT(1, 2)
+static void log_maybe(const char * fmt, ...) {
+    if (!print_log) {
+        return;
     }
 
-    printf("%s: round trip n=%lld parallel=%d mixed_sources=%d PASS (max error %g)\n",
-            ggml_backend_dev_name(dev), (long long) n, parallel, mixed_sources, error);
-
-    ggml_backend_sched_free(sched);
-    ggml_free(ctx);
-    ggml_backend_buffer_free(input_buffer);
-    ggml_free(inputs);
-    ggml_backend_free(cpu);
-    if (other) {
-        ggml_backend_free(other);
-    }
-    ggml_backend_free(gpu);
+    va_list args;
+    va_start(args, fmt);
+    vprintf(fmt, args);
+    va_end(args);
 }
 
-static bool copy_selected_experts(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst,
-        ggml_cgraph * graph, void *) {
-    if (ggml_graph_n_nodes(graph) == 0) {
-        return false;
+// pretty-print helpers start
+static constexpr int status_column = 82; // for ok/fail column alignment
+static int  case_len = 0;
+static char case_label[256]; // max length of a case label
+
+static void case_end(test_result res) {
+    n_ok   += res == TEST_OK;
+    n_skip += res == TEST_SKIP;
+    n_test++;
+
+    if (res != TEST_FAIL && !print_log) {
+        case_len = 0;
+        return;
     }
 
-    const ggml_tensor * node = ggml_graph_node(graph, 0);
-    if (node->op != GGML_OP_MUL_MAT_ID || node->src[0] != dst) {
-        return false;
+    if (case_len == 0) {
+        case_len = printf("  %s", case_label);
     }
 
-    int32_t ids[2];
-    ggml_backend_tensor_get(node->src[2], ids, 0, sizeof(ids));
-
-    for (int32_t id : ids) {
-        GGML_ASSERT(id >= 0 && id < src->ne[2]);
-        const size_t offset = id*src->nb[2];
-        ggml_backend_tensor_set_async(backend, dst, static_cast<const char *>(src->data) + offset, offset, src->nb[2]);
+    const char * status = "FAIL";
+    if (res == TEST_OK) {
+        status = "OK";
+    } else if (res == TEST_SKIP) {
+        status = "SKIP";
     }
 
-    return true;
+    printf("%*s%s\n", std::max(1, status_column - case_len), "", status);
+    case_len = 0;
 }
 
-static void test_expert_callback(ggml_backend_dev_t dev, bool parallel) {
-    constexpr int k = 128, m = 64, n_experts = 4;
-    ggml_backend_t gpu = ggml_backend_dev_init(dev, nullptr);
-    ggml_backend_t cpu = ggml_backend_cpu_init();
-    GGML_ASSERT(gpu && cpu);
-    ggml_backend_cpu_set_n_threads(cpu, 4);
+static void vnote(const char * fmt, va_list args) {
+    if (case_len != 0) {
+        printf("\n");
+    }
+    printf("    ");
+    vprintf(fmt, args);
+    printf("\n");
 
-    ggml_backend_t backends[] = { gpu, cpu };
-    ggml_backend_sched_t sched = ggml_backend_sched_new(backends, nullptr, 2, 128, parallel, true);
-    ggml_backend_sched_set_copy_callback(sched, copy_selected_experts, nullptr);
+    case_len = 0;
+}
 
-    ggml_context * weights = ggml_init({ ggml_tensor_overhead(), nullptr, true });
-    ggml_tensor * w = ggml_new_tensor_3d(weights, GGML_TYPE_F32, k, m, n_experts);
-    ggml_backend_buffer_t weight_buffer = ggml_backend_alloc_ctx_tensors(weights, cpu);
-    GGML_ASSERT(weight_buffer);
-    ggml_backend_buffer_set_usage(weight_buffer, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+GGML_ATTRIBUTE_FORMAT(1, 2)
+static void note(const char * fmt, ...) {
+    if (!print_log) {
+        return;
+    }
 
-    std::vector<float> wv(k*m*n_experts);
-    for (int expert = 0; expert < n_experts; ++expert) {
-        for (int row = 0; row < m; ++row) {
-            for (int col = 0; col < k; ++col) {
-                wv[(expert*m + row)*k + col] = float((expert*3 + row + col) % 17 - 8)/32;
+    va_list args;
+    va_start(args, fmt);
+    vnote(fmt, args);
+    va_end(args);
+}
+
+GGML_ATTRIBUTE_FORMAT(1, 2)
+static test_result fail(const char * fmt, ...) {
+    if (case_len == 0) {
+        case_len = printf("  %s", case_label);
+    }
+
+    va_list args;
+    va_start(args, fmt);
+    vnote(fmt, args);
+    va_end(args);
+
+    return TEST_FAIL;
+}
+
+GGML_ATTRIBUTE_FORMAT(1, 2)
+static test_result skip(const char * fmt, ...) {
+    if (print_log) {
+        va_list args;
+        va_start(args, fmt);
+        vnote(fmt, args);
+        va_end(args);
+    }
+
+    return TEST_SKIP;
+}
+
+GGML_ATTRIBUTE_FORMAT(1, 2)
+static void case_begin(const char * fmt, ...) {
+    va_list args;
+    va_start(args, fmt);
+    vsnprintf(case_label, sizeof(case_label), fmt, args);
+    va_end(args);
+
+    if (print_log) {
+        case_len = printf("  %s", case_label);
+        fflush(stdout);
+    } else {
+        case_len = 0;
+    }
+}
+// pretty-print helpers end
+
+
+// NB: the last backend passed has to be the CPU backend (cf. ggml_backend_sched_new)
+static ggml_backend_sched_ptr create_test_scheduler(std::vector<ggml_backend_t> backends, size_t graph_size,
+        bool use_device_host_buft, bool parallel = false) {
+
+    std::vector<ggml_backend_buffer_type_t> bufts(backends.size());
+    for (size_t b = 0; b < backends.size(); b++) {
+        bufts[b] = ggml_backend_get_default_buffer_type(backends[b]);
+    }
+
+    // pinned memory for the CPU backend (always required to be the last backend) enables async copies to other devices
+    // the host buffer type comes from the first backend, (cf. llama_context::llama_context())
+    if (use_device_host_buft) {
+        ggml_backend_buffer_type_t host = ggml_backend_dev_host_buffer_type(ggml_backend_get_device(backends[0]));
+        if (host != nullptr) {
+            bufts.back() = host;
+        }
+    }
+
+    return ggml_backend_sched_ptr(ggml_backend_sched_new(backends.data(), bufts.data(), (int) backends.size(),
+                graph_size, parallel, /*op_offload =*/ false));
+}
+
+// the nodes of the graph together with the backend each of them is assigned to
+struct helper_graph {
+    ggml_cgraph *              gf;
+    std::vector<ggml_tensor *> nodes;
+    std::vector<int>           backend_id;
+
+    helper_graph(ggml_context * ctx, size_t graph_size) : gf(ggml_new_graph_custom(ctx, graph_size, /*grads =*/ false)) {}
+
+    ggml_tensor * add(ggml_tensor * node, int backend) {
+        nodes.push_back(node);
+        backend_id.push_back(backend);
+        ggml_build_forward_expand(gf, node);
+
+        return node;
+    }
+};
+
+struct helper_check {
+    ggml_tensor * tensor;   // Tensor for which to check the data.
+    float         expected; // The expected value that the tensor data should have after graph execution.
+};
+
+// asks whether the backend implements the op, independent of where the sources of this node currently live.
+static bool backend_supports_op(ggml_backend_t backend, const ggml_tensor * node) {
+    ggml_init_params params = {
+        /*.mem_size   =*/ GGML_MAX_SRC*ggml_tensor_overhead(),
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context_ptr ctx(ggml_init(params));
+
+    ggml_tensor probe = *node;
+    probe.buffer   = nullptr;
+    probe.view_src = nullptr;
+    probe.data     = nullptr;
+
+    for (ggml_tensor *& src : probe.src) {
+        if (src != nullptr) {
+            src = ggml_dup_tensor(ctx.get(), src);
+        }
+    }
+
+    return ggml_backend_supports_op(backend, &probe);
+}
+
+// executes the graph, then checks the number of splits and the results
+static test_result run_and_check(ggml_backend_sched_t sched, const helper_graph & g,
+        const std::vector<ggml_backend_t> & backends, const std::vector<helper_check> & checks, int64_t ne) {
+
+    // ggml_backend_sched_set_tensor_backend does not validate the op, an unsupported one would abort inside the backend
+    for (size_t i = 0; i < g.nodes.size(); i++) {
+        ggml_backend_t backend = backends[g.backend_id[i]];
+        if (!backend_supports_op(backend, g.nodes[i])) {
+            return skip("%s does not support %s", ggml_backend_name(backend), ggml_op_name(g.nodes[i]->op));
+        }
+    }
+
+    // to later check if any further graph logic alters the number of splits
+    int n_splits_expected = g.nodes.empty() ? 0 : 1;
+    for (size_t i = 1; i < g.backend_id.size(); i++) {
+        n_splits_expected += g.backend_id[i] != g.backend_id[i - 1];
+    }
+
+    ggml_backend_sched_reset(sched);
+    for (size_t i = 0; i < g.nodes.size(); i++) {
+        ggml_backend_sched_set_tensor_backend(sched, g.nodes[i], backends[g.backend_id[i]]);
+    }
+
+    if (!ggml_backend_sched_alloc_graph(sched, g.gf)) {
+        return fail("failed to allocate the graph");
+    }
+
+    if (ggml_backend_sched_graph_compute(sched, g.gf) != GGML_STATUS_SUCCESS) {
+        return fail("failed to compute the graph");
+    }
+
+    const int n_splits = ggml_backend_sched_get_n_splits(sched);
+    if (n_splits != n_splits_expected) {
+        return fail("n_splits = %d, expected %d, each split consisting of just a single node", n_splits, n_splits_expected);
+    }
+
+    std::vector<float> data(ne);
+    for (const helper_check & c : checks) {
+        ggml_backend_tensor_get(c.tensor, data.data(), 0, ggml_nbytes(c.tensor));
+        for (int64_t i = 0; i < ne; i++) {
+            if (data[i] != c.expected) {
+                return fail("%s[%" PRId64 "] = %f, expected %f", ggml_get_name(c.tensor), i, data[i], c.expected);
             }
         }
     }
 
-    ggml_backend_tensor_set(w, wv.data(), 0, ggml_nbytes(w));
+    return TEST_OK;
+}
 
-    ggml_context * inputs = ggml_init({ 2*ggml_tensor_overhead(), nullptr, true });
-    ggml_tensor * x = ggml_new_tensor_3d(inputs, GGML_TYPE_F32, k, 1, 1);
-    ggml_tensor * scores = ggml_new_tensor_2d(inputs, GGML_TYPE_F32, n_experts, 1);
-    ggml_set_input(x);
-    ggml_set_input(scores);
+// helper struct for inputless splits, and constants like 0 and 1
+struct backend_consts {
+    // the buffers are declared after the contexts, so that they are released first
+    std::vector<ggml_context_ptr>        ctxs;
+    std::vector<ggml_backend_buffer_ptr> bufs;
+    std::vector<ggml_tensor *>           zero;
+    std::vector<ggml_tensor *>           one;
 
-    ggml_backend_buffer_t input_buffer = ggml_backend_alloc_ctx_tensors(inputs, cpu);
-    GGML_ASSERT(input_buffer);
+    backend_consts(const std::vector<ggml_backend_t> & backends, int64_t ne) {
+        std::vector<float> data(ne);
 
-    ggml_context * ctx = ggml_init({ 32*ggml_tensor_overhead() + ggml_graph_overhead_custom(128, false), nullptr, true });
-    ggml_tensor * activation = ggml_scale(ctx, x, 0.5f);
-    ggml_tensor * ids = ggml_cont(ctx, ggml_top_k(ctx, scores, 2));
-    ggml_backend_sched_set_tensor_backend(sched, activation, cpu);
-    ggml_backend_sched_set_tensor_backend(sched, ids->src[0], cpu);
-    ggml_backend_sched_set_tensor_backend(sched, ids, cpu);
+        for (size_t b = 0; b < backends.size(); b++) {
+            ggml_init_params params = {
+                /*.mem_size   =*/ 2*ggml_tensor_overhead(),
+                /*.mem_buffer =*/ nullptr,
+                /*.no_alloc   =*/ true,
+            };
+            ggml_context * ctx = ggml_init(params);
 
-    ggml_tensor * out = ggml_mul_mat_id(ctx, w, activation, ids);
-    ggml_backend_sched_set_tensor_backend(sched, out, gpu);
-    ggml_set_output(out);
+            ggml_tensor * z = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ne);
+            ggml_format_name(z, "zero_%s", ggml_backend_name(backends[b]));
 
-    ggml_cgraph * graph = ggml_new_graph_custom(ctx, 128, false);
-    ggml_build_forward_expand(graph, out);
-    GGML_ASSERT(ggml_backend_sched_alloc_graph(sched, graph));
+            ggml_tensor * o = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ne);
+            ggml_format_name(o, "one_%s", ggml_backend_name(backends[b]));
 
-    float xv[k], sv[n_experts], actual[m*2];
-    float error = 0;
-    for (int iteration = 0; iteration < 12; ++iteration) {
-        for (int col = 0; col < k; ++col) {
-            xv[col] = float((col + iteration*3) % 23 - 11)/16;
+            ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backends[b]);
+            GGML_ASSERT(buf != nullptr);
+
+            std::fill(data.begin(), data.end(), 0.0f);
+            ggml_backend_tensor_set(z, data.data(), 0, ggml_nbytes(z));
+
+            std::fill(data.begin(), data.end(), 1.0f);
+            ggml_backend_tensor_set(o, data.data(), 0, ggml_nbytes(o));
+
+            ctxs.emplace_back(ctx);
+            bufs.emplace_back(buf);
+            zero.push_back(z);
+            one.push_back(o);
         }
+    }
+};
 
-        for (int expert = 0; expert < n_experts; ++expert) {
-            sv[expert] = float((expert + iteration) % n_experts);
+// TODO add tests for the auto-assign logic of nodes to backends of the scheduler. Possible tests:
+// - test of CPU backend with any other backend. Expectation is that GEMM-nodes (usually the first accelerated components) are assigned to the non-CPU backend
+// - test of the property that tensor location influences backend assignment.
+// - test of neighbor propagation logic? 3 nodes, with the middle one initially on CPU, moved to the other backend?
+
+
+// stress test: a tensor is incremented and sent back and forth between the backends in a ping-pong pattern.
+// One pass pairs every backend a with every other backend b via nested loops.
+// The counter is brought to a, then bounced to b and back for every partner in turn.
+// So one pass copies an activation across every ordered pair of backends.
+// Every lap runs two passes: one where the nodes add the constant 1, one where they add a user input
+// from the CPU backend, so that every transition is tested with and without an input next to the activation.
+// The input values come from a fixed seed.
+static test_result stress_test_linked_list(const std::vector<ggml_backend_t> & backends, int n_laps,
+        int64_t tensor_len, bool use_device_host_buft) {
+    const int n_backends = (int) backends.size();
+
+    // per pass and backend a: one node to bring the counter to a, then two per partner for the ping-pong
+    const int n_nodes_pass = n_backends*(2*n_backends - 1);
+    const int n_nodes      = 2*n_laps*n_nodes_pass;
+    const int n_inputs     = n_laps*n_nodes_pass; // one per node of the pass that takes user inputs
+
+    // initial pseudo-random value draw so that the expected result is known before graph execution
+    std::mt19937                       rng(42);
+    std::uniform_int_distribution<int> draw_value(1, 10000);
+
+    std::vector<int> input_value(n_inputs); // random values store
+    int64_t          sum_inputs = 0;
+
+    for (int i = 0; i < n_inputs; i++) {
+        input_value[i] = draw_value(rng);
+        sum_inputs    += input_value[i];
+    }
+
+    // see sched->hash_set FIXME, the set has to hold the nodes and the leafs: two constants per backend
+    // plus the user inputs
+    const size_t graph_size = n_nodes + 2*n_backends + n_inputs;
+
+    backend_consts consts(backends, tensor_len);
+
+    ggml_backend_sched_ptr sched = create_test_scheduler(backends, graph_size, use_device_host_buft);
+
+    // the user inputs all live on the CPU backend, with the same buffer type the scheduler uses for it
+    ggml_init_params params_input = {
+        /*.mem_size   =*/ n_inputs*ggml_tensor_overhead(),
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context_ptr        ctx_input(ggml_init(params_input));
+    ggml_backend_buffer_ptr buf_input;
+
+    std::vector<ggml_tensor *> input(n_inputs);
+    for (int i = 0; i < n_inputs; i++) {
+        input[i] = ggml_new_tensor_1d(ctx_input.get(), GGML_TYPE_F32, tensor_len);
+        ggml_format_name(input[i], "input%d", i);
+        ggml_set_input(input[i]);
+    }
+
+    // the inputs follow the buffer type the scheduler uses for the CPU backend (cf. create_test_scheduler)
+    ggml_backend_buffer_type_t buft = ggml_backend_get_default_buffer_type(backends.back());
+    if (use_device_host_buft) {
+        ggml_backend_buffer_type_t host = ggml_backend_dev_host_buffer_type(ggml_backend_get_device(backends[0]));
+        if (host != nullptr) {
+            buft = host;
         }
+    }
 
-        ggml_backend_tensor_set(x, xv, 0, sizeof(xv));
-        ggml_backend_tensor_set(scores, sv, 0, sizeof(sv));
-        GGML_ASSERT(ggml_backend_sched_graph_compute(sched, graph) == GGML_STATUS_SUCCESS);
-        ggml_backend_tensor_get(out, actual, 0, sizeof(actual));
+    buf_input.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_input.get(), buft));
+    GGML_ASSERT(buf_input != nullptr);
 
-        int32_t expected_ids[2];
-        ggml_backend_tensor_get(ids, expected_ids, 0, sizeof(expected_ids));
+    // write inputs before graph execution
+    std::vector<float> data(tensor_len);
+    for (int i = 0; i < n_inputs; i++) {
+        std::fill(data.begin(), data.end(), float(input_value[i]));
+        ggml_backend_tensor_set(input[i], data.data(), 0, ggml_nbytes(input[i]));
+    }
 
-        for (int slot = 0; slot < 2; ++slot) {
-            const int expert = expected_ids[slot];
-            GGML_ASSERT(expert >= 0 && expert < n_experts && sv[expert] >= 2);
+    ggml_init_params params_compute = {
+        /*.mem_size   =*/ (n_nodes + 2)*ggml_tensor_overhead() + ggml_graph_overhead_custom(graph_size, false),
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context_ptr ctx_compute(ggml_init(params_compute));
 
-            for (int row = 0; row < m; ++row) {
-                float expected = 0;
-                for (int col = 0; col < k; ++col) {
-                    expected += wv[(expert*m + row)*k + col]*xv[col]*0.5f;
+    helper_graph g(ctx_compute.get(), graph_size);
+
+    int64_t       sum = 0;
+    ggml_tensor * out = nullptr;
+
+    int i = 0; // next user input to consume
+
+    // increments the counter on backend b, which makes the scheduler copy it there from the previous backend
+    auto step = [&](int b, bool with_input) {
+        ggml_tensor * src = out == nullptr ? consts.zero[b] : out;
+
+        if (with_input) {
+            out = g.add(ggml_add(ctx_compute.get(), src, input[i]), b);
+            i++;
+        } else {
+            out  = g.add(ggml_add(ctx_compute.get(), src, consts.one[b]), b);
+            sum += 1;
+        }
+    };
+
+    for (int lap = 0; lap < n_laps; lap++) {
+        for (bool with_input : { false, true }) { // test each transition with and without input
+            for (int a = 0; a < n_backends; a++) {
+                step(a, with_input);
+
+                for (int b = 0; b < n_backends; b++) {
+                    if (b == a) {
+                        continue;
+                    }
+
+                    step(b, with_input);
+                    step(a, with_input);
                 }
-
-                GGML_ASSERT(std::isfinite(actual[slot*m + row]));
-                error = std::max(error, std::abs(actual[slot*m + row] - expected));
             }
         }
-        GGML_ASSERT(error <= 3e-6f);
+    }
+    ggml_set_name(out, "out");
+    ggml_set_output(out);
+
+    // every node adds either the constant 1 or its drawn user input
+    const int64_t expected = sum + sum_inputs;
+
+    note("%d of %d nodes take a user input, they contribute %" PRId64 " of %" PRId64, n_inputs, n_nodes, sum_inputs, expected);
+
+    test_result ok;
+    if (expected >= (1 << 24)) { // the counter has to stay exact in f32
+        ok = fail("expected result %" PRId64 " does not fit into the f32 mantissa, lower n_laps", expected);
+    } else {
+        ok = run_and_check(sched.get(), g, backends, {{ out, float(expected) }}, tensor_len);
     }
 
-    printf("%s: selected expert callback parallel=%d PASS (max error %g)\n", ggml_backend_dev_name(dev), parallel, error);
-
-    ggml_backend_sched_free(sched);
-    ggml_free(ctx);
-    ggml_backend_buffer_free(input_buffer);
-    ggml_free(inputs);
-    ggml_backend_buffer_free(weight_buffer);
-    ggml_free(weights);
-    ggml_backend_free(cpu);
-    ggml_backend_free(gpu);
+    return ok;
 }
 
-static void test_upload_lifetime(ggml_backend_dev_t dev, bool parallel, bool user_input) {
-    constexpr int n = 65536, iterations = 12;
-    ggml_backend_t gpu = ggml_backend_dev_init(dev, nullptr);
-    ggml_backend_t cpu = ggml_backend_cpu_init();
-    GGML_ASSERT(gpu && cpu);
-    ggml_backend_cpu_set_n_threads(cpu, 4);
+// Same idea as stress_test_linked_list, but with the compute graph being a directed acyclic graph (DAG).
+// n_lanes independent counters run through rounds of four shapes, so that one graph covers:
+//  - lanes with different histories, so a misrouted copy shows up as a wrong count in a single lane
+//  - one split producing two values followed by two splits that each consume one of them and do not depend on each other
+//  - splits with no inputs at all, from lanes re-seeded out of constants that already live on the split's backend
+//  - splits taking one activation per lane from the previous split, one of them from an older split instead
+static test_result stress_test_dag(const std::vector<ggml_backend_t> & backends, int n_lanes, int n_rounds,
+        int64_t tensor_len, bool use_device_host_buft) {
 
-    ggml_backend_t backends[] = { gpu, cpu };
-    ggml_backend_sched_t sched = ggml_backend_sched_new(backends, nullptr, 2, 128, parallel, true);
-    GGML_ASSERT(sched);
+    const int n_backends = (int) backends.size();
 
-    ggml_context * inputs = ggml_init({ 2*ggml_tensor_overhead(), nullptr, true });
-    ggml_tensor * x = ggml_new_tensor_1d(inputs, GGML_TYPE_F32, n);
-    ggml_tensor * y = ggml_new_tensor_1d(inputs, GGML_TYPE_F32, n);
-    ggml_set_input(x);
-    ggml_set_input(y);
+    GGML_ASSERT(n_lanes % 2 == 0);
 
-    ggml_backend_buffer_t input_buffer = ggml_backend_alloc_ctx_tensors(inputs, cpu);
-    GGML_ASSERT(input_buffer);
+    // sized for the worst case
+    const size_t graph_size = n_lanes*(2*n_rounds + 1) + 2*n_backends;
 
-    ggml_context * ctx = ggml_init({ 16*ggml_tensor_overhead() + ggml_graph_overhead_custom(128, false), nullptr, true });
-    ggml_tensor * a = ggml_scale(ctx, x, 2);
-    ggml_tensor * b = ggml_scale(ctx, y, 3);
-    ggml_backend_sched_set_tensor_backend(sched, a, cpu);
-    ggml_backend_sched_set_tensor_backend(sched, b, cpu);
+    backend_consts consts(backends, tensor_len);
 
-    ggml_tensor * out = ggml_add(ctx, a, b);
-    ggml_backend_sched_set_tensor_backend(sched, out, gpu);
-    if (user_input) {
-        out = ggml_add(ctx, out, y);
-        ggml_backend_sched_set_tensor_backend(sched, out, gpu);
-        out = ggml_add(ctx, out, x);
-        ggml_backend_sched_set_tensor_backend(sched, out, gpu);
+    ggml_backend_sched_ptr sched = create_test_scheduler(backends, graph_size, use_device_host_buft);
 
-        ggml_tensor * c = ggml_scale(ctx, x, 4);
-        ggml_backend_sched_set_tensor_backend(sched, c, cpu);
-        out = ggml_add(ctx, out, c);
-        ggml_backend_sched_set_tensor_backend(sched, out, gpu);
+    ggml_init_params params_compute = {
+        /*.mem_size   =*/ (graph_size + 8)*ggml_tensor_overhead() + ggml_graph_overhead_custom(graph_size, false),
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context_ptr ctx_compute(ggml_init(params_compute));
+
+    helper_graph g(ctx_compute.get(), graph_size);
+
+    std::vector<ggml_tensor *> lane(n_lanes);
+    std::vector<int64_t>       value(n_lanes);
+    std::vector<helper_check>  checks;
+
+    // every lane starts at a different value, so that a misrouted copy changes a sum instead of going unnoticed
+    auto seed = [&](int b, const char * prefix) {
+        for (int l = 0; l < n_lanes; l++) {
+            lane[l]  = g.add(ggml_add(ctx_compute.get(), l == 0 ? consts.zero[b] : lane[l - 1], consts.one[b]), b);
+            value[l] = l + 1;
+            ggml_format_name(lane[l], "%s%d", prefix, l);
+        }
+    };
+
+    auto check_lanes = [&]() {
+        for (int l = 0; l < n_lanes; l++) {
+            ggml_set_output(lane[l]);
+            checks.push_back({ lane[l], float(value[l]) });
+        }
+    };
+
+    seed(0, "seed");
+
+    std::vector<ggml_tensor *> older       = lane;
+    std::vector<int64_t>       value_older = value;
+
+    for (int round = 0; round < n_rounds; round++) {
+        // a backend the previous node did not use, so that the round is not absorbed into the split before it
+        const int b = (g.backend_id.back() + 1) % n_backends;
+
+        const std::vector<ggml_tensor *> prev       = lane;
+        const std::vector<int64_t>       value_prev = value;
+
+        switch (round % 5) {
+            case 0:
+                for (int p = 0; p < n_lanes/2; p++) {
+                    const int la   = 2*p;
+                    const int lb   = 2*p + 1;
+                    const int prod = (b + p) % n_backends;
+                    const int cons = (prod + 1) % n_backends;
+
+                    // one split producing two values ...
+                    for (int l : { la, lb }) {
+                        lane[l] = g.add(ggml_add(ctx_compute.get(), lane[l], consts.one[prod]), prod);
+                        value[l]++;
+                        ggml_format_name(lane[l], "r%d_prod%d", round, l);
+                    }
+
+                    // ... and two splits that each consume one of them, with no dependency on each other
+                    lane[la] = g.add(ggml_add(ctx_compute.get(), lane[la], consts.one[cons]), cons);
+                    value[la]++;
+                    ggml_format_name(lane[la], "r%d_cons%d", round, la);
+
+                    lane[lb] = g.add(ggml_add(ctx_compute.get(), lane[lb], consts.one[prod]), prod);
+                    value[lb]++;
+                    ggml_format_name(lane[lb], "r%d_cons%d", round, lb);
+                }
+                break;
+            case 1:
+                check_lanes();
+                seed(b, "restart");
+                break;
+            case 2:
+            case 3:
+                for (int l = 0; l < n_lanes; l++) {
+                    const int  partner    = (l + 1 + round) % n_lanes;
+                    const bool reach_back = round >= 2 && l == round % n_lanes;
+
+                    ggml_tensor * a  = reach_back ? older[l]       : prev[l];
+                    const int64_t va = reach_back ? value_older[l] : value_prev[l];
+
+                    lane[l]  = g.add(ggml_add(ctx_compute.get(), a, prev[partner]), b);
+                    value[l] = va + value_prev[partner];
+                    ggml_format_name(lane[l], "r%d_lane%d", round, l);
+                }
+                break;
+            case 4:
+                lane[0]  = g.add(ggml_add(ctx_compute.get(), prev[0], consts.one[b]), b);
+                value[0] = value_prev[0] + 1;
+                ggml_format_name(lane[0], "r%d_single", round);
+                break;
+            default:
+                GGML_ABORT("unexpected round %d", round);
+        }
+
+        older       = prev;
+        value_older = value_prev;
     }
 
-    ggml_set_output(out);
-    ggml_cgraph * graph = ggml_new_graph_custom(ctx, 128, false);
-    ggml_build_forward_expand(graph, out);
-    GGML_ASSERT(ggml_backend_sched_alloc_graph(sched, graph));
+    check_lanes();
 
-    std::vector<float> values(n), actual(n*iterations);
-    for (int iteration = 0; iteration < iterations; ++iteration) {
-        std::fill(values.begin(), values.end(), float(iteration + 1));
-        ggml_backend_tensor_set(x, values.data(), 0, ggml_nbytes(x));
-        std::fill(values.begin(), values.end(), float(iteration + 2));
-        ggml_backend_tensor_set(y, values.data(), 0, ggml_nbytes(y));
-        GGML_ASSERT(ggml_backend_sched_graph_compute_async(sched, graph) == GGML_STATUS_SUCCESS);
-
-        // Preserve each result before the next CPU split overwrites its intermediate sources.
-        ggml_backend_tensor_get_async(gpu, out, actual.data() + iteration*n, 0, ggml_nbytes(out));
-    }
-
-    ggml_backend_sched_synchronize(sched);
-
-    for (int iteration = 0; iteration < iterations; ++iteration) {
-        const float expected = user_input ? 11*iteration + 15 : 5*iteration + 8;
-        for (int i = 0; i < n; ++i) {
-            GGML_ASSERT(actual[iteration*n + i] == expected);
+    test_result ok = TEST_OK;
+    for (const helper_check & c : checks) {
+        if (c.expected >= float(1 << 24)) { // the counts have to stay exact in f32
+            ok = fail("expected result %.0f does not fit into the f32 mantissa, lower n_rounds", c.expected);
+            break;
         }
     }
 
-    printf("%s: queued CPU-first uploads parallel=%d user_input=%d PASS\n", ggml_backend_dev_name(dev), parallel, user_input);
+    if (ok == TEST_OK) {
+        ok = run_and_check(sched.get(), g, backends, checks, tensor_len);
+    }
 
-    ggml_backend_sched_free(sched);
-    ggml_free(ctx);
-    ggml_backend_buffer_free(input_buffer);
-    ggml_free(inputs);
-    ggml_backend_free(cpu);
-    ggml_backend_free(gpu);
+    return ok;
 }
 
-struct activation_merge {
-    ggml_backend_t backend;
-    const ggml_tensor * source;
-    ggml_tensor * misses;
-    ggml_tensor * result;
-    ggml_cgraph * graph;
-};
+// Created in response to https://github.com/ggml-org/llama.cpp/issues/23321
+// Currently, input copies to splits synchronize split execution.
+// CPU split N+1 could overwrite output of split N if this was not copied to backend in time.
+// Mechanism to test: GPU split with long sleep to clog CUDA stream / vk command queue,
+// followed by CPU splits without input, provoking a race condition in the current setup.
+//   GPU: 100ms sleep to clog stream/queue
+//   CPU: produce {55}
+//   GPU: request copy of {55} in CUDA stream, ADD {44}; Output should be {99}
+//   CPU: produce {66}
+//   GPU: increment both {99} and {66} -> {100} and {67}
+//   Correct result is thus {100}, incorrect output is {111} when {55} was overwritten by {66} before the copy started.
+// Note: currently only reproducible on async H2D copy (=pinned memory).
+static test_result test_inputless_splits_scheduling(ggml_backend_t gpu, ggml_backend_t cpu, int64_t tensor_len, int32_t sleep_us, bool use_device_host_buft) {
 
-static bool merge_activation(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph *, void * user_data) {
-    auto & merge = *static_cast<activation_merge *>(user_data);
-    if (src != merge.source) {
-        return false;
-    }
+    const int GPU = 0;
+    const int CPU = 1;
 
-    ggml_backend_tensor_set_async(merge.backend, merge.misses, src->data, 0, ggml_nbytes(src));
-    GGML_ASSERT(ggml_backend_graph_compute_async(merge.backend, merge.graph) == GGML_STATUS_SUCCESS);
-    ggml_backend_tensor_copy_async(merge.backend, backend, merge.result, dst);
+    const std::vector<ggml_backend_t> backends = { gpu, cpu };
 
-    return true;
+    const size_t graph_size = 64;
+
+    ggml_backend_sched_ptr sched = create_test_scheduler(backends, graph_size, use_device_host_buft);
+
+    ggml_init_params params_static = {
+        /*.mem_size   =*/ 4*ggml_tensor_overhead(),
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+
+    ggml_context_ptr ctx_cpu(ggml_init(params_static));
+
+    ggml_tensor * zero_cpu = ggml_new_tensor_1d(ctx_cpu.get(), GGML_TYPE_F32, tensor_len);
+    ggml_set_name(zero_cpu, "zero_cpu");
+
+    ggml_tensor * val55_cpu = ggml_new_tensor_1d(ctx_cpu.get(), GGML_TYPE_F32, tensor_len);
+    ggml_set_name(val55_cpu, "val55_cpu");
+
+    ggml_tensor * val66_cpu = ggml_new_tensor_1d(ctx_cpu.get(), GGML_TYPE_F32, tensor_len);
+    ggml_set_name(val66_cpu, "val66_cpu");
+
+    ggml_backend_buffer_ptr buf_cpu(ggml_backend_alloc_ctx_tensors(ctx_cpu.get(), cpu));
+    GGML_ASSERT(buf_cpu != nullptr);
+
+    ggml_context_ptr ctx_gpu(ggml_init(params_static));
+
+    ggml_tensor * zero_gpu = ggml_new_tensor_1d(ctx_gpu.get(), GGML_TYPE_F32, tensor_len);
+    ggml_set_name(zero_gpu, "zero_gpu");
+
+    ggml_tensor * one_gpu = ggml_new_tensor_1d(ctx_gpu.get(), GGML_TYPE_F32, tensor_len);
+    ggml_set_name(one_gpu, "one_gpu");
+
+    ggml_tensor * val44_gpu = ggml_new_tensor_1d(ctx_gpu.get(), GGML_TYPE_F32, tensor_len);
+    ggml_set_name(val44_gpu, "val44_gpu");
+
+    ggml_backend_buffer_ptr buf_gpu(ggml_backend_alloc_ctx_tensors(ctx_gpu.get(), gpu));
+    GGML_ASSERT(buf_gpu != nullptr);
+
+    std::vector<float> data(tensor_len);
+
+    std::fill(data.begin(), data.end(), 0.0f);
+    ggml_backend_tensor_set(zero_cpu, data.data(), 0, ggml_nbytes(zero_cpu));
+    ggml_backend_tensor_set(zero_gpu, data.data(), 0, ggml_nbytes(zero_gpu));
+
+    std::fill(data.begin(), data.end(), 1.0f);
+    ggml_backend_tensor_set(one_gpu, data.data(), 0, ggml_nbytes(one_gpu));
+
+    std::fill(data.begin(), data.end(), 44.0f);
+    ggml_backend_tensor_set(val44_gpu, data.data(), 0, ggml_nbytes(val44_gpu));
+
+    std::fill(data.begin(), data.end(), 55.0f);
+    ggml_backend_tensor_set(val55_cpu, data.data(), 0, ggml_nbytes(val55_cpu));
+
+    std::fill(data.begin(), data.end(), 66.0f);
+    ggml_backend_tensor_set(val66_cpu, data.data(), 0, ggml_nbytes(val66_cpu));
+
+    ggml_init_params params_compute = {
+        /*.mem_size   =*/ (graph_size + 8)*ggml_tensor_overhead() + ggml_graph_overhead_custom(graph_size, false),
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context_ptr ctx_compute(ggml_init(params_compute));
+
+    helper_graph g(ctx_compute.get(), graph_size);
+
+    // GPU: add then sleep - occupies the GPU while later splits run
+    ggml_tensor * delayed = g.add(ggml_add(ctx_compute.get(), zero_gpu, one_gpu), GPU);
+    ggml_set_name(delayed, "to_delay");
+    delayed = g.add(ggml_sleep(ctx_compute.get(), delayed, sleep_us), GPU);
+    ggml_set_name(delayed, "delayed");
+
+    // CPU: 0 + 55 -> 55
+    ggml_tensor * v55 = g.add(ggml_add(ctx_compute.get(), zero_cpu, val55_cpu), CPU);
+    ggml_set_name(v55, "v55");
+
+    // GPU: 55 + 44 -> 99
+    ggml_tensor * v99 = g.add(ggml_add(ctx_compute.get(), v55, val44_gpu), GPU);
+    ggml_set_name(v99, "v99");
+
+    // CPU: 0 + 66 -> 66
+    ggml_tensor * v66 = g.add(ggml_add(ctx_compute.get(), zero_cpu, val66_cpu), CPU);
+    ggml_set_name(v66, "v66");
+
+    // GPU: increment both of the previous split outputs
+    ggml_tensor * out99 = g.add(ggml_add(ctx_compute.get(), v99, one_gpu), GPU);
+    ggml_set_name(out99, "out99");
+
+    ggml_tensor * out66 = g.add(ggml_add(ctx_compute.get(), v66, one_gpu), GPU);
+    ggml_set_name(out66, "out66");
+
+    ggml_set_output(delayed);
+    ggml_set_output(out99);
+    ggml_set_output(out66);
+
+    const test_result ok = run_and_check(sched.get(), g, backends, {
+        { delayed, 1.0f   },
+        { out99,   100.0f },
+        { out66,   67.0f  },
+    }, tensor_len);
+
+    // the race needs the allocator to reuse the memory of the first CPU split for the second one
+    note("v55 and v66 %s (v55=%p v66=%p)", v55->data == v66->data ? "alias" : "do not alias", v55->data, v66->data);
+
+    return ok;
 }
 
-static void test_activation_merge(ggml_backend_dev_t dev, bool parallel, bool mixed_sources) {
-    constexpr int n = 65536, iterations = 12;
-    ggml_backend_t gpu = ggml_backend_dev_init(dev, nullptr);
-    ggml_backend_t cached = ggml_backend_dev_init(dev, nullptr);
-    ggml_backend_t other = mixed_sources ? ggml_backend_dev_init(dev, nullptr) : nullptr;
-    ggml_backend_t cpu = ggml_backend_cpu_init();
-    GGML_ASSERT(gpu && cached && cpu && (!mixed_sources || other));
-    ggml_backend_cpu_set_n_threads(cpu, 4);
+// Test that all async backends transmit their activations to the following async backend correctly. No user inputs tested.
+static test_result test_chain_all_backends(const std::vector<ggml_backend_t> & backends, int64_t tensor_len, int32_t sleep_us,
+        bool use_device_host_buft) {
 
-    ggml_backend_t backends[] = { gpu, mixed_sources ? other : cpu, cpu };
-    auto sched = ggml_backend_sched_new(backends, nullptr, mixed_sources ? 3 : 2, 128, parallel, true);
+    const int n_backends = (int) backends.size();
 
-    auto inputs = ggml_init({ 2*ggml_tensor_overhead(), nullptr, true });
-    auto x = ggml_new_tensor_1d(inputs, GGML_TYPE_F32, n);
-    auto y = ggml_new_tensor_1d(inputs, GGML_TYPE_F32, n);
-    ggml_set_input(x);
-    ggml_set_input(y);
-    auto input_buffer = ggml_backend_alloc_ctx_tensors(inputs, cpu);
-    GGML_ASSERT(input_buffer);
+    std::vector<int> seq;
 
-    auto merge_ctx = ggml_init({ 8*ggml_tensor_overhead() + ggml_graph_overhead_custom(16, false), nullptr, true });
-    auto misses = ggml_new_tensor_1d(merge_ctx, GGML_TYPE_F32, n);
-    auto resident = ggml_new_tensor_1d(merge_ctx, GGML_TYPE_F32, n);
-    auto result = ggml_add(merge_ctx, misses, ggml_scale(merge_ctx, resident, -0.5f));
-    auto merge_graph = ggml_new_graph_custom(merge_ctx, 16, false);
-    ggml_build_forward_expand(merge_graph, result);
-    auto merge_buffer = ggml_backend_alloc_ctx_tensors(merge_ctx, cached);
-    GGML_ASSERT(merge_buffer);
+    auto push = [&](int b) {
+        if (seq.empty() || seq.back() != b) {
+            seq.push_back(b);
+        }
+    };
 
-    std::vector<float> values(n), actual(n*iterations);
-    for (int i = 0; i < n; ++i) {
-        values[i] = float(i % 17 - 8);
-    }
-
-    ggml_backend_tensor_set(resident, values.data(), 0, ggml_nbytes(resident));
-
-    auto ctx = ggml_init({ 16*ggml_tensor_overhead() + ggml_graph_overhead_custom(128, false), nullptr, true });
-    auto a = ggml_scale(ctx, x, 2);
-    ggml_backend_sched_set_tensor_backend(sched, a, cpu);
-
-    auto y_gpu = mixed_sources ? ggml_scale(ctx, y, 1) : y;
-    if (mixed_sources) {
-        ggml_backend_sched_set_tensor_backend(sched, y_gpu, other);
-    }
-
-    auto out = ggml_add(ctx, a, y_gpu);
-    ggml_backend_sched_set_tensor_backend(sched, out, gpu);
-
-    auto b = ggml_scale(ctx, out, 3);
-    ggml_backend_sched_set_tensor_backend(sched, b, cpu);
-
-    out = ggml_add(ctx, b, y);
-    ggml_backend_sched_set_tensor_backend(sched, out, gpu);
-
-    ggml_set_output(out);
-    auto graph = ggml_new_graph_custom(ctx, 128, false);
-    ggml_build_forward_expand(graph, out);
-
-    activation_merge merge = { cached, a, misses, result, merge_graph };
-    ggml_backend_sched_set_copy_callback(sched, merge_activation, &merge);
-    GGML_ASSERT(ggml_backend_sched_alloc_graph(sched, graph));
-
-    for (int iteration = 0; iteration < iterations; ++iteration) {
-        std::fill(values.begin(), values.end(), float(iteration + 1));
-        ggml_backend_tensor_set(x, values.data(), 0, ggml_nbytes(x));
-        std::fill(values.begin(), values.end(), float(iteration + 2));
-        ggml_backend_tensor_set(y, values.data(), 0, ggml_nbytes(y));
-        GGML_ASSERT(ggml_backend_sched_graph_compute_async(sched, graph) == GGML_STATUS_SUCCESS);
-
-        ggml_backend_tensor_get_async(gpu, out, actual.data() + iteration*n, 0, ggml_nbytes(out));
-    }
-
-    ggml_backend_sched_synchronize(sched);
-
-    for (int iteration = 0; iteration < iterations; ++iteration) {
-        for (int i = 0; i < n; ++i) {
-            const float expected = 6*(iteration + 1) + 4*(iteration + 2) - 1.5f*(i % 17 - 8);
-            GGML_ASSERT(actual[iteration*n + i] == expected);
+    for (int i = 0; i < n_backends; i++) {
+        for (int j = 0; j < n_backends; j++) {
+            if (i != j) {
+                push(i);
+                push(j);
+            }
         }
     }
 
-    printf("%s: cross-stream activation merge parallel=%d mixed_sources=%d PASS\n", ggml_backend_dev_name(dev), parallel, mixed_sources);
+    const size_t n_nodes    = seq.size();
+    const size_t n_sleeps   = sleep_us > 0 ? n_nodes : 0; // one sleep per split
+    const size_t graph_size = n_nodes + n_sleeps + n_backends + 1; // see sched->hash_set FIXME, one "one" per backend plus the "zero" that starts the chain
 
-    ggml_backend_sched_free(sched);
-    ggml_free(ctx);
-    ggml_backend_synchronize(cached);
-    ggml_backend_buffer_free(merge_buffer);
-    ggml_free(merge_ctx);
-    ggml_backend_buffer_free(input_buffer);
-    ggml_free(inputs);
-    ggml_backend_free(cpu);
-    ggml_backend_free(cached);
-    ggml_backend_free(gpu);
-    if (other != nullptr) {
-        ggml_backend_free(other);
+    backend_consts consts(backends, tensor_len);
+
+    ggml_backend_sched_ptr sched = create_test_scheduler(backends, graph_size, use_device_host_buft);
+
+    ggml_init_params params_compute = {
+        /*.mem_size   =*/ (graph_size + 8)*ggml_tensor_overhead() + ggml_graph_overhead_custom(graph_size, false),
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context_ptr ctx_compute(ggml_init(params_compute));
+
+    helper_graph g(ctx_compute.get(), graph_size);
+
+    ggml_tensor * out = nullptr;
+    for (size_t k = 0; k < n_nodes; k++) {
+        const int b = seq[k];
+
+        out = g.add(ggml_add(ctx_compute.get(), k == 0 ? consts.zero[b] : out, consts.one[b]), b);
+
+        // the sleep keeps the backend busy, so that the next one has to wait for this split
+        if (sleep_us > 0) {
+            out = g.add(ggml_sleep(ctx_compute.get(), out, sleep_us), b);
+        }
     }
+    ggml_set_name(out, "out");
+    ggml_set_output(out);
+
+    const test_result ok = run_and_check(sched.get(), g, backends, {{ out, float(n_nodes) }}, tensor_len);
+
+    return ok;
 }
 
-struct expert_cache_copy_data {
-    ggml_backend_cpu_expert_cache_t cache;
-    ggml_backend_cpu_expert_cache_copy_t copy;
-    uint64_t copies = 0;
-};
+// Tests data transfer between all combinations of backend pairs
+// The receiving split takes one activation from the sender plus n_inputs user inputs
+static test_result test_pair_user_inputs(const std::vector<ggml_backend_t> & backends, int b_send, int b_recv, int64_t tensor_len,
+        int n_inputs, bool inputs_on_sender, bool parallel, bool use_device_host_buft) {
 
-static bool copy_cached_activation(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph *, void * data) {
-    auto & state = *static_cast<expert_cache_copy_data *>(data);
-    if (!state.copy(state.cache, backend, src, dst)) {
-        return false;
+    const size_t graph_size = 64;
+
+    backend_consts consts(backends, tensor_len);
+
+    ggml_backend_sched_ptr sched = create_test_scheduler(backends, graph_size, use_device_host_buft, parallel);
+
+    // placing the inputs on the sender makes the receiving split copy all of them, placing them on the
+    // receiver leaves the activation as its only input
+    const int b_inputs = inputs_on_sender ? b_send : b_recv;
+
+    ggml_init_params params_inputs = {
+        /*.mem_size   =*/ n_inputs*ggml_tensor_overhead(),
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context_ptr ctx_inputs(ggml_init(params_inputs));
+
+    std::vector<ggml_tensor *> inputs;
+    for (int k = 0; k < n_inputs; k++) {
+        ggml_tensor * in = ggml_new_tensor_1d(ctx_inputs.get(), GGML_TYPE_F32, tensor_len);
+        ggml_format_name(in, "in%d", k);
+        ggml_set_input(in);
+        inputs.push_back(in);
     }
-    ++state.copies;
-    return true;
-}
 
-struct expert_cache_result {
-    std::vector<float> output;
-    std::vector<float> observed;
-    uint64_t copies = 0;
-};
+    ggml_backend_buffer_ptr buf_inputs(ggml_backend_alloc_ctx_tensors(ctx_inputs.get(), backends[b_inputs]));
+    GGML_ASSERT(buf_inputs != nullptr);
 
-static void test_expert_cache_unpack(ggml_backend_dev_t dev) {
-    auto reg = ggml_backend_dev_backend_reg(dev);
-    auto extras = (ggml_backend_dev_get_extra_bufts_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_dev_get_extra_bufts");
-    using unpack_t = bool (*)(const ggml_tensor *, int32_t, void *, size_t);
-    auto unpack = (unpack_t) ggml_backend_reg_get_proc_address(reg, "ggml_cpu_expert_cache_unpack");
-    GGML_ASSERT(unpack);
-    ggml_backend_buffer_type_t buft = nullptr;
-    if (extras) {
-        for (auto p = extras(dev); p && *p; ++p) {
-            if (strcmp(ggml_backend_buft_name(*p), "CPU_REPACK") == 0) {
-                buft = *p;
+    std::vector<float> data(tensor_len);
+    std::fill(data.begin(), data.end(), 1.0f);
+    for (ggml_tensor * in : inputs) {
+        ggml_backend_tensor_set(in, data.data(), 0, ggml_nbytes(in));
+    }
+
+    ggml_init_params params_compute = {
+        /*.mem_size   =*/ (graph_size + 8)*ggml_tensor_overhead() + ggml_graph_overhead_custom(graph_size, false),
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context_ptr ctx_compute(ggml_init(params_compute));
+
+    helper_graph g(ctx_compute.get(), graph_size);
+
+    ggml_tensor * out = g.add(ggml_add(ctx_compute.get(), consts.zero[b_send], consts.one[b_send]), b_send);
+
+    for (ggml_tensor * in : inputs) {
+        out = g.add(ggml_add(ctx_compute.get(), out, in), b_recv);
+    }
+    ggml_set_name(out, "out");
+    ggml_set_output(out);
+
+    test_result ok = run_and_check(sched.get(), g, backends, {{ out, float(1 + n_inputs) }}, tensor_len);
+
+    for (ggml_tensor * in : inputs) {
+        if (ok != TEST_OK) {
+            break;
+        }
+        ggml_backend_tensor_get(in, data.data(), 0, ggml_nbytes(in));
+        for (int64_t i = 0; i < tensor_len; i++) {
+            if (data[i] != 1.0f) {
+                ok = fail("%s[%" PRId64 "] = %f after compute, expected 1.000000 - the input was modified", ggml_get_name(in), i, data[i]);
                 break;
             }
         }
     }
-    if (!buft) {
-        printf("%s: expert cache native layout SKIP (CPU_REPACK unavailable)\n", ggml_backend_dev_name(dev));
-        return;
-    }
 
-    std::mt19937 rng(1234);
-    for (ggml_type type : {
-            GGML_TYPE_ZNQ2_M, GGML_TYPE_ZNQ2_L, GGML_TYPE_ZNQ3_S,
-            GGML_TYPE_ZNQ3_M, GGML_TYPE_ZNQ3_L, GGML_TYPE_ZNQ4_S,
-            GGML_TYPE_ZNQ4_M, GGML_TYPE_ZNQ4_L, GGML_TYPE_ZNQ5_S,
-            GGML_TYPE_ZNQ5_M, GGML_TYPE_ZNQ5_L, GGML_TYPE_ZNQ6_S,
-            GGML_TYPE_ZNQ6_M, GGML_TYPE_ZNQ6_L, GGML_TYPE_ZNQ7_S,
-            GGML_TYPE_ZNQ7_M, GGML_TYPE_ZNQ7_L, GGML_TYPE_ZNQ2_S, GGML_TYPE_ZNQ2_SM, GGML_TYPE_ZNQ3_SM, GGML_TYPE_ZNQ4_SM, GGML_TYPE_ZNQ5_SM, GGML_TYPE_ZNQ6_SM, GGML_TYPE_ZNQ7_SM }) {
-        int cases = 0;
-        for (int columns : { 32, 96, 544 }) {
-            for (int rows : { 8, 24 }) {
-                auto ctx = ggml_init({ ggml_tensor_overhead(), nullptr, true });
-                auto tensor = ggml_new_tensor_3d(ctx, type, columns, rows, 3);
-                auto buffer = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
-                GGML_ASSERT(buffer);
-                if (tensor->extra != nullptr) {
-                    const size_t bytes = tensor->nb[2];
-                    std::vector<uint8_t> native(ggml_nbytes(tensor));
-                    std::vector<uint8_t> restored(bytes + 64, 0xa5);
-                    auto * dst = restored.data() + 32;
-                    for (int pattern = 0; pattern < 4; ++pattern) {
-                        for (size_t i = 0; i < native.size(); ++i) {
-                            native[i] = pattern == 0 ? 0 : pattern == 1 ? 0xff : pattern == 2 ? (1u << (i % 8)) : rng();
-                        }
-                        ggml_backend_tensor_set(tensor, native.data(), 0, native.size());
-                        for (int expert = 0; expert < 3; ++expert) {
-                            GGML_ASSERT(unpack(tensor, expert, dst, bytes));
-                            GGML_ASSERT(memcmp(dst, native.data() + expert * bytes, bytes) == 0);
-                            for (size_t i = 0; i < 32; ++i) {
-                                GGML_ASSERT(restored[i] == 0xa5 && restored[bytes + 32 + i] == 0xa5);
-                            }
-                            ++cases;
-                        }
-                    }
-                    GGML_ASSERT(!unpack(tensor, -1, dst, bytes));
-                    GGML_ASSERT(!unpack(tensor, 3, dst, bytes));
-                    GGML_ASSERT(!unpack(tensor, 0, dst, bytes - 1));
-                    GGML_ASSERT(!unpack(tensor, 0, dst, bytes + 1));
-                    GGML_ASSERT(!unpack(tensor, 0, nullptr, bytes));
-                }
-                ggml_backend_buffer_free(buffer);
-                ggml_free(ctx);
-            }
-        }
-        printf("%s: expert cache native layout type=%s %s (%d byte-exact expert checks)\n",
-                ggml_backend_dev_name(dev), ggml_type_name(type), cases ? "PASS" : "SKIP (unsupported CPU ISA)", cases);
-    }
+    return ok;
 }
 
-static void test_expert_cache_reuse(ggml_backend_dev_t dev, bool parallel, ggml_type type, bool relu_squared, int gate_up_layout = 0) {
-    auto cpu = ggml_backend_cpu_init();
-    GGML_ASSERT(cpu);
-    auto cpu_dev = ggml_backend_get_device(cpu);
-    auto reg = ggml_backend_dev_backend_reg(cpu_dev);
-    auto extras = (ggml_backend_dev_get_extra_bufts_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_dev_get_extra_bufts");
-    auto create = (ggml_backend_cpu_expert_cache_create_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cpu_expert_cache_create");
-    auto free_cache = (ggml_backend_cpu_expert_cache_free_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cpu_expert_cache_free");
-    auto add_device = (ggml_backend_cpu_expert_cache_add_device_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cpu_expert_cache_add_device");
-    auto register_weights = (ggml_backend_cpu_expert_cache_register_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cpu_expert_cache_register");
-    auto set_cache = (ggml_backend_cpu_set_expert_cache_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cpu_set_expert_cache");
-    auto prepare = (ggml_backend_cpu_expert_cache_prepare_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cpu_expert_cache_prepare");
-    auto copy = (ggml_backend_cpu_expert_cache_copy_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cpu_expert_cache_copy");
-    auto cache_device = (ggml_backend_cpu_expert_cache_device_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cpu_expert_cache_device");
-    auto offload_device = (ggml_backend_cpu_expert_cache_device_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cpu_expert_cache_offload_device");
-    auto memory = (ggml_backend_cpu_expert_cache_memory_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cpu_expert_cache_memory");
-    auto hits = (ggml_backend_cpu_expert_cache_hits_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cpu_expert_cache_hits");
-    GGML_ASSERT(create && free_cache && add_device && register_weights && set_cache && prepare && copy && cache_device && offload_device && memory && hits);
-    const bool repacked = type == GGML_TYPE_ZNQ2_M || type == GGML_TYPE_ZNQ2_L || type == GGML_TYPE_ZNQ3_S || type == GGML_TYPE_ZNQ3_M || type == GGML_TYPE_ZNQ3_L || type == GGML_TYPE_ZNQ4_S || type == GGML_TYPE_ZNQ4_M || type == GGML_TYPE_ZNQ4_L || type == GGML_TYPE_ZNQ5_S || type == GGML_TYPE_ZNQ5_M || type == GGML_TYPE_ZNQ5_L || type == GGML_TYPE_ZNQ6_S || type == GGML_TYPE_ZNQ6_M || type == GGML_TYPE_ZNQ6_L || type == GGML_TYPE_ZNQ7_S || type == GGML_TYPE_ZNQ7_M || type == GGML_TYPE_ZNQ7_L || type == GGML_TYPE_ZNQ2_S || type == GGML_TYPE_ZNQ2_SM || type == GGML_TYPE_ZNQ3_SM || type == GGML_TYPE_ZNQ4_SM || type == GGML_TYPE_ZNQ5_SM || type == GGML_TYPE_ZNQ6_SM || type == GGML_TYPE_ZNQ7_SM;
-    auto buft = ggml_backend_cpu_buffer_type();
-    if (repacked) {
-        buft = nullptr;
-        if (extras) {
-            for (auto p = extras(cpu_dev); p && *p; ++p) {
-                if (strcmp(ggml_backend_buft_name(*p), "CPU_REPACK") == 0) {
-                    buft = *p;
-                }
-            }
+// Tests that the user can overwrite an input as soon as ggml_backend_sched_graph_compute_async returns.
+// The same graph is computed twice without synchronizing in between:
+//   GPU: 0 + 1 -> sleep -> + in
+// The first compute keeps the GPU busy, so the copy of the input of the second compute is queued behind the sleep.
+// The input is overwritten with {100} right after the second compute is submitted.
+// Correct result is {1 + 2} = {3}, incorrect output is {101} when the copy read the input after it was overwritten.
+static test_result test_user_input_overwrite_after_async(ggml_backend_t gpu, ggml_backend_t cpu, int64_t tensor_len,
+        int32_t sleep_us, bool parallel, bool use_device_host_buft) {
+
+    const int GPU = 0;
+
+    const std::vector<ggml_backend_t> backends = { gpu, cpu };
+
+    const size_t graph_size = 64;
+
+    backend_consts consts(backends, tensor_len);
+
+    ggml_backend_sched_ptr sched = create_test_scheduler(backends, graph_size, use_device_host_buft, parallel);
+
+    ggml_init_params params_input = {
+        /*.mem_size   =*/ ggml_tensor_overhead(),
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context_ptr ctx_input(ggml_init(params_input));
+
+    ggml_tensor * in = ggml_new_tensor_1d(ctx_input.get(), GGML_TYPE_F32, tensor_len);
+    ggml_set_name(in, "in");
+    ggml_set_input(in);
+
+    // the same buffer type as the CPU backend of the scheduler, pinned memory makes the copy of the input async
+    ggml_backend_buffer_type_t buft_input = ggml_backend_get_default_buffer_type(cpu);
+    if (use_device_host_buft) {
+        ggml_backend_buffer_type_t host = ggml_backend_dev_host_buffer_type(ggml_backend_get_device(gpu));
+        if (host != nullptr) {
+            buft_input = host;
         }
-        if (!buft) {
-            printf("%s: expert cache type=%s SKIP (CPU_REPACK unavailable)\n", ggml_backend_dev_name(dev), ggml_type_name(type));
-            ggml_backend_free(cpu);
-            return;
+    }
+    ggml_backend_buffer_ptr buf_input(ggml_backend_alloc_ctx_tensors_from_buft(ctx_input.get(), buft_input));
+    GGML_ASSERT(buf_input != nullptr);
+
+    ggml_init_params params_compute = {
+        /*.mem_size   =*/ (graph_size + 8)*ggml_tensor_overhead() + ggml_graph_overhead_custom(graph_size, false),
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context_ptr ctx_compute(ggml_init(params_compute));
+
+    helper_graph g(ctx_compute.get(), graph_size);
+
+    ggml_tensor * delayed = g.add(ggml_add(ctx_compute.get(), consts.zero[GPU], consts.one[GPU]), GPU);
+    delayed = g.add(ggml_sleep(ctx_compute.get(), delayed, sleep_us), GPU);
+
+    ggml_tensor * out = g.add(ggml_add(ctx_compute.get(), delayed, in), GPU);
+    ggml_set_name(out, "out");
+    ggml_set_output(out);
+
+    for (size_t i = 0; i < g.nodes.size(); i++) {
+        if (!backend_supports_op(gpu, g.nodes[i])) {
+            return skip("%s does not support %s", ggml_backend_name(gpu), ggml_op_name(g.nodes[i]->op));
         }
     }
 
-    auto gpu = ggml_backend_dev_init(dev, nullptr);
-    GGML_ASSERT(gpu);
-    ggml_backend_cpu_set_n_threads(cpu, 4);
-    constexpr int dim = 256, experts = 4, used = 2, layers = 2;
-    GGML_ASSERT(!relu_squared || gate_up_layout == 0);
-    const int first_part = relu_squared ? 1 : 0;
-    ggml_context * weights[3] = {};
-    ggml_backend_buffer_t weight_buffers[3] = {};
-    ggml_tensor * w[layers][3] = {};
-    const char * parts[] = { "gate", "up", "down" };
-    std::vector<float> values(dim*dim*experts), importance(dim, 1);
-    std::mt19937 rng(1234);
-    std::uniform_real_distribution<float> distribution(-0.02f, 0.02f);
-    for (int part = first_part; part < 3; ++part) {
-        if (gate_up_layout != 0 && part == 1) {
+    ggml_backend_sched_reset(sched.get());
+    for (ggml_tensor * node : g.nodes) {
+        ggml_backend_sched_set_tensor_backend(sched.get(), node, gpu);
+    }
+    if (!ggml_backend_sched_alloc_graph(sched.get(), g.gf)) {
+        return fail("failed to allocate the graph");
+    }
+
+    std::vector<float> data(tensor_len);
+
+    for (float value : { 1.0f, 2.0f }) {
+        std::fill(data.begin(), data.end(), value);
+        ggml_backend_tensor_set(in, data.data(), 0, ggml_nbytes(in));
+
+        if (ggml_backend_sched_graph_compute_async(sched.get(), g.gf) != GGML_STATUS_SUCCESS) {
+            return fail("failed to compute the graph");
+        }
+    }
+
+    std::fill(data.begin(), data.end(), 100.0f);
+    ggml_backend_tensor_set(in, data.data(), 0, ggml_nbytes(in));
+
+    ggml_backend_sched_synchronize(sched.get());
+
+    ggml_backend_tensor_get(out, data.data(), 0, ggml_nbytes(out));
+    for (int64_t i = 0; i < tensor_len; i++) {
+        if (data[i] != 3.0f) {
+            return fail("%s[%" PRId64 "] = %f, expected 3.000000 - the input was read after it was overwritten", ggml_get_name(out), i, data[i]);
+        }
+    }
+
+    return TEST_OK;
+}
+
+// Tests Y-shaped scheduling: two parallel lanes merging into 1. Lane A and B, merging into a single split.
+// The lanes join in a final split on backend_a that receives one activation from each of the two backend_b splits.
+static test_result test_y_shaped_graph(const std::vector<ggml_backend_t> & backends, int backend_a, int backend_b, int64_t tensor_len,
+        int32_t sleep_us, bool use_device_host_buft) {
+
+    const size_t graph_size = 64;
+
+    backend_consts consts(backends, tensor_len);
+
+    ggml_backend_sched_ptr sched = create_test_scheduler(backends, graph_size, use_device_host_buft);
+
+    ggml_init_params params_compute = {
+        /*.mem_size   =*/ (graph_size + 8)*ggml_tensor_overhead() + ggml_graph_overhead_custom(graph_size, false),
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context_ptr ctx_compute(ggml_init(params_compute));
+
+    helper_graph g(ctx_compute.get(), graph_size);
+
+    ggml_tensor * seed_a = g.add(ggml_add(ctx_compute.get(), consts.zero[backend_a], consts.one[backend_a]), backend_a);
+    ggml_set_name(seed_a, "seed_a");
+
+    // only lane a sleeps, so that lane b is scheduled while it is still running
+    if (sleep_us > 0) {
+        seed_a = g.add(ggml_sleep(ctx_compute.get(), seed_a, sleep_us), backend_a);
+        ggml_set_name(seed_a, "seed_a_delayed");
+    }
+
+    ggml_tensor * lane_a = g.add(ggml_add(ctx_compute.get(), seed_a, consts.one[backend_b]), backend_b);
+    ggml_set_name(lane_a, "lane_a");
+
+    if (sleep_us > 0) {
+        lane_a = g.add(ggml_sleep(ctx_compute.get(), lane_a, sleep_us), backend_b);
+        ggml_set_name(lane_a, "lane_a_delayed");
+    }
+
+    ggml_tensor * seed_b = g.add(ggml_add(ctx_compute.get(), consts.zero[backend_a], consts.one[backend_a]), backend_a);
+    ggml_set_name(seed_b, "seed_b");
+
+    ggml_tensor * lane_b = g.add(ggml_add(ctx_compute.get(), seed_b, consts.one[backend_b]), backend_b);
+    ggml_set_name(lane_b, "lane_b");
+
+    // neither lane ends on backend_a, so both activations are inputs of the last split
+    ggml_tensor * out = g.add(ggml_add(ctx_compute.get(), lane_a, lane_b), backend_a);
+    ggml_set_name(out, "out");
+    ggml_set_output(out);
+
+    const test_result ok = run_and_check(sched.get(), g, backends, {{ out, 4.0f }}, tensor_len);
+
+    return ok;
+}
+
+static const char * dev_type_name(enum ggml_backend_dev_type type) {
+    switch (type) {
+        case GGML_BACKEND_DEVICE_TYPE_CPU:   return "CPU";
+        case GGML_BACKEND_DEVICE_TYPE_GPU:   return "GPU";
+        case GGML_BACKEND_DEVICE_TYPE_IGPU:  return "IGPU";
+        case GGML_BACKEND_DEVICE_TYPE_ACCEL: return "ACCEL";
+        case GGML_BACKEND_DEVICE_TYPE_META:  return "META";
+    }
+    return "UNKNOWN";
+}
+
+static bool initialize_backends(std::vector<ggml_backend_ptr> & backends) {
+
+    // cf. GGML_SCHED_MAX_BACKENDS
+    const size_t max_backends = 16;
+
+    for (size_t i = 0; i < ggml_backend_dev_count() && backends.size() + 1 < max_backends; i++) {
+        ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+        log_maybe("device %2zu: %-10s %-5s (%s)\n", i, ggml_backend_dev_name(dev),
+                dev_type_name(ggml_backend_dev_type(dev)), ggml_backend_dev_description(dev));
+
+        const enum ggml_backend_dev_type type = ggml_backend_dev_type(dev);
+        // Exclude ACCEL devices as they run in tandem with the CPU backend and only implement matmul, the tests here require ADD
+        if (type == GGML_BACKEND_DEVICE_TYPE_CPU || type == GGML_BACKEND_DEVICE_TYPE_ACCEL) {
             continue;
         }
-        const int rows = gate_up_layout != 0 && part == 0 ? 2 * dim : dim;
-        values.resize(dim * rows * experts);
-        // Registration must join a layer even when its projections have different host buffers.
-        weights[part] = ggml_init({ layers*ggml_tensor_overhead(), nullptr, true });
-        for (int layer = 0; layer < layers; ++layer) {
-            w[layer][part] = ggml_new_tensor_3d(weights[part], type, dim, rows, experts);
-            char name[64];
-            snprintf(name, sizeof(name), "blk.%d.ffn_%s_exps.weight", layer, gate_up_layout != 0 && part == 0 ? "gate_up" : parts[part]);
-            ggml_set_name(w[layer][part], name);
+
+        ggml_backend_t backend = ggml_backend_dev_init(dev, nullptr);
+        if (backend == nullptr) {
+            printf("failed to initialize %s, skipping it\n", ggml_backend_dev_name(dev));
+            continue;
         }
-        weight_buffers[part] = ggml_backend_alloc_ctx_tensors_from_buft(weights[part], buft);
-        GGML_ASSERT(weight_buffers[part]);
-        ggml_backend_buffer_set_usage(weight_buffers[part], GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
-        for (int layer = 0; layer < layers; ++layer) {
-            for (size_t i = 0; i < values.size(); ++i) {
-                values[i] = distribution(rng);
-            }
-            if (type == GGML_TYPE_F32) {
-                ggml_backend_tensor_set(w[layer][part], values.data(), 0, ggml_nbytes(w[layer][part]));
-            } else {
-                std::vector<unsigned char> quant(ggml_nbytes(w[layer][part]));
-                GGML_ASSERT(ggml_quantize_chunk(type, values.data(), quant.data(), 0, rows*experts, dim, importance.data()) == quant.size());
-                ggml_backend_tensor_set(w[layer][part], quant.data(), 0, quant.size());
-            }
-        }
+
+        backends.emplace_back(backend);
     }
 
-    auto start_cache = [&](ggml_backend_t backend) {
-        auto cache = create();
-        GGML_ASSERT(cache);
-        GGML_ASSERT(add_device(cache, 2, 0, type == GGML_TYPE_ZNQ3_M ? 2 : 1, dev));
-        for (int layer = 0; layer < layers; ++layer) {
-            for (int part = first_part; part < 3; ++part) {
-                if (w[layer][part]) {
-                    register_weights(cache, dev, w[layer][part]);
-                }
-            }
-        }
-        GGML_ASSERT(memory(cache, dev) == 0);
-        GGML_ASSERT(hits(cache) == 0);
-        set_cache(backend, cache);
-        return cache;
-    };
-    auto stop_cache = [&](ggml_backend_t backend, ggml_backend_cpu_expert_cache_t cache) {
-        set_cache(backend, nullptr);
-        free_cache(cache);
-    };
-
-    auto run = [&](ggml_backend_cpu_expert_cache_t cache, ggml_backend_t cpu_backend, int tokens, int pattern, int mode, int repeats) {
-        ggml_backend_t backends[] = { gpu, cpu_backend };
-        auto sched = ggml_backend_sched_new(backends, nullptr, 2, 128, parallel, true);
-        GGML_ASSERT(sched);
-        expert_cache_copy_data copy_data { cache, copy };
-        if (cache) {
-            ggml_backend_sched_set_copy_callback(sched, copy_cached_activation, &copy_data);
-        }
-        auto ctx = ggml_init({ 64*ggml_tensor_overhead() + ggml_graph_overhead_custom(128, false), nullptr, true });
-        auto x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, dim, 1, tokens);
-        auto ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, used, tokens);
-        auto scales = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, used, tokens);
-        ggml_set_input(x);
-        ggml_set_input(ids);
-        ggml_set_input(scales);
-        ggml_tensor * outputs[layers];
-        ggml_tensor * down_ops[layers];
-        ggml_tensor * up_ops[layers];
-        for (int layer = 0; layer < layers; ++layer) {
-            ggml_tensor * gate = nullptr;
-            ggml_tensor * up = nullptr;
-            if (gate_up_layout != 0) {
-                auto gate_up = ggml_mul_mat_id(ctx, w[layer][0], x, ids);
-                ggml_backend_sched_set_tensor_backend(sched, gate_up, cpu_backend);
-                const size_t half = dim * gate_up->nb[0];
-                gate = ggml_view_3d(ctx, gate_up, dim, used, tokens, gate_up->nb[1], gate_up->nb[2], gate_up_layout == 2 ? half : 0);
-                up = ggml_view_3d(ctx, gate_up, dim, used, tokens, gate_up->nb[1], gate_up->nb[2], gate_up_layout == 1 ? half : 0);
-            } else {
-                up = ggml_mul_mat_id(ctx, w[layer][1], x, ids);
-                if (!relu_squared) {
-                    gate = ggml_mul_mat_id(ctx, w[layer][0], x, ids);
-                    ggml_backend_sched_set_tensor_backend(sched, gate, cpu_backend);
-                }
-            }
-            up_ops[layer] = up;
-            ggml_backend_sched_set_tensor_backend(sched, up, cpu_backend);
-            ggml_tensor * act;
-            if (relu_squared) {
-                auto relu = ggml_relu(ctx, up);
-                ggml_backend_sched_set_tensor_backend(sched, relu, cpu_backend);
-                act = ggml_sqr(ctx, relu);
-            } else {
-                act = ggml_glu_split(ctx, gate, up, GGML_GLU_OP_SWIGLU);
-            }
-            // Down consumes a different activation for each selected expert, not broadcast input.
-            GGML_ASSERT(act->ne[1] == used && act->ne[2] == tokens);
-            auto down = ggml_mul_mat_id(ctx, w[layer][2], act, ids);
-            down_ops[layer] = down;
-            ggml_backend_sched_set_tensor_backend(sched, act, cpu_backend);
-            ggml_backend_sched_set_tensor_backend(sched, down, cpu_backend);
-            if (cache) {
-                GGML_ASSERT(cache_device(cache, down) == dev);
-                GGML_ASSERT(offload_device(cache, down) == (tokens <= 128 ? dev : nullptr));
-            }
-            auto weighted = ggml_mul(ctx, down, scales);
-            ggml_backend_sched_set_tensor_backend(sched, weighted, mode == 1 ? cpu_backend : gpu);
-            if (mode == 2) {
-                ggml_set_output(up);
-                ggml_set_output(down);
-            }
-            auto a = ggml_view_2d(ctx, weighted, dim, tokens, weighted->nb[2], 0);
-            auto b = ggml_view_2d(ctx, weighted, dim, tokens, weighted->nb[2], weighted->nb[1]);
-            outputs[layer] = ggml_add(ctx, a, b);
-            ggml_backend_sched_set_tensor_backend(sched, outputs[layer], gpu);
-        }
-        auto out = ggml_add(ctx, outputs[0], outputs[1]);
-        ggml_backend_sched_set_tensor_backend(sched, out, gpu);
-        ggml_set_output(out);
-        auto graph = ggml_new_graph_custom(ctx, 128, false);
-        ggml_build_forward_expand(graph, out);
-        if (cache) {
-            prepare(cache, sched, graph);
-        }
-        GGML_ASSERT(ggml_backend_sched_alloc_graph(sched, graph));
-        std::vector<float> input(dim*tokens), factors(used*tokens);
-        std::vector<int32_t> routes(used*tokens);
-        expert_cache_result result;
-        result.output.resize(dim*tokens*repeats);
-        if (mode == 2) {
-            result.observed.resize(2*dim*used*tokens*layers*repeats);
-        }
-        for (int t = 0; t < tokens; ++t) {
-            routes[t*used] = pattern == 2 ? 2 : 0;
-            routes[t*used + 1] = pattern == 0 ? 1 : pattern == 1 ? 2 : 3;
-            factors[t*used] = 0.25f;
-            factors[t*used + 1] = 0.75f;
-        }
-        for (int iteration = 0; iteration < repeats; ++iteration) {
-            for (int t = 0; t < tokens; ++t) {
-                for (int i = 0; i < dim; ++i) {
-                    input[t*dim + i] = std::cos(float(i*3 + t*5 + iteration*7))*0.25f;
-                }
-            }
-            ggml_backend_tensor_set(x, input.data(), 0, ggml_nbytes(x));
-            ggml_backend_tensor_set(ids, routes.data(), 0, ggml_nbytes(ids));
-            ggml_backend_tensor_set(scales, factors.data(), 0, ggml_nbytes(scales));
-            GGML_ASSERT(ggml_backend_sched_graph_compute_async(sched, graph) == GGML_STATUS_SUCCESS);
-            ggml_backend_tensor_get_async(gpu, out, result.output.data() + iteration*dim*tokens, 0, ggml_nbytes(out));
-            if (mode == 2) {
-                for (int layer = 0; layer < layers; ++layer) {
-                    const size_t offset = 2*(iteration*layers + layer)*dim*used*tokens;
-                    if (ggml_is_contiguous(up_ops[layer])) {
-                        ggml_backend_tensor_get_async(cpu_backend, up_ops[layer],
-                                result.observed.data() + offset, 0, ggml_nbytes(up_ops[layer]));
-                    } else {
-                        for (int token = 0; token < tokens; ++token) {
-                            for (int expert = 0; expert < used; ++expert) {
-                                ggml_backend_tensor_get_async(cpu_backend, up_ops[layer],
-                                        result.observed.data() + offset + (token * used + expert) * dim,
-                                        token * up_ops[layer]->nb[2] + expert * up_ops[layer]->nb[1], dim * sizeof(float));
-                            }
-                        }
-                    }
-                    ggml_backend_tensor_get_async(cpu_backend, down_ops[layer],
-                            result.observed.data() + offset + dim*used*tokens, 0, ggml_nbytes(down_ops[layer]));
-                }
-            }
-        }
-        ggml_backend_sched_synchronize(sched);
-        result.copies = copy_data.copies;
-        ggml_backend_sched_free(sched);
-        ggml_free(ctx);
-        return result;
-    };
-
-    double worst = 0;
-    auto compare = [&](const expert_cache_result & actual, const expert_cache_result & expected) {
-        auto check = [&](const std::vector<float> & a, const std::vector<float> & e) {
-            GGML_ASSERT(a.size() == e.size());
-            double error = 0, norm = 0;
-            for (size_t i = 0; i < a.size(); ++i) {
-                GGML_ASSERT(std::isfinite(a[i]) && std::isfinite(e[i]));
-                const double delta = a[i] - e[i];
-                error += delta*delta;
-                norm += double(e[i])*e[i];
-            }
-            const double nmse = error/std::max(norm, 1e-30);
-            if (nmse >= 0.001) {
-                fprintf(stderr, "expert cache mismatch: type=%s activation=%s count=%zu nmse=%g error=%g norm=%g actual[0]=%g expected[0]=%g\n",
-                        ggml_type_name(type), relu_squared ? "relu_squared" : "swiglu", a.size(), nmse, error, norm, a[0], e[0]);
-            }
-            GGML_ASSERT(nmse < 0.001);
-            worst = std::max(worst, nmse);
-        };
-        check(actual.output, expected.output);
-        if (!actual.observed.empty()) {
-            check(actual.observed, expected.observed);
-        }
-    };
-    const int sizes[] = { 1, 3, 8, 9, 128, 129, 1 };
-    std::vector<expert_cache_result> expected;
-    for (int tokens : sizes) {
-        for (int pattern = 0; pattern < 3; ++pattern) {
-            expected.push_back(run(nullptr, cpu, tokens, pattern, 2, 4));
-        }
-    }
-    const expert_cache_result warm_expected[] = {
-        run(nullptr, cpu, 1, 0, 0, 30),
-        run(nullptr, cpu, 1, 2, 0, 30),
-    };
-    auto warm = [&](ggml_backend_cpu_expert_cache_t cache, ggml_backend_t backend, int pattern) {
-        // Allocation may first happen at down; let asynchronous conversion/upload finish.
-        const uint64_t minimum = uint64_t(30)*used*layers*(relu_squared ? 2 : 1);
-        for (int attempt = 0; attempt < 8; ++attempt) {
-            const uint64_t before = hits(cache);
-            compare(run(cache, backend, 1, pattern, 0, 30), warm_expected[pattern == 2]);
-            if (hits(cache) - before >= minimum) {
-                GGML_ASSERT(memory(cache, dev) > 0);
-                return;
-            }
-        }
-        GGML_ABORT("expert cache did not execute GPU hits for %s", ggml_type_name(type));
-    };
-
-    uint64_t verified_hits = 0;
-    uint64_t cached_copies = 0;
-    for (int mode = 0; mode < 3; ++mode) {
-        auto cache = start_cache(cpu);
-        size_t scenario = 0;
-        for (int tokens : sizes) {
-            for (int pattern = 0; pattern < 3; ++pattern) {
-                warm(cache, cpu, 0);
-                const uint64_t before = hits(cache);
-                auto actual = run(cache, cpu, tokens, pattern, mode, 4);
-                compare(actual, expected[scenario]);
-                cached_copies += actual.copies;
-                if (tokens > 128) {
-                    GGML_ASSERT(hits(cache) == before);
-                } else if (pattern == 0) {
-                    // ReLU² must offload both up and expert-axis down, not just one projection.
-                    const uint64_t minimum = uint64_t(tokens)*used*layers*4*(relu_squared ? 2 : 1);
-                    GGML_ASSERT(hits(cache) - before >= minimum);
-                } else if (pattern == 1) {
-                    GGML_ASSERT(hits(cache) > before);
-                } else {
-                    // Fill both slots with different experts, then revisit the evicted routes.
-                    warm(cache, cpu, 2);
-                    compare(run(cache, cpu, tokens, 0, mode, 4), expected[scenario - 2]);
-                }
-                ++scenario;
-            }
-        }
-        verified_hits += hits(cache);
-        stop_cache(cpu, cache);
-    }
-    if (repacked && !relu_squared) {
-        GGML_ASSERT(cached_copies > 0);
+    if (backends.empty()) {
+        printf("no non-CPU backend found, skipping\n");
+        return false;
     }
 
-    // Two simultaneously live roots/backends must retain independent cache ownership.
-    auto other_cpu = ggml_backend_cpu_init();
-    GGML_ASSERT(other_cpu);
-    ggml_backend_cpu_set_n_threads(other_cpu, 4);
-    auto first_cache = start_cache(cpu);
-    auto second_cache = start_cache(other_cpu);
-    warm(first_cache, cpu, 0);
-    warm(second_cache, other_cpu, 2);
-    const uint64_t survivor_hits = hits(second_cache);
-    const size_t survivor_memory = memory(second_cache, dev);
-    verified_hits += hits(first_cache);
-    stop_cache(cpu, first_cache);
-    ggml_backend_free(cpu);
-    GGML_ASSERT(hits(second_cache) == survivor_hits);
-    GGML_ASSERT(memory(second_cache, dev) == survivor_memory);
-    compare(run(second_cache, other_cpu, 1, 2, 0, 4), expected[2]);
-    GGML_ASSERT(hits(second_cache) > survivor_hits);
-    verified_hits += hits(second_cache);
-    stop_cache(other_cpu, second_cache);
-    ggml_backend_free(other_cpu);
+    // ggml_backend_sched_new requires the CPU backend to be the last one
+    backends.emplace_back(ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr));
+    GGML_ASSERT(backends.back() != nullptr);
 
-    printf("%s: expert cache reuse parallel=%d type=%s activation=%s gate_up_layout=%d PASS (maximum nmse %g, GPU hits %llu, cached copies %llu)\n",
-            ggml_backend_dev_name(dev), parallel, ggml_type_name(type), relu_squared ? "relu_squared" : "swiglu", gate_up_layout,
-            worst, (unsigned long long) verified_hits, (unsigned long long) cached_copies);
-    for (int part = first_part; part < 3; ++part) {
-        ggml_backend_buffer_free(weight_buffers[part]);
-        ggml_free(weights[part]);
+    for (const ggml_backend_ptr & backend : backends) {
+        ggml_backend_dev_t dev = ggml_backend_get_device(backend.get());
+
+        log_maybe("backend: %-10s host_buft = %d (%s)\n", ggml_backend_name(backend.get()),
+                ggml_backend_dev_host_buffer_type(dev) != nullptr, ggml_backend_dev_description(dev));
     }
-    ggml_backend_free(gpu);
+    log_maybe("\n");
+    return true;
 }
 
+
 int main(int argc, char ** argv) {
-    bool cpu_only = false;
-    const char * backend_filter = nullptr;
-    for (int i = 1; i < argc; ++i) {
-        if (strcmp(argv[i], "--cpu-only") == 0) {
-            cpu_only = true;
-        } else if (strcmp(argv[i], "-b") == 0 && i + 1 < argc) {
-            backend_filter = argv[++i];
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "-v") == 0 || strcmp(argv[i], "--verbose") == 0) {
+            print_log = true;
+        } else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
+            printf("Usage: %s [-v|--verbose]\n", argv[0]);
+            return 0;
         } else {
-            fprintf(stderr, "Usage: %s [--cpu-only] [-b GPU-backend]\n", argv[0]);
-            return strcmp(argv[i], "--help") == 0 ? 0 : 1;
+            fprintf(stderr, "unknown argument: %s\n", argv[i]);
+            fprintf(stderr, "Usage: %s [-v|--verbose]\n", argv[0]);
+            return 1;
         }
     }
-    if (cpu_only && backend_filter != nullptr) {
-        fprintf(stderr, "--cpu-only and -b cannot be combined\n");
-        return 1;
-    }
+
     ggml_backend_load_all();
 
-    auto cpu = ggml_backend_cpu_init();
-    GGML_ASSERT(cpu);
-    test_expert_cache_unpack(ggml_backend_get_device(cpu));
-    ggml_backend_free(cpu);
-    if (cpu_only) {
+    std::vector<ggml_backend_ptr> backends;
+
+    // nothing to test with synchronous CPU backend only
+    if (!initialize_backends(backends)) {
         return 0;
     }
 
-    bool backend_found = false;
-    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
-        ggml_backend_dev_t dev = ggml_backend_dev_get(i);
-        if (ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU ||
-            (backend_filter != nullptr && strcmp(backend_filter, ggml_backend_dev_name(dev)) != 0)) {
+    // the tests only borrow the backends, the ownership stays with this vector
+    std::vector<ggml_backend_t> backend_ptrs;
+    for (const ggml_backend_ptr & backend : backends) {
+        backend_ptrs.push_back(backend.get());
+    }
+
+    ggml_backend_t cpu = backend_ptrs.back();
+    const size_t n_non_cpu_backends = backend_ptrs.size() - 1;
+
+    // Test cases for single backends against CPU backend
+    for (size_t b_id = 0; b_id < n_non_cpu_backends; b_id++) {
+        ggml_backend_t backend      = backend_ptrs[b_id];
+        const char *   name_backend = ggml_backend_name(backend);
+
+        for (bool use_device_host_buft : { false, true }) {
+            // without a host buffer type this case is a duplicate of the pageable one
+            if (use_device_host_buft && ggml_backend_dev_host_buffer_type(ggml_backend_get_device(backend)) == nullptr) {
+                continue;
+            }
+
+            log_maybe("=== Backend: %s, CPU sched buft: %s ===\n\n", name_backend, use_device_host_buft ? "device_host" : "pageable");
+
+            for (int32_t sleep_us : {50, 60, 70, 80,  400, 500, 600, 700, 1000, 10000}) {
+                for (int tensor_len : { 2, 2048, 4096, 8192, 1600}) {
+                    case_begin("test_inputless_splits_scheduling      %-8s sleep_us = %6d, tensor_len = %4d", name_backend, sleep_us, tensor_len);
+                    case_end(test_inputless_splits_scheduling(backend, cpu, tensor_len, sleep_us, use_device_host_buft));
+                }
+            }
+
+            for (bool parallel : { false, true }) {
+                for (int32_t sleep_us : { 1000, 10000 }) {
+                    for (int tensor_len : { 2, 4096 }) {
+                        case_begin("test_user_input_overwrite_after_async %-8s parallel = %d, sleep_us = %5d, tensor_len = %4d",
+                                name_backend, parallel, sleep_us, tensor_len);
+                        case_end(test_user_input_overwrite_after_async(backend, cpu, tensor_len, sleep_us, parallel, use_device_host_buft));
+                    }
+                }
+            }
+
+            log_maybe("\n");
+        }
+    }
+
+    // Test cases for all present backend subsets
+    for (bool use_device_host_buft : { false, true }) {
+        // create_test_scheduler takes the host buffer type from the first backend
+        if (use_device_host_buft && ggml_backend_dev_host_buffer_type(ggml_backend_get_device(backend_ptrs[0])) == nullptr) {
             continue;
         }
-        backend_found = true;
 
-        for (bool parallel : { false, true }) {
-            test_round_trip(dev, parallel, false, 2048);
-            test_round_trip(dev, parallel, false, 65536);
-            test_round_trip(dev, parallel, true, 2048);
-            test_expert_callback(dev, parallel);
-            test_upload_lifetime(dev, parallel, false);
-            test_upload_lifetime(dev, parallel, true);
-            test_activation_merge(dev, parallel, false);
-            test_activation_merge(dev, parallel, true);
-            for (ggml_type type : {
-                    GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16,
-                    GGML_TYPE_Q4_0, GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0,
-                    GGML_TYPE_ZNQ2_M, GGML_TYPE_ZNQ2_L, GGML_TYPE_ZNQ3_S, GGML_TYPE_ZNQ3_M, GGML_TYPE_ZNQ3_L, GGML_TYPE_ZNQ4_S, GGML_TYPE_ZNQ4_M, GGML_TYPE_ZNQ4_L, GGML_TYPE_ZNQ5_S, GGML_TYPE_ZNQ5_M, GGML_TYPE_ZNQ5_L, GGML_TYPE_ZNQ6_S, GGML_TYPE_ZNQ6_M, GGML_TYPE_ZNQ6_L, GGML_TYPE_ZNQ7_S, GGML_TYPE_ZNQ7_M, GGML_TYPE_ZNQ7_L, GGML_TYPE_ZNQ2_S, GGML_TYPE_ZNQ2_SM, GGML_TYPE_ZNQ3_SM, GGML_TYPE_ZNQ4_SM, GGML_TYPE_ZNQ5_SM, GGML_TYPE_ZNQ6_SM, GGML_TYPE_ZNQ7_SM }) {
-                test_expert_cache_reuse(dev, parallel, type, false);
-                test_expert_cache_reuse(dev, parallel, type, true);
-            }
-            for (int layout : { 1, 2, 3 }) {
-                test_expert_cache_reuse(dev, parallel, GGML_TYPE_F32, false, layout);
+        log_maybe("=== all backends, CPU sched buft: %s ===\n\n", use_device_host_buft ? "device_host" : "pageable");
+
+        for (int n_lanes : { 8, 16 }) {
+            for (int n_rounds : { 5, 13, 64 }) {
+                for (int tensor_len : { 2, 4096 }) {
+                    case_begin("stress_test_dag        n_lanes = %2d, n_rounds = %2d, tensor_len = %4d", n_lanes, n_rounds, tensor_len);
+                    case_end(stress_test_dag(backend_ptrs, n_lanes, n_rounds, tensor_len, use_device_host_buft));
+                }
             }
         }
+
+        log_maybe("\n");
+
+        for (int tensor_len : { 2, 4096 }) {
+            for (int32_t sleep_us : { 0, 80 }) {
+                case_begin("test_chain_all_backends sleep_us = %4d, tensor_len = %4d", sleep_us, tensor_len);
+                case_end(test_chain_all_backends(backend_ptrs, tensor_len, sleep_us, use_device_host_buft));
+            }
+        }
+
+        log_maybe("\n");
+
+        for (int n_laps : { 1, 4, 64 }) {
+            for (int tensor_len : { 2, 4096 }) {
+                case_begin("stress_test_linked_list n_laps = %3d, tensor_len = %4d", n_laps, tensor_len);
+                case_end(stress_test_linked_list(backend_ptrs, n_laps, tensor_len, use_device_host_buft));
+            }
+        }
+
+        log_maybe("\n");
+
+        // every ordered pair of backends is the sender and the receiver of a copy
+        for (size_t backend_a = 0; backend_a < backend_ptrs.size(); backend_a++) {
+            for (size_t backend_b = 0; backend_b < backend_ptrs.size(); backend_b++) {
+                if (backend_a == backend_b) {
+                    continue;
+                }
+
+                const char * name_a = ggml_backend_name(backend_ptrs[backend_a]);
+                const char * name_b = ggml_backend_name(backend_ptrs[backend_b]);
+
+                for (bool inputs_on_sender : { false, true }) {
+                    for (bool parallel : { false, true }) {
+                        for (int tensor_len : { 1, 4096 }) {
+                            case_begin("test_pair_user_inputs     %-8s -> %-8s inputs on %-8s parallel = %d, tensor_len = %4d",
+                                    name_a, name_b, inputs_on_sender ? "sender" : "receiver", parallel, tensor_len);
+                            case_end(test_pair_user_inputs(backend_ptrs, (int) backend_a, (int) backend_b, tensor_len,
+                                    /*n_inputs =*/ 4, inputs_on_sender, parallel, use_device_host_buft));
+                        }
+                    }
+                }
+
+                for (int tensor_len : { 1, 4096 }) {
+                    for (int32_t sleep_us : { 0, 80 }) {
+                        case_begin("test_y_shaped        %-8s -> %-8s sleep_us = %4d, tensor_len = %4d", name_a, name_b, sleep_us, tensor_len);
+                        case_end(test_y_shaped_graph(backend_ptrs, (int) backend_a, (int) backend_b, tensor_len, sleep_us, use_device_host_buft));
+                    }
+                }
+            }
+        }
+
+        log_maybe("\n");
     }
 
-    if (backend_filter != nullptr && !backend_found) {
-        fprintf(stderr, "Requested GPU backend '%s' is not available\n", backend_filter);
-        return 1;
+    if (print_log || n_ok + n_skip != n_test) {
+        printf("%d/%d tests passed", n_ok, n_test);
+        if (n_skip > 0) {
+            printf(", %d skipped", n_skip);
+        }
+        printf("\n");
     }
-    return 0;
+
+    return n_ok + n_skip == n_test ? 0 : 1;
 }
