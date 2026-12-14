@@ -3710,6 +3710,14 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
                         }
                     }
                     if (it == values_data->end()) {
+                        const size_t pos_gus = tm.remapped_imatrix_name.find("ffn_gate_up_shexp.weight");
+                        if (pos_gus != std::string::npos) {
+                            std::string alt = tm.remapped_imatrix_name;
+                            alt.replace(pos_gus, strlen("ffn_gate_up_shexp.weight"), "ffn_gate_shexp.weight");
+                            it = values_data->find(alt);
+                        }
+                    }
+                    if (it == values_data->end()) {
                         const size_t pos_qkv = tm.remapped_imatrix_name.find("attn_qkv.weight");
                         if (pos_qkv != std::string::npos) {
                             std::string alt = tm.remapped_imatrix_name;

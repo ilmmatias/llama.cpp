@@ -28,7 +28,7 @@ class MergePair(NamedTuple):
     second: gguf.ReaderTensor
 
 
-def plan_merges(reader: gguf.GGUFReader) -> tuple[list[MergePair], dict[str, str]]:
+def plan_merges(reader: gguf.GGUFReader, *, fuse_gate_up_shexp: bool = False) -> tuple[list[MergePair], dict[str, str]]:
     architecture = reader.get_field(gguf.Keys.General.ARCHITECTURE)
     if architecture is None or architecture.contents() != "qwen4exp":
         raise ValueError("only qwen4exp model GGUFs support these projection merges")
@@ -45,8 +45,11 @@ def plan_merges(reader: gguf.GGUFReader) -> tuple[list[MergePair], dict[str, str
     layers = sorted({int(match[1]) for name in tensors if (match := re.match(r"blk\.([0-9]+)\.", name))})
     merges = []
     kept = {}
+    merge_specs = list(gguf.QWEN4EXP_SHARED_INPUT_MERGES)
+    if fuse_gate_up_shexp:
+        merge_specs.append((gguf.MODEL_TENSOR.FFN_GATE_UP_SHEXP, (gguf.MODEL_TENSOR.FFN_GATE_SHEXP, gguf.MODEL_TENSOR.FFN_UP_SHEXP), False))
     for bid in layers:
-        for merged, parts, _linear_only in gguf.QWEN4EXP_SHARED_INPUT_MERGES:
+        for merged, parts, _linear_only in merge_specs:
             name = gguf.TENSOR_NAMES[merged].format(bid=bid) + ".weight"
             sources = [gguf.TENSOR_NAMES[part].format(bid=bid) + ".weight" for part in parts]
             if name in tensors:
@@ -84,7 +87,7 @@ def plan_merges(reader: gguf.GGUFReader) -> tuple[list[MergePair], dict[str, str
     return merges, kept
 
 
-def merge_qwen4exp(input_path: Path, output_path: Path | None = None, *, dry_run: bool = False) -> tuple[list[str], dict[str, str]]:
+def merge_qwen4exp(input_path: Path, output_path: Path | None = None, *, dry_run: bool = False, fuse_gate_up_shexp: bool = False) -> tuple[list[str], dict[str, str]]:
     """Write a new GGUF without dequantization, or report compatible pairs without reading weights."""
     if output_path is not None and input_path.resolve() == output_path.resolve():
         raise ValueError("input and output must be different files")
@@ -94,7 +97,7 @@ def merge_qwen4exp(input_path: Path, output_path: Path | None = None, *, dry_run
         raise FileExistsError(f"refusing to overwrite {output_path}")
 
     reader = gguf.GGUFReader(input_path, 'r')
-    merges, kept = plan_merges(reader)
+    merges, kept = plan_merges(reader, fuse_gate_up_shexp=fuse_gate_up_shexp)
     for pair in merges:
         logger.info("Merge %s + %s -> %s (%s, %d + %d rows)", pair.first.name, pair.second.name,
                     pair.name, pair.first.tensor_type.name, pair.first.shape[1], pair.second.shape[1])
@@ -161,12 +164,13 @@ def main() -> None:
     parser.add_argument("input", type=Path, help="Qwen4Exp GGUF input filename (never modified)")
     parser.add_argument("output", type=Path, nargs="?", help="new GGUF output filename; requires space for the complete model")
     parser.add_argument("--dry-run", action="store_true", help="report compatible and skipped pairs using metadata only; write nothing")
+    parser.add_argument("--fuse-gate-up-shexp", action="store_true", help="also fuse ffn_gate_shexp and ffn_up_shexp into ffn_gate_up_shexp")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     if args.output is None and not args.dry_run:
         parser.error("output is required unless --dry-run is used")
     try:
-        merge_qwen4exp(args.input, args.output, dry_run=args.dry_run)
+        merge_qwen4exp(args.input, args.output, dry_run=args.dry_run, fuse_gate_up_shexp=args.fuse_gate_up_shexp)
     except (OSError, ValueError) as error:
         parser.exit(1, f"{error}\n")
 

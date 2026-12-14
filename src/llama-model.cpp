@@ -509,9 +509,10 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
     static const std::regex pattern_ffn_down_weight   ("blk\\.\\d*\\.ffn_down(_exps)?.weight");
     static const std::regex pattern_ffn_down_bias         ("blk\\.\\d*\\.ffn_down.bias");
     static const std::regex pattern_ffn_down_exps_bias    ("blk\\.\\d*\\.ffn_down_exps.bias");
-    static const std::regex pattern_ffn_up_shexp_weight   ("blk\\.\\d*\\.ffn_up_shexp.weight");
-    static const std::regex pattern_ffn_gate_shexp_weight ("blk\\.\\d*\\.ffn_gate_shexp.weight");
-    static const std::regex pattern_ffn_down_shexp_weight ("blk\\.\\d*\\.ffn_down_shexp.weight");
+    static const std::regex pattern_ffn_up_shexp_weight      ("blk\\.\\d*\\.ffn_up_shexp.weight");
+    static const std::regex pattern_ffn_gate_shexp_weight    ("blk\\.\\d*\\.ffn_gate_shexp.weight");
+    static const std::regex pattern_ffn_gate_up_shexp_weight ("blk\\.\\d*\\.ffn_gate_up_shexp.weight");
+    static const std::regex pattern_ffn_down_shexp_weight    ("blk\\.\\d*\\.ffn_down_shexp.weight");
 
     static const std::regex pattern_output_weight("output\\.weight");
     static const std::regex pattern_output_bias  ("output\\.bias");
@@ -633,7 +634,8 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
         }
         if (is_dsv4 || is_glm5_next) {
             if (std::regex_match(tensor_name, pattern_ffn_up_shexp_weight) ||
-                    std::regex_match(tensor_name, pattern_ffn_gate_shexp_weight)) {
+                    std::regex_match(tensor_name, pattern_ffn_gate_shexp_weight) ||
+                    std::regex_match(tensor_name, pattern_ffn_gate_up_shexp_weight)) {
                 return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_1, "ffn_down_shexp.weight");
             }
             if (std::regex_match(tensor_name, pattern_ffn_down_shexp_weight)) {
@@ -849,6 +851,10 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
                 GGML_ASSERT(tensor->ne[axis] == 2*n_ff_exp);
                 return {{n_ff_exp, 2}};
             }
+            if (std::regex_match(tensor_name, pattern_ffn_gate_up_shexp_weight)) {
+                GGML_ASSERT(tensor->ne[axis] % 2 == 0);
+                return {{tensor->ne[axis] / 2, 2}};
+            }
             return {{tensor->ne[axis], 1}};
         }
 
@@ -876,6 +882,10 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             const int64_t n_ff_exp = hparams.n_ff_exp(il);
             GGML_ASSERT(tensor->ne[axis] == 2*n_ff_exp);
             return {{n_ff_exp, 2}};
+        }
+        if (std::regex_match(tensor_name, pattern_ffn_gate_up_shexp_weight)) {
+            GGML_ASSERT(tensor->ne[axis] % 2 == 0);
+            return {{tensor->ne[axis] / 2, 2}};
         }
         return {{tensor->ne[axis], 1}};
     };
@@ -1055,6 +1065,7 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
                 std::regex_match(tensor_name, pattern_ffn_down_weight) ||
                 std::regex_match(tensor_name, pattern_ffn_up_shexp_weight) ||
                 std::regex_match(tensor_name, pattern_ffn_gate_shexp_weight) ||
+                std::regex_match(tensor_name, pattern_ffn_gate_up_shexp_weight) ||
                 std::regex_match(tensor_name, pattern_ffn_down_shexp_weight)) {
             const int64_t blck_size_perf = std::lcm(blck_size, 128);
             GGML_ASSERT(segments.size() == 1);
@@ -2347,7 +2358,7 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
                 "attn_q", "attn_k", "attn_v", "attn_qkv", "attn_gate", "attn_output",
                 "ffn_gate", "ffn_up", "ffn_down",
                 "ffn_gate_exps", "ffn_up_exps", "ffn_down_exps", "ffn_gate_up_exps",
-                "ffn_gate_shexp", "ffn_up_shexp", "ffn_down_shexp",
+                "ffn_gate_shexp", "ffn_up_shexp", "ffn_down_shexp", "ffn_gate_up_shexp",
                 "ssm_out",
                 "shortconv.in_proj", "shortconv.out_proj",
             };
@@ -4414,6 +4425,23 @@ void llama_model_base::create_tensor_gate_up_exps(llama_layer & layer, int bid, 
     if (layer.ffn_gate_up_exps == nullptr) {
         layer.ffn_gate_exps = create_tensor(tn(LLM_TENSOR_FFN_GATE_EXPS, "weight", bid), {n_embd_, n_ff_, n_expert_}, flags);
         layer.ffn_up_exps   = create_tensor(tn(LLM_TENSOR_FFN_UP_EXPS,   "weight", bid), {n_embd_, n_ff_, n_expert_}, flags);
+    }
+}
+
+void llama_model_base::create_tensor_gate_up_shexp(llama_layer & layer, int bid, int64_t n_embd_, int64_t n_ff_, int flags) {
+    if (flags & TENSOR_SKIP) {
+        const int skip = TENSOR_NOT_REQUIRED | TENSOR_SKIP;
+
+        create_tensor(tn(LLM_TENSOR_FFN_GATE_UP_SHEXP, "weight", bid), {n_embd_, n_ff_ * 2}, skip | TENSOR_SKIP_IF_VIRTUAL);
+        create_tensor(tn(LLM_TENSOR_FFN_GATE_SHEXP,    "weight", bid), {n_embd_, n_ff_},     skip);
+        create_tensor(tn(LLM_TENSOR_FFN_UP_SHEXP,      "weight", bid), {n_embd_, n_ff_},     skip);
+        return;
+    }
+
+    layer.ffn_gate_up_shexp = create_tensor(tn(LLM_TENSOR_FFN_GATE_UP_SHEXP, "weight", bid), {n_embd_, n_ff_ * 2}, TENSOR_NOT_REQUIRED);
+    if (layer.ffn_gate_up_shexp == nullptr) {
+        layer.ffn_gate_shexp = create_tensor(tn(LLM_TENSOR_FFN_GATE_SHEXP, "weight", bid), {n_embd_, n_ff_}, flags);
+        layer.ffn_up_shexp   = create_tensor(tn(LLM_TENSOR_FFN_UP_SHEXP,   "weight", bid), {n_embd_, n_ff_}, flags);
     }
 }
 

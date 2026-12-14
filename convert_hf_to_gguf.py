@@ -162,6 +162,10 @@ def parse_args() -> argparse.Namespace:
         help="Fuse gate_exps and up_exps tensors into a single gate_up_exps tensor for MoE models.",
     )
     parser.add_argument(
+        "--fuse-gate-up-shexp", action="store_true",
+        help="Fuse gate_shexp and up_shexp tensors into a single gate_up_shexp tensor for MoE models.",
+    )
+    parser.add_argument(
         "--fp8-as-q8", action="store_true",
         help="Store tensors dequantized from FP8 as Q8_0 instead of BF16/F16.",
     )
@@ -322,6 +326,7 @@ def main() -> None:
                                      sentence_transformers_dense_modules=args.sentence_transformers_dense_modules,
                                      target_model_dir=Path(args.target_model_dir) if args.target_model_dir else None,
                                      fuse_gate_up_exps=args.fuse_gate_up_exps,
+                                     fuse_gate_up_shexp=args.fuse_gate_up_shexp,
                                      fp8_as_q8=args.fp8_as_q8,
                                      fuse_qkv=args.fuse_qkv,
                                      ple_only=args.ple_only, no_ple=args.no_ple,

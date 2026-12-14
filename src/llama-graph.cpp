@@ -2237,43 +2237,63 @@ ggml_tensor * llm_graph_context::build_ffn(
          ggml_tensor * act_scales,
      llm_ffn_op_type   type_op,
    llm_ffn_gate_type   type_gate,
-                 int   il) const {
+                 int   il,
+         ggml_tensor * gate_up,
+         ggml_tensor * gate_up_b) const {
     const llm_arch arch = model.arch;
+    const bool has_gate = gate != nullptr || gate_up != nullptr;
 
-    ggml_tensor * tmp = up ? build_lora_mm(up, cur) : cur;
-    cb(tmp, "ffn_up", il);
+    ggml_tensor * tmp = nullptr;
+    if (gate_up) {
+        ggml_tensor * gu = build_lora_mm(gate_up, cur);
+        cb(gu, "ffn_gate_up", il);
 
-    if (up_b) {
-        tmp = ggml_add(ctx0, tmp, up_b);
-        cb(tmp, "ffn_up_b", il);
-    }
-
-    if (gate) {
-        switch (type_gate) {
-            case LLM_FFN_SEQ:
-                {
-                    cur = build_lora_mm(gate, tmp);
-                    cb(cur, "ffn_gate", il);
-                } break;
-            case LLM_FFN_PAR:
-                {
-                    cur = build_lora_mm(gate, cur);
-                    cb(cur, "ffn_gate", il);
-                } break;
+        if (gate_up_b) {
+            gu = ggml_add(ctx0, gu, gate_up_b);
+            cb(gu, "ffn_gate_up_b", il);
         }
 
-        if (gate_b) {
-            cur = ggml_add(ctx0, cur, gate_b);
-            cb(cur, "ffn_gate_b", il);
-        }
-
+        const int64_t n_ff = gu->ne[0] / 2;
+        cur = ggml_view_3d(ctx0, gu, n_ff, gu->ne[1], gu->ne[2], gu->nb[1], gu->nb[2], 0);
+        cb(cur, "ffn_gate", il);
+        tmp = ggml_view_3d(ctx0, gu, n_ff, gu->ne[1], gu->ne[2], gu->nb[1], gu->nb[2], n_ff * gu->nb[0]);
+        cb(tmp, "ffn_up", il);
     } else {
-        cur = tmp;
+        tmp = up ? build_lora_mm(up, cur) : cur;
+        cb(tmp, "ffn_up", il);
+
+        if (up_b) {
+            tmp = ggml_add(ctx0, tmp, up_b);
+            cb(tmp, "ffn_up_b", il);
+        }
+
+        if (gate) {
+            switch (type_gate) {
+                case LLM_FFN_SEQ:
+                    {
+                        cur = build_lora_mm(gate, tmp);
+                        cb(cur, "ffn_gate", il);
+                    } break;
+                case LLM_FFN_PAR:
+                    {
+                        cur = build_lora_mm(gate, cur);
+                        cb(cur, "ffn_gate", il);
+                    } break;
+            }
+
+            if (gate_b) {
+                cur = ggml_add(ctx0, cur, gate_b);
+                cb(cur, "ffn_gate_b", il);
+            }
+
+        } else {
+            cur = tmp;
+        }
     }
 
     switch (type_op) {
         case LLM_FFN_SILU:
-            if (gate && type_gate == LLM_FFN_PAR) {
+            if (has_gate && type_gate == LLM_FFN_PAR) {
                 if (il >= 0) {
                     const float limit = hparams.swiglu_clamp_shexp[il];
                     constexpr float eps = 1e-6f;
@@ -2303,7 +2323,7 @@ ggml_tensor * llm_graph_context::build_ffn(
                 cb(cur, "ffn_silu", il);
             } break;
         case LLM_FFN_GELU:
-            if (gate && type_gate == LLM_FFN_PAR) {
+            if (has_gate && type_gate == LLM_FFN_PAR) {
                 cur = ggml_geglu_split(ctx0, cur, tmp);
                 cb(cur, "ffn_geglu", il);
                 type_gate = LLM_FFN_SEQ;
@@ -2316,7 +2336,7 @@ ggml_tensor * llm_graph_context::build_ffn(
                 }
             } break;
         case LLM_FFN_GELU_ERF:
-            if (gate && type_gate == LLM_FFN_PAR) {
+            if (has_gate && type_gate == LLM_FFN_PAR) {
                 cur = ggml_geglu_erf_split(ctx0, cur, tmp);
                 cb(cur, "ffn_geglu_erf", il);
                 type_gate = LLM_FFN_SEQ;
@@ -2329,7 +2349,7 @@ ggml_tensor * llm_graph_context::build_ffn(
                 }
             } break;
         case LLM_FFN_RELU:
-            if (gate && type_gate == LLM_FFN_PAR) {
+            if (has_gate && type_gate == LLM_FFN_PAR) {
                 cur = ggml_reglu_split(ctx0, cur, tmp);
                 cb(cur, "ffn_reglu", il);
                 type_gate = LLM_FFN_SEQ;
@@ -2351,7 +2371,7 @@ ggml_tensor * llm_graph_context::build_ffn(
                 cb(cur, "ffn_swiglu", il);
             } break;
         case LLM_FFN_SWIGLU_OAI_MOE:
-            if (gate && type_gate == LLM_FFN_PAR) {
+            if (has_gate && type_gate == LLM_FFN_PAR) {
                 // same alpha/limit constants as gpt-oss
                 const float alpha = 1.702f;
                 const float limit = 7.0f;
@@ -2382,7 +2402,7 @@ ggml_tensor * llm_graph_context::build_ffn(
             GGML_ABORT("fatal error");
     }
 
-    if (gate && type_gate == LLM_FFN_PAR) {
+    if (has_gate && type_gate == LLM_FFN_PAR) {
         cur = ggml_mul(ctx0, cur, tmp);
         cb(cur, "ffn_gate_par", il);
     }

@@ -133,6 +133,7 @@ class ModelBase:
                  sentence_transformers_dense_modules: bool = False,
                  target_model_dir: Path | None = None,
                  fuse_gate_up_exps: bool = False,
+                 fuse_gate_up_shexp: bool = False,
                  fp8_as_q8: bool = False,
                  fuse_qkv: bool = False,
                  ple_only: bool = False, no_ple: bool = False):
@@ -164,6 +165,10 @@ class ModelBase:
         self._gate_exp_buffer: dict[int, Tensor] = {}
         self._up_exp_buffer: dict[int, Tensor] = {}
         self._unfusable_gate_up_layers: set[int] = set()
+        self.fuse_gate_up_shexp = fuse_gate_up_shexp
+        self._gate_shexp_buffer: dict[int, Tensor] = {}
+        self._up_shexp_buffer: dict[int, Tensor] = {}
+        self._unfusable_gate_up_shexp_layers: set[int] = set()
         self.fuse_qkv = fuse_qkv
         self._q_buffer: dict[int, Tensor] = {}
         self._k_buffer: dict[int, Tensor] = {}
@@ -943,6 +948,28 @@ class ModelBase:
         for bid in sorted(self._unfusable_gate_up_layers):
             logger.warning(f"Skipping --fuse-gate-up-exps for layer {bid}: fusion of preserved FP8 expert projections is not supported")
 
+    def prepare_gate_up_shexp_fusion(self) -> None:
+        self._unfusable_gate_up_shexp_layers.clear()
+        if not self.fuse_gate_up_shexp or self._fp8_as_q8:
+            return
+        if gguf.MODEL_TENSOR.FFN_GATE_UP_SHEXP not in gguf.MODEL_TENSORS[self.model_arch]:
+            logger.warning(f"Skipping --fuse-gate-up-shexp: architecture {self.model_arch.name} does not support ffn_gate_up_shexp")
+            return
+
+        for name, gen in self.model_tensors.items():
+            mapped = self.tensor_map.get_type_and_name(name, try_suffixes=(".weight",))
+            if mapped is None:
+                continue
+            tensor_type, new_name = mapped
+            if tensor_type not in (gguf.MODEL_TENSOR.FFN_GATE_SHEXP, gguf.MODEL_TENSOR.FFN_UP_SHEXP, gguf.MODEL_TENSOR.FFN_GATE_UP_SHEXP) or not new_name.endswith(".weight"):
+                continue
+            if gen().dtype == torch.float8_e4m3fn:
+                bid = next(int(part) for part in new_name.split(".") if part.isdecimal())
+                self._unfusable_gate_up_shexp_layers.add(bid)
+
+        for bid in sorted(self._unfusable_gate_up_shexp_layers):
+            logger.warning(f"Skipping --fuse-gate-up-shexp for layer {bid}: fusion of preserved FP8 shared expert projections is not supported")
+
     def prepare_qkv_fusion(self) -> None:
         self._fusable_qkv_weight_layers.clear()
         self._fusable_qkv_bias_layers.clear()
@@ -1084,7 +1111,7 @@ class ModelBase:
             r"attn_q|attn_k|attn_v|attn_qkv|attn_gate|attn_output"
             r"|ffn_gate|ffn_up|ffn_down"
             r"|ffn_gate_exps|ffn_up_exps|ffn_down_exps|ffn_gate_up_exps"
-            r"|ffn_gate_shexp|ffn_up_shexp|ffn_down_shexp"
+            r"|ffn_gate_shexp|ffn_up_shexp|ffn_down_shexp|ffn_gate_up_shexp"
             r"|ssm_out"
             r"|shortconv\.in_proj|shortconv\.out_proj"
             r")\.weight"
@@ -1194,6 +1221,28 @@ class ModelBase:
             # If we buffered a gate/up tensor, wait for the other
             if self.match_model_tensor_name(new_name, gguf.MODEL_TENSOR.FFN_GATE_EXP, bid) or \
                self.match_model_tensor_name(new_name, gguf.MODEL_TENSOR.FFN_UP_EXP, bid):
+                return []
+
+        # Handle gate/up shared expert tensor fusion if enabled
+        if (self.fuse_gate_up_shexp and bid is not None and
+                bid not in self._unfusable_gate_up_shexp_layers and
+                gguf.MODEL_TENSOR.FFN_GATE_UP_SHEXP in gguf.MODEL_TENSORS[self.model_arch]):
+            if self.match_model_tensor_name(new_name, gguf.MODEL_TENSOR.FFN_GATE_SHEXP, bid):
+                self._gate_shexp_buffer[bid] = data_torch
+            elif self.match_model_tensor_name(new_name, gguf.MODEL_TENSOR.FFN_UP_SHEXP, bid):
+                self._up_shexp_buffer[bid] = data_torch
+
+            if bid in self._gate_shexp_buffer and bid in self._up_shexp_buffer:
+                gate_data = self._gate_shexp_buffer.pop(bid)
+                up_data = self._up_shexp_buffer.pop(bid)
+                # gate/up shape: (n_ff_shexp, n_embd), concatenate to (n_ff_shexp*2, n_embd)
+                fused_data = torch.cat([gate_data, up_data], dim=0)
+                fused_name = self.format_tensor_name(gguf.MODEL_TENSOR.FFN_GATE_UP_SHEXP, bid)
+                logger.info(f"Fused gate_shexp and up_shexp for layer {bid}")
+                return [(fused_name, fused_data)]
+
+            if self.match_model_tensor_name(new_name, gguf.MODEL_TENSOR.FFN_GATE_SHEXP, bid) or \
+               self.match_model_tensor_name(new_name, gguf.MODEL_TENSOR.FFN_UP_SHEXP, bid):
                 return []
 
         # Handle Q/K/V tensor fusion if enabled
@@ -1617,6 +1666,7 @@ class ModelBase:
         self.dequant_model()
 
         self.prepare_gate_up_fusion()
+        self.prepare_gate_up_shexp_fusion()
         self.prepare_qkv_fusion()
 
         # Handle empty tensor_map for models with block_count=0 (like MobileNetV5)

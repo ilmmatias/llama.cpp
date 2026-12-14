@@ -26,6 +26,8 @@ def merge_qwen4exp_imatrix(
     imatrix_path: Path,
     output_path: Path,
     model_path: Path | None = None,
+    *,
+    fuse_gate_up_shexp: bool = False,
 ) -> list[str]:
     if imatrix_path.resolve() == output_path.resolve():
         raise ValueError("input and output must be different files")
@@ -53,8 +55,11 @@ def merge_qwen4exp_imatrix(
     drops: set[str] = set()
     merged_names: list[str] = []
 
+    merge_specs = list(gguf.QWEN4EXP_SHARED_INPUT_MERGES)
+    if fuse_gate_up_shexp or target_model_tensors is not None:
+        merge_specs.append((gguf.MODEL_TENSOR.FFN_GATE_UP_SHEXP, (gguf.MODEL_TENSOR.FFN_GATE_SHEXP, gguf.MODEL_TENSOR.FFN_UP_SHEXP), False))
     for bid in layers:
-        for merged, parts, _linear_only in gguf.QWEN4EXP_SHARED_INPUT_MERGES:
+        for merged, parts, _linear_only in merge_specs:
             merged_base = gguf.TENSOR_NAMES[merged].format(bid=bid) + ".weight"
             first_base, second_base = (gguf.TENSOR_NAMES[p].format(bid=bid) + ".weight" for p in parts)
 
@@ -129,10 +134,11 @@ def main() -> None:
     parser.add_argument("imatrix", type=Path, help="input GGUF imatrix filename")
     parser.add_argument("output", type=Path, help="output merged GGUF imatrix filename")
     parser.add_argument("--model", type=Path, default=None, help="optional merged model GGUF to match partial merges")
+    parser.add_argument("--fuse-gate-up-shexp", action="store_true", help="also merge ffn_gate_shexp + ffn_up_shexp imatrix entries into ffn_gate_up_shexp")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     try:
-        merge_qwen4exp_imatrix(args.imatrix, args.output, model_path=args.model)
+        merge_qwen4exp_imatrix(args.imatrix, args.output, model_path=args.model, fuse_gate_up_shexp=args.fuse_gate_up_shexp)
     except (OSError, ValueError) as error:
         parser.exit(1, f"{error}\n")
 
