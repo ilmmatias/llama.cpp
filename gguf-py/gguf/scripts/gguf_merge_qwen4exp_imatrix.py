@@ -19,7 +19,7 @@ import gguf
 
 logger = logging.getLogger("gguf-merge-qwen4exp-imatrix")
 
-SUFFIXES = (".in_sum2", ".counts")
+SUFFIXES = (".in_sum2", ".counts", ".in_sum", ".stats")
 
 
 def merge_qwen4exp_imatrix(
@@ -67,7 +67,7 @@ def merge_qwen4exp_imatrix(
                 continue
 
             if f"{merged_base}.in_sum2" in tensors:
-                if f"{first_base}.in_sum2" in tensors or f"{second_base}.in_sum2" in tensors:
+                if any(f"{base}{suffix}" in tensors for base in (first_base, second_base) for suffix in SUFFIXES):
                     raise ValueError(f"{merged_base}.in_sum2 exists alongside unmerged entries")
                 continue
 

@@ -3,6 +3,7 @@ import pytest
 
 import gguf
 from gguf.scripts.gguf_merge_qwen4exp import merge_qwen4exp
+from gguf.scripts.gguf_merge_qwen4exp_imatrix import merge_qwen4exp_imatrix
 
 
 PAIRS = (
@@ -221,3 +222,35 @@ def test_merged_and_separate_duplicates_rejected(tmp_path):
     with pytest.raises(ValueError, match="exists alongside"):
         merge_qwen4exp(source, output)
     assert not output.exists()
+
+
+def test_imatrix_merge_handles_all_suffixes(tmp_path):
+    source, output = tmp_path / "imatrix.gguf", tmp_path / "imatrix-merged.gguf"
+    writer = gguf.GGUFWriter(source, arch="qwen4exp")
+    writer.add_type(gguf.GGUFType.IMATRIX)
+    writer.add_array("imatrix.datasets", ["cal.txt"])
+    writer.add_uint32("imatrix.chunk_count", 1)
+    writer.add_uint32("imatrix.chunk_size", 512)
+    for base, seed in (("blk.0.ffn_gate_shexp.weight", 1.0), ("blk.0.ffn_up_shexp.weight", 2.0)):
+        writer.add_tensor(f"{base}.in_sum2", np.full((1, 8), seed, dtype=np.float32))
+        writer.add_tensor(f"{base}.counts", np.full((1, 1), 10.0, dtype=np.float32))
+        writer.add_tensor(f"{base}.in_sum", np.full((1, 8), seed * 0.5, dtype=np.float32))
+        writer.add_tensor(f"{base}.stats", np.arange(12, dtype=np.float32) + seed)
+    writer.add_tensor("blk.0.ffn_down_shexp.weight.in_sum2", np.ones((1, 4), dtype=np.float32))
+    writer.add_tensor("blk.0.ffn_down_shexp.weight.counts", np.full((1, 1), 10.0, dtype=np.float32))
+    writer.write_header_to_file()
+    writer.write_kv_data_to_file()
+    writer.write_tensors_to_file()
+    writer.close()
+
+    merged = merge_qwen4exp_imatrix(source, output, fuse_gate_up_shexp=True)
+    assert merged == ["blk.0.ffn_gate_up_shexp.weight"]
+    result = {t.name: t for t in gguf.GGUFReader(output).tensors}
+    assert set(result) == {
+        "blk.0.ffn_gate_up_shexp.weight.in_sum2",
+        "blk.0.ffn_gate_up_shexp.weight.counts",
+        "blk.0.ffn_gate_up_shexp.weight.in_sum",
+        "blk.0.ffn_gate_up_shexp.weight.stats",
+        "blk.0.ffn_down_shexp.weight.in_sum2",
+        "blk.0.ffn_down_shexp.weight.counts",
+    }
