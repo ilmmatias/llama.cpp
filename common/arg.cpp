@@ -284,6 +284,7 @@ const std::vector<ggml_type> kv_cache_types = {
     GGML_TYPE_BF16,
     GGML_TYPE_F8_E4M3,
     GGML_TYPE_Q8_0,
+    GGML_TYPE_ZNQ7_S,
     GGML_TYPE_Q4_0,
     GGML_TYPE_Q4_1,
     GGML_TYPE_IQ4_NL,
@@ -1670,6 +1671,19 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.n_ubatch = value;
         }
     ).set_env("LLAMA_ARG_UBATCH"));
+    add_opt(common_arg(
+        {"--n-outputs-max"}, "N",
+        string_format("maximum number of output tokens per batch, 0 = batch size (default: %d)", params.n_outputs_max),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("n_outputs_max must be non-negative");
+            }
+            params.n_outputs_max = value;
+            if (value > 0) {
+                params.n_outputs_max_per_seq = std::min(params.n_outputs_max_per_seq, value);
+            }
+        }
+    ).set_env("LLAMA_ARG_N_OUTPUTS_MAX"));
     add_opt(common_arg(
         {"--keep"}, "N",
         string_format("number of tokens to keep from the initial prompt (default: %d, -1 = all)", params.n_keep),

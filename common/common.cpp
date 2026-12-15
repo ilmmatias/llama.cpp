@@ -1159,7 +1159,7 @@ static ggml_backend_dev_t common_expert_cache_device_get(const common_params & p
     return nullptr;
 }
 
-static void common_expert_cache_prepare_params(common_params & params) {
+void common_expert_cache_prepare_params(common_params & params) {
     if (params.expert_cache_slots < 0) {
         throw std::invalid_argument("expert cache slots must be non-negative");
     }
@@ -1359,8 +1359,12 @@ common_gguf_info common_get_gguf_info(const std::string & fname) {
     return info;
 }
 
-void common_fit_apply(common_params & params, llama_model_params & mparams, llama_context_params & cparams) {
-    if (params.fit_params) {
+bool common_fit_apply(common_params & params, llama_model_params & mparams, llama_context_params & cparams) {
+    if (!params.fit_params) {
+        return true;
+    }
+    bool fit_ok = true;
+    {
         COM_TRC("%s", "fitting params to device memory ...\n");
         COM_TRC("%s", "(for bugs during this step try to reproduce them with -fit off, or provide --verbose logs if the bug only occurs with -fit on)\n");
 
@@ -1521,10 +1525,11 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
         };
 
         if (!cache_auto) {
+            common_params_fit_status status = COMMON_PARAMS_FIT_STATUS_SUCCESS;
             if (cache_fixed || cache_bytes) {
-                fit_with_cache_reserve((uint32_t) params.expert_cache_slots, mparams, cparams, nullptr, fit_log_level);
+                status = fit_with_cache_reserve((uint32_t) params.expert_cache_slots, mparams, cparams, nullptr, fit_log_level);
             } else {
-                common_fit_params(params.model.get_paths(), &mparams, &cparams,
+                status = common_fit_params(params.model.get_paths(), &mparams, &cparams,
                     params.tensor_split,
                     params.tensor_buft_overrides.data(),
                     fit_targets.data(),
@@ -1533,6 +1538,7 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
                     fit_log_level,
                     false);
             }
+            fit_ok = status == COMMON_PARAMS_FIT_STATUS_SUCCESS;
         } else {
             // Each device covers its assigned MoE layers; every device must fit the chosen slot count.
             uint32_t slot_cap = cache_devices.empty() ? 0 : n_expert;
@@ -1548,7 +1554,7 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
             if (!params.fit_prefer_cache) {
                 // default: offload as many layers as the fit can place, then cache whatever the fit leaves free
                 std::vector<int64_t> surplus(fit_targets.size(), 0);
-                fit_with_cache_reserve(0, mparams_f, cparams_f, &surplus, fit_log_level);
+                common_params_fit_status status = fit_with_cache_reserve(0, mparams_f, cparams_f, &surplus, fit_log_level);
 
                 slots = cache_devices.empty() ? 0 : slot_cap;
                 const common_expert_cache_fit_device * limiting_device = nullptr;
@@ -1570,8 +1576,9 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
                     }
                 } else {
                     // refit with the cache footprint reserved so that KV and scratch buffers do not claim it
-                    fit_with_cache_reserve(slots, mparams_f, cparams_f, nullptr, fit_log_level);
+                    status = fit_with_cache_reserve(slots, mparams_f, cparams_f, nullptr, fit_log_level);
                 }
+                fit_ok = status == COMMON_PARAMS_FIT_STATUS_SUCCESS;
             } else {
                 // Maximize cache slots first: binary-search the largest count that keeps the fit feasible.
                 const ggml_log_level probe_log_level = params.verbosity >= LOG_LEVEL_DEBUG ? fit_log_level : GGML_LOG_LEVEL_CONT;
@@ -1603,7 +1610,7 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
                 }
 
                 // commit the search result with the cache footprint reserved on every cache device
-                fit_with_cache_reserve(slots, mparams_f, cparams_f, nullptr, fit_log_level);
+                fit_ok = fit_with_cache_reserve(slots, mparams_f, cparams_f, nullptr, fit_log_level) == COMMON_PARAMS_FIT_STATUS_SUCCESS;
             }
 
             mparams = mparams_f;
@@ -1619,6 +1626,7 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
             }
         }
     }
+    return fit_ok;
 }
 
 common_init_result::common_init_result(common_params & params, bool model_only) :

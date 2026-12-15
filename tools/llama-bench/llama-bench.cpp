@@ -1378,6 +1378,10 @@ struct cmd_params_instance {
         cparams.n_ctx           = n_prompt + n_gen + n_depth;
         cparams.n_batch         = n_batch;
         cparams.n_ubatch        = n_ubatch;
+        if (!embeddings) {
+            cparams.n_outputs_max         = 1;
+            cparams.n_outputs_max_per_seq = 1;
+        }
         cparams.type_k          = type_k;
         cparams.type_v          = type_v;
         cparams.offload_kqv     = !no_kv_offload;

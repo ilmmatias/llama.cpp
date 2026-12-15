@@ -26,15 +26,13 @@ int llama_fit_params(int argc, char ** argv) {
     llama_backend_init();
     llama_numa_init(params.numa);
 
+    common_expert_cache_prepare_params(params);
+
     auto mparams = common_model_params_to_llama(params);
     auto cparams = common_context_params_to_llama(params);
 
     if (!params.fit_params_print) {
-        const common_params_fit_status status = common_fit_params(params.model.get_paths(), &mparams, &cparams,
-                params.tensor_split, params.tensor_buft_overrides.data(), params.fit_params_target.data(), params.fit_params_min_ctx,
-                nullptr,
-                params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR);
-        if (status != COMMON_PARAMS_FIT_STATUS_SUCCESS) {
+        if (!common_fit_apply(params, mparams, cparams)) {
             LOG_ERR("%s: failed to fit CLI arguments to free memory, exiting...\n", __func__);
             exit(1);
         }
@@ -42,6 +40,9 @@ int llama_fit_params(int argc, char ** argv) {
         LOG_INF("%s: printing fitted CLI arguments to stdout...\n", __func__);
         common_log_flush(common_log_main());
         printf("-c %" PRIu32 " -ngl %" PRIi32, cparams.n_ctx, mparams.n_gpu_layers);
+        if (params.expert_cache_slots > 0) {
+            printf(" -ecs %" PRIi32, params.expert_cache_slots);
+        }
 
         size_t nd = llama_max_devices();
         while (nd > 1 && mparams.tensor_split[nd - 1] == 0.0f) {
