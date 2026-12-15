@@ -57,7 +57,11 @@ static inline bool ggml_cuda_fattn_dense_mask(const ggml_tensor * dst, const ggm
     }
 
 #ifdef GGML_USE_HIP
-    if (K->type == GGML_TYPE_Q8_0 && dst->src[2]->type == GGML_TYPE_Q8_0 &&
+    auto is_native_hip_kv = [](ggml_type t) {
+        return t == GGML_TYPE_F16 || t == GGML_TYPE_Q8_0 || t == GGML_TYPE_ZNQ7_S;
+    };
+    if (is_native_hip_kv(K->type) && is_native_hip_kv(dst->src[2]->type) &&
+            (K->type != GGML_TYPE_F16 || dst->src[2]->type != GGML_TYPE_F16) &&
             ((ggml_cuda_qsa_kv_is_paged(K) && ggml_cuda_qsa_kv_is_paged(dst->src[2])) ||
              (!selected && (K->ne[0] == 128 || K->ne[0] == 256)))) {
         return false;

@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cstdlib>
 #include <iterator>
 #include <limits>
 #include <stdexcept>
@@ -106,10 +107,13 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
         hparams_idx.n_embd_head_k_mla_impl = hparams_idx.n_embd_head_k_full;
         hparams_idx.n_embd_head_v_mla_impl = hparams_idx.n_embd_head_k_full;
 
-        LLAMA_LOG_INFO("%s: creating indexer K cache, size = %u cells\n", __func__, kv_size);
+        const char * env_idx_f16 = std::getenv("LLAMA_QSA_INDEXER_F16");
+        const bool use_idx_f16 = (type_k == GGML_TYPE_ZNQ7_S) && env_idx_f16 != nullptr && env_idx_f16[0] == '1';
+        const ggml_type type_k_idx = use_idx_f16 ? GGML_TYPE_F16 : type_k;
+        LLAMA_LOG_INFO("%s: creating indexer K cache (type = %s), size = %u cells\n", __func__, ggml_type_name(type_k_idx), kv_size);
 
         return new llama_kv_cache(
-            model, no_alloc, hparams_idx, type_k, type_v, false, offload, unified,
+            model, no_alloc, hparams_idx, type_k_idx, type_v, false, offload, unified,
             kv_size, n_seq_max, n_swa, swa_type,
             nullptr, filter_idx, nullptr, nullptr, "idx_");
     }()),

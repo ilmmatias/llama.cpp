@@ -181,6 +181,101 @@ static __global__ void k_set_rows_q8_0_wave32(
     }
 }
 
+template <int WARPS, bool USE_LDS_TABLES, typename idx_t>
+static __global__ void k_set_rows_znq7_s_wave32(
+        const float * __restrict__ src0,
+        const idx_t * __restrict__ src1,
+        char * __restrict__ dst,
+        const int64_t n_chunks,
+        const int64_t s01,
+        const int64_t s02,
+        const int64_t s03,
+        const int64_t s10,
+        const int64_t s11,
+        const int64_t s12,
+        const int64_t s1,
+        const int64_t s2,
+        const int64_t s3,
+        const uint3 ne00_chunks,
+        const uint3 ne01,
+        const uint3 ne02,
+        const uint3 ne11_fd,
+        const uint3 ne12_fd) {
+    __shared__ uint32_t smem[WARPS][28];
+    const uint2 * nv_tbl = znq7_s_nearest_val;
+    const uint2 * nc_tbl = znq7_s_nearest_code;
+
+    const int warp = WARPS == 1 ? 0 : (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+
+    if constexpr (USE_LDS_TABLES) {
+        __shared__ uint2 val_lds[512];
+        __shared__ uint2 code_lds[512];
+        const int tid = WARPS == 1 ? lane : (warp * 32 + lane);
+        const uint4 * src_val4  = reinterpret_cast<const uint4 *>(znq7_s_nearest_val);
+        const uint4 * src_code4 = reinterpret_cast<const uint4 *>(znq7_s_nearest_code);
+        uint4 * dst_val4  = reinterpret_cast<uint4 *>(val_lds);
+        uint4 * dst_code4 = reinterpret_cast<uint4 *>(code_lds);
+        for (int idx = tid; idx < 256; idx += WARPS * 32) {
+            dst_val4[idx]  = src_val4[idx];
+            dst_code4[idx] = src_code4[idx];
+        }
+        __syncthreads();
+        nv_tbl = val_lds;
+        nc_tbl = code_lds;
+    }
+
+    const int64_t chunk_idx = int64_t(blockIdx.x) * WARPS + warp;
+    if (chunk_idx >= n_chunks) {
+        return;
+    }
+
+    uint32_t tmp = (uint32_t) chunk_idx;
+    uint2 div_mod = fast_div_modulo(tmp, ne00_chunks);
+    const int64_t i_chunk = div_mod.y;
+    tmp = div_mod.x;
+
+    div_mod = fast_div_modulo(tmp, ne01);
+    const int64_t i01 = div_mod.y;
+    tmp = div_mod.x;
+
+    div_mod = fast_div_modulo(tmp, ne02);
+    const int64_t i02 = div_mod.y;
+    const int64_t i03 = div_mod.x;
+
+    const int64_t i12 = fastmodulo((uint32_t) i03, ne12_fd);
+    const int64_t i11 = fastmodulo((uint32_t) i02, ne11_fd);
+    const int64_t i10 = i01;
+
+    ggml_cuda_pdl_sync();
+    const int64_t dst_row = *(src1 + i10 * s10 + i11 * s11 + i12 * s12);
+
+    const float * src_p = src0 + i01 * s01 + i02 * s02 + i03 * s03 + i_chunk * 128;
+    const float4 v = reinterpret_cast<const float4 *>(src_p)[lane];
+
+    float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+    amax = fmaxf(amax, znq_shfl_xor_f32<4>(amax));
+    amax = fmaxf(amax, znq_shfl_xor_f32<2>(amax));
+    amax = fmaxf(amax, znq_shfl_xor_f32<1>(amax));
+
+    uint8_t  sc        = 0;
+    int      best_book = 0;
+    uint32_t packed24  = 0;
+    znq7_s_quantize_block_wave32_cuda(v, amax, nv_tbl, nc_tbl, sc, best_book, packed24);
+
+    const int grp = lane >> 3;
+    const int sub = lane & 7;
+    znq7_s_pack_block_smem_8lanes(sub, sc, best_book, packed24, &smem[warp][grp * 7]);
+
+    __syncwarp();
+
+    uint32_t * dst_u32 = reinterpret_cast<uint32_t *>(
+        dst + dst_row * s1 + i02 * s2 + i03 * s3 + size_t(i_chunk) * 112);
+    if (lane < 28) {
+        dst_u32[lane] = smem[warp][lane];
+    }
+}
+
 // Template dispatch function for quantized set_rows
 template<typename src_t, typename idx_t, typename block_type, int qk, void (*quantize_func)(const float*, block_type*)>
 static void set_rows_cuda_quant(
@@ -228,6 +323,33 @@ static void set_rows_cuda_quant(
                         ne00_chunks_fd, ne01_fd, ne02_fd, ne11_fd, ne12_fd);
                 } else {
                     k_set_rows_q8_0_wave32<2, idx_t><<<dim3((n_chunks + 1) / 2), dim3(64), 0, stream>>>(
+                        src0_d, src1_d, reinterpret_cast<char *>(dst_d), n_chunks,
+                        s01, s02, s03, s10, s11, s12, s1, s2, s3,
+                        ne00_chunks_fd, ne01_fd, ne02_fd, ne11_fd, ne12_fd);
+                }
+                GGML_UNUSED(ne10);
+                GGML_UNUSED(ne13);
+                return;
+            }
+        }
+
+        if constexpr (std::is_same_v<src_t, float> && std::is_same_v<block_type, block_znq7_s>) {
+            const int warp_size = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
+            const bool aligned_src = ((reinterpret_cast<uintptr_t>(src0_d) & 15) == 0) &&
+                ((nb01 & 15) == 0) && ((nb02 & 15) == 0) && ((nb03 & 15) == 0);
+            const bool aligned_dst = ((reinterpret_cast<uintptr_t>(dst_d) & 3) == 0) &&
+                ((nb1 & 3) == 0) && ((nb2 & 3) == 0) && ((nb3 & 3) == 0);
+            if (warp_size == 32 && (ne00 & 127) == 0 && aligned_src && aligned_dst) {
+                const int64_t chunks_per_row = ne00 / 128;
+                const int64_t n_chunks = chunks_per_row * ne01 * ne02 * ne03;
+                const uint3 ne00_chunks_fd = init_fastdiv_values((uint32_t) chunks_per_row);
+                if (n_chunks <= 8) {
+                    k_set_rows_znq7_s_wave32<1, false, idx_t><<<dim3(n_chunks), dim3(32), 0, stream>>>(
+                        src0_d, src1_d, reinterpret_cast<char *>(dst_d), n_chunks,
+                        s01, s02, s03, s10, s11, s12, s1, s2, s3,
+                        ne00_chunks_fd, ne01_fd, ne02_fd, ne11_fd, ne12_fd);
+                } else {
+                    k_set_rows_znq7_s_wave32<4, true, idx_t><<<dim3((n_chunks + 3) / 4), dim3(128), 0, stream>>>(
                         src0_d, src1_d, reinterpret_cast<char *>(dst_d), n_chunks,
                         s01, s02, s03, s10, s11, s12, s1, s2, s3,
                         ne00_chunks_fd, ne01_fd, ne02_fd, ne11_fd, ne12_fd);
@@ -463,6 +585,16 @@ static void set_rows_cuda(ggml_backend_cuda_context & ctx, const ggml_tensor * s
     } else if (dst->type == GGML_TYPE_IQ4_NL) {
         set_rows_cuda_quant<src_t, idx_t, block_iq4_nl, QK4_NL, quantize_f32_iq4_nl_block>(
             src0_d, src1_d, (block_iq4_nl*)dst->data,
+            ne00, ne01, ne02, ne03,
+            ne10, ne11, ne12, ne13,
+            nb01, nb02, nb03,
+            nb10, nb11, nb12,
+            nb1, nb2, nb3,
+            stream
+        );
+    } else if (dst->type == GGML_TYPE_ZNQ7_S) {
+        set_rows_cuda_quant<src_t, idx_t, block_znq7_s, QK_ZNQ, quantize_f32_znq7_s_block>(
+            src0_d, src1_d, (block_znq7_s*)dst->data,
             ne00, ne01, ne02, ne03,
             ne10, ne11, ne12, ne13,
             nb01, nb02, nb03,

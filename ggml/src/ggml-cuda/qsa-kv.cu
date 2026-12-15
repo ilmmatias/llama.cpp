@@ -483,8 +483,8 @@ static ggml_status init_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tenso
     auto & ctx = context(buffer);
     ggml_cuda_set_device(ctx.device);
 
-    GGML_ASSERT((tensor->type == GGML_TYPE_F16 || tensor->type == GGML_TYPE_Q8_0) && ggml_is_contiguous(tensor));
-    GGML_ASSERT(tensor->ne[2] == 1 && tensor->ne[3] == 1 && tensor->nb[1] % 16 == 0);
+    GGML_ASSERT(ggml_backend_cuda_qsa_kv_type_supported(tensor->type) && ggml_is_contiguous(tensor));
+    GGML_ASSERT(tensor->ne[2] == 1 && tensor->ne[3] == 1 && (4 * tensor->nb[1]) % 16 == 0);
 
     auto state         = std::make_unique<cache_state>();
     state->host        = static_cast<char *>(tensor->data);
@@ -1385,8 +1385,16 @@ static __global__ void copy_pages(cache_state state_k, cache_state state_v, cach
         const uint4 * src    = reinterpret_cast<const uint4 *>(data.device_host + offset);
         uint4 *       dst    = reinterpret_cast<uint4 *>(data.cache + size_t(slot) * data.page_bytes);
 
-        for (size_t j = threadIdx.x; j < bytes / sizeof(uint4); j += blockDim.x) {
+        const size_t  n16 = bytes / sizeof(uint4);
+        for (size_t j = threadIdx.x; j < n16; j += blockDim.x) {
             dst[j] = src[j];
+        }
+        if (bytes % sizeof(uint4) != 0) {
+            const char * s = data.device_host + offset;
+            char *       d = data.cache + size_t(slot) * data.page_bytes;
+            for (size_t j = n16 * sizeof(uint4) + threadIdx.x; j < bytes; j += blockDim.x) {
+                d[j] = s[j];
+            }
         }
     }
 }
@@ -1547,6 +1555,14 @@ bool ggml_backend_cuda_qsa_kv_q8_supported() {
     return true;
 #else
     return false;
+#endif
+}
+
+bool ggml_backend_cuda_qsa_kv_type_supported(ggml_type type) {
+#ifdef GGML_USE_HIP
+    return type == GGML_TYPE_F16 || type == GGML_TYPE_Q8_0 || type == GGML_TYPE_ZNQ7_S;
+#else
+    return type == GGML_TYPE_F16;
 #endif
 }
 

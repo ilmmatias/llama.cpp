@@ -1466,10 +1466,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
 
     // these nodes are added to the graph together so that they are not reordered
     // by doing so, the number of splits in the graph is reduced
-    // expand k later to enable rope fusion which directly writes into k-v cache
+    // expand each projection tensor immediately before its KV store so FWHT/ROPE+SET_ROWS fuse.
     ggml_build_forward_expand(gf, q_cur);
-    ggml_build_forward_expand(gf, v_cur);
-    ggml_build_forward_expand(gf, k_cur);
 
     const auto * mctx_cur = inp->mctx;
 
@@ -1478,7 +1476,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
         const auto & k_idxs = inp->get_k_idxs();
         const auto & v_idxs = inp->get_v_idxs();
 
+        ggml_build_forward_expand(gf, k_cur);
         ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, k_cur, k_idxs, il));
+        ggml_build_forward_expand(gf, v_cur);
         ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il));
     }
 

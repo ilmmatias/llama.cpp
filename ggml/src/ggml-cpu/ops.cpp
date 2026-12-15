@@ -1,4 +1,5 @@
 #include "ops.h"
+#include "quants.h"
 
 #include "ggml-cpu.h"
 #include "ggml-impl.h"
@@ -5932,7 +5933,9 @@ static void ggml_compute_forward_set_rows_impl(
 
     const size_t rs = ggml_row_size(src0->type, nc);
 
-    ggml_from_float_t const from_float = ggml_get_type_traits_cpu(dst->type)->from_float;
+    ggml_from_float_t const from_float = dst->type == GGML_TYPE_ZNQ7_S
+        ? quantize_row_znq7_s_fast
+        : ggml_get_type_traits_cpu(dst->type)->from_float;
 
     for (int64_t i03 = 0; i03 < ne03; ++i03) {
         for (int64_t i02 = 0; i02 < ne02; ++i02) {

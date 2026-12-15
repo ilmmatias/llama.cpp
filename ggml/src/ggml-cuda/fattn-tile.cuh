@@ -1,5 +1,6 @@
 #include "common.cuh"
 #include "fattn-common.cuh"
+#include "znq.cuh"
 
 // nbatch_fa == number of KQ rows to process per iteration
 // nbatch_K == number of K columns to load in parallel for KQ calculation
@@ -558,7 +559,7 @@ static __device__ __forceinline__ void flash_attn_tile_load_native(
         flash_attn_tile_load_tile<warp_size, nwarps, I, J, J_padding, oob_check, use_sparse>(
             (const half2 *) (KV + column*sizeof(half)), tile_KV, stride_KV/sizeof(half2), i_sup, indices, cache);
     } else {
-        static_assert(type == GGML_TYPE_BF16 || type == GGML_TYPE_Q8_0, "unsupported cache type");
+        static_assert(type == GGML_TYPE_BF16 || type == GGML_TYPE_Q8_0 || type == GGML_TYPE_ZNQ7_S, "unsupported cache type");
         static_assert(J % 4 == 0, "bad J");
         constexpr int groups_per_row = J/4;
         const int tid = threadIdx.y*warp_size + threadIdx.x;
@@ -586,6 +587,34 @@ static __device__ __forceinline__ void flash_attn_tile_load_native(
 #pragma unroll
                         for (int k = 0; k < 4; ++k) {
                             v[k] = d*q8[k];
+                        }
+                    }
+                } else if constexpr (type == GGML_TYPE_ZNQ7_S) {
+                    const int col = column + j;
+                    const int blk = col / QK_ZNQ;
+                    const int sub = (col % QK_ZNQ) >> 2;
+                    const uint8_t * bp = reinterpret_cast<const uint8_t *>(data) + size_t(blk) * sizeof(block_znq7_s);
+                    uint32_t hdr;
+                    ggml_cuda_memcpy_1<4, 4>(&hdr, bp);
+                    const float d = znq_scale_cuda(hdr & 0xffu);
+                    const int book = (hdr >> (8 + 3 * sub)) & 7;
+                    const uint32_t * qs_u32 = reinterpret_cast<const uint32_t *>(bp + 4);
+                    const int word_idx = (3 * sub) >> 2;
+                    const int shift    = ((3 * sub) & 3) * 8;
+                    uint32_t codes = qs_u32[word_idx] >> shift;
+                    if (shift > 8) {
+                        codes |= qs_u32[word_idx + 1] << (32 - shift);
+                    }
+                    const int q = znq6_pack4_codes_cuda<4, 3>(codes, book, nullptr);
+                    const int8_t * q8 = (const int8_t *) &q;
+                    if constexpr (std::is_same_v<T, half2>) {
+                        const half2 dh2 = __half2half2(__float2half_rn(d));
+                        h[0] = dh2 * make_half2(q8[0], q8[1]);
+                        h[1] = dh2 * make_half2(q8[2], q8[3]);
+                    } else {
+#pragma unroll
+                        for (int k = 0; k < 4; ++k) {
+                            v[k] = d * q8[k];
                         }
                     }
                 } else {
@@ -990,12 +1019,12 @@ static __global__ void flash_attn_tile(
 
     // Skip unused kernel variants for faster compilation:
 
-#ifndef GCN
+#if defined(GGML_USE_HIP) && !defined(GCN) && !defined(RDNA2)
     if constexpr (use_sparse) {
         NO_DEVICE_CODE;
         return;
     }
-#endif // GCN
+#endif // defined(GGML_USE_HIP) && !defined(GCN) && !defined(RDNA2)
 
     static_assert(!use_sparse || (!bias_indexed && !use_kv_rows), "bad sparse configuration");
 
@@ -1311,7 +1340,7 @@ static __global__ void flash_attn_tile(
 
 static bool ggml_cuda_flash_attn_ext_tile_supported_type(ggml_type type) {
 #ifdef GGML_USE_HIP
-    return type == GGML_TYPE_F16 || type == GGML_TYPE_BF16 || type == GGML_TYPE_Q8_0;
+    return type == GGML_TYPE_F16 || type == GGML_TYPE_BF16 || type == GGML_TYPE_Q8_0 || type == GGML_TYPE_ZNQ7_S;
 #else
     return type == GGML_TYPE_F16;
 #endif
@@ -1361,6 +1390,11 @@ static fattn_kernel_t flash_attn_tile_sparse_kernel(const ggml_type type_V) {
                 return flash_attn_tile<DKQ, DV, ncols1, ncols2, use_logit_softcap, false, type_K, GGML_TYPE_Q8_0, false, true, false>;
             }
             break;
+        case GGML_TYPE_ZNQ7_S:
+            if constexpr (DV % QK_ZNQ == 0) {
+                return flash_attn_tile<DKQ, DV, ncols1, ncols2, use_logit_softcap, false, type_K, GGML_TYPE_ZNQ7_S, false, true, false>;
+            }
+            break;
 #endif
         default:
             break;
@@ -1384,6 +1418,15 @@ static void launch_fattn_tile_case(
                     if (dst->src[1]->type == GGML_TYPE_Q8_0 && dst->src[2]->type == GGML_TYPE_Q8_0) {
                         fattn_kernel = flash_attn_tile<DKQ, DV, ncols1, ncols2, use_logit_softcap, false,
                                 GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, false, true, true>;
+                        const int native_nbatch = flash_attn_tile_native_nbatch(
+                                DKQ, ncols1*ncols2, false, true, nbatch_fa);
+                        launch_fattn<DV, ncols1, ncols2, char, char>
+                            (ctx, dst, fattn_kernel, nwarps, nbytes_shared, native_nbatch, false, false, false, true, warp_size, true);
+                        return;
+                    }
+                    if (dst->src[1]->type == GGML_TYPE_ZNQ7_S && dst->src[2]->type == GGML_TYPE_ZNQ7_S) {
+                        fattn_kernel = flash_attn_tile<DKQ, DV, ncols1, ncols2, use_logit_softcap, false,
+                                GGML_TYPE_ZNQ7_S, GGML_TYPE_ZNQ7_S, false, true, true>;
                         const int native_nbatch = flash_attn_tile_native_nbatch(
                                 DKQ, ncols1*ncols2, false, true, nbatch_fa);
                         launch_fattn<DV, ncols1, ncols2, char, char>
@@ -1416,6 +1459,13 @@ static void launch_fattn_tile_case(
                         GGML_ABORT("unsupported sparse K cache head size");
                     }
                     break;
+                case GGML_TYPE_ZNQ7_S:
+                    if constexpr (DKQ % QK_ZNQ == 0) {
+                        fattn_kernel = flash_attn_tile_sparse_kernel<DKQ, DV, ncols1, ncols2, use_logit_softcap, GGML_TYPE_ZNQ7_S>(dst->src[2]->type);
+                    } else {
+                        GGML_ABORT("unsupported sparse K cache head size");
+                    }
+                    break;
 #endif
                 default:
                     GGML_ABORT("unsupported sparse K cache type");
@@ -1440,6 +1490,13 @@ static void launch_fattn_tile_case(
                     (ctx, dst, fattn_kernel, nwarps, nbytes_shared, nbatch_fa, false, false, false, false, warp_size, true);
                 return;
             }
+            if (dst->src[1]->type == GGML_TYPE_ZNQ7_S && dst->src[2]->type == GGML_TYPE_ZNQ7_S) {
+                fattn_kernel = flash_attn_tile<DKQ, DV, ncols1, ncols2, use_logit_softcap, false,
+                        GGML_TYPE_ZNQ7_S, GGML_TYPE_ZNQ7_S, false, false, true>;
+                launch_fattn<DV, ncols1, ncols2, char, char>
+                    (ctx, dst, fattn_kernel, nwarps, nbytes_shared, nbatch_fa, false, false, false, false, warp_size, true);
+                return;
+            }
 #endif
 
             GGML_ASSERT(dst->src[1]->type == GGML_TYPE_F16 && dst->src[2]->type == GGML_TYPE_F16);
@@ -1457,11 +1514,16 @@ static void launch_fattn_tile_case(
         ? flash_attn_tile<DKQ, DV, ncols1, ncols2, use_logit_softcap, bias_indexed, type_K, type_V, true, false, false>
         : flash_attn_tile<DKQ, DV, ncols1, ncols2, use_logit_softcap, bias_indexed, type_K, type_V, false, false, false>;
     if constexpr (!bias_indexed && DKQ == DV && (DKQ == 64 || DKQ == 128 || DKQ == 256)) {
-        use_q8_0_KV = dst->src[1]->type == GGML_TYPE_Q8_0 && dst->src[2]->type == GGML_TYPE_Q8_0;
-        if (use_q8_0_KV) {
+        if (dst->src[1]->type == GGML_TYPE_Q8_0 && dst->src[2]->type == GGML_TYPE_Q8_0) {
+            use_q8_0_KV = true;
             fattn_kernel = (use_kv_rows || dst->src[5])
                 ? flash_attn_tile<DKQ, DV, ncols1, ncols2, use_logit_softcap, false, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, true, false, false>
                 : flash_attn_tile<DKQ, DV, ncols1, ncols2, use_logit_softcap, false, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, false, false, false>;
+        } else if (dst->src[1]->type == GGML_TYPE_ZNQ7_S && dst->src[2]->type == GGML_TYPE_ZNQ7_S) {
+            use_q8_0_KV = true;
+            fattn_kernel = (use_kv_rows || dst->src[5])
+                ? flash_attn_tile<DKQ, DV, ncols1, ncols2, use_logit_softcap, false, GGML_TYPE_ZNQ7_S, GGML_TYPE_ZNQ7_S, true, false, false>
+                : flash_attn_tile<DKQ, DV, ncols1, ncols2, use_logit_softcap, false, GGML_TYPE_ZNQ7_S, GGML_TYPE_ZNQ7_S, false, false, false>;
         }
     }
 #else

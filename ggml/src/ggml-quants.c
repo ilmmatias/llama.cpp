@@ -6159,7 +6159,55 @@ void quantize_row_znq7_s_ref(const float * GGML_RESTRICT x, block_znq7_s * GGML_
     quantize_row_znq_local(x, y, k, 4, 6, 3, NULL);
 }
 
+#if defined(GGML_HAS_X86_INTRINSICS) && (defined(__GNUC__) || defined(__clang__))
+__attribute__((target("avx512f,avx512bw,avx512vbmi")))
+static void dequantize_row_znq7_s_avx512(const block_znq7_s * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    GGML_ASSERT(k % QK_ZNQ == 0);
+    const int64_t nb = k / QK_ZNQ;
+    const __m512i bytes = _mm512_setr_epi32(
+            0x0100, 0x0100, 0x0201, 0x0302, 0x0403, 0x0403, 0x0504, 0x0605,
+            0x0706, 0x0706, 0x0807, 0x0908, 0x0a09, 0x0a09, 0x0b0a, 0x0c0b);
+    const __m512i shifts = _mm512_setr_epi32(0, 6, 4, 2, 0, 6, 4, 2, 0, 6, 4, 2, 0, 6, 4, 2);
+    const __m512i book_shifts = _mm512_setr_epi32(0, 0, 0, 0, 3, 3, 3, 3, 6, 6, 6, 6, 9, 9, 9, 9);
+    const __m512i table0 = _mm512_loadu_si512(kvalues_znq7_s);
+    const __m512i table1 = _mm512_loadu_si512(kvalues_znq7_s + 64);
+    const __m512i table2 = _mm512_loadu_si512(kvalues_znq7_s + 128);
+    const __m512i table3 = _mm512_loadu_si512(kvalues_znq7_s + 192);
+    const __m512i table4 = _mm512_loadu_si512(kvalues_znq7_s + 256);
+    const __m512i table5 = _mm512_loadu_si512(kvalues_znq7_s + 320);
+    const __m512i table6 = _mm512_loadu_si512(kvalues_znq7_s + 384);
+    const __m512i table7 = _mm512_loadu_si512(kvalues_znq7_s + 448);
+
+    for (int64_t ib = 0; ib < nb; ++ib) {
+        const __m512 d = _mm512_set1_ps(znq_ufp8_to_fp32(x[ib].d));
+        const uint32_t books = x[ib].books[0] | ((uint32_t) x[ib].books[1] << 8) | ((uint32_t) x[ib].books[2] << 16);
+        const __m512i packed = _mm512_maskz_loadu_epi8(0xffffff, x[ib].qs);
+
+        for (int half = 0; half < 2; ++half) {
+            const __m512i positions = _mm512_add_epi8(bytes, _mm512_set1_epi8(12 * half));
+            const __m512i codes = _mm512_and_si512(_mm512_srlv_epi32(_mm512_permutexvar_epi8(positions, packed), shifts), _mm512_set1_epi32(63));
+            const __m512i book = _mm512_and_si512(_mm512_srlv_epi32(_mm512_set1_epi32((int) (books >> (12 * half))), book_shifts), _mm512_set1_epi32(7));
+            const __m512i indices = _mm512_or_si512(codes, _mm512_slli_epi32(book, 6));
+            const __mmask16 high = _mm512_test_epi32_mask(indices, _mm512_set1_epi32(128));
+            const __m512i lo = _mm512_mask_blend_epi32(high,
+                    _mm512_permutex2var_epi8(table0, indices, table1), _mm512_permutex2var_epi8(table2, indices, table3));
+            const __m512i hi = _mm512_mask_blend_epi32(high,
+                    _mm512_permutex2var_epi8(table4, indices, table5), _mm512_permutex2var_epi8(table6, indices, table7));
+            const __m512i values = _mm512_mask_blend_epi32(_mm512_test_epi32_mask(indices, _mm512_set1_epi32(256)), lo, hi);
+            const __m512i weights = _mm512_srai_epi32(_mm512_slli_epi32(values, 24), 24);
+            _mm512_storeu_ps(y + ib * QK_ZNQ + 16 * half, _mm512_mul_ps(d, _mm512_cvtepi32_ps(weights)));
+        }
+    }
+}
+#endif
+
 void dequantize_row_znq7_s(const block_znq7_s * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+#if defined(GGML_HAS_X86_INTRINSICS) && (defined(__GNUC__) || defined(__clang__))
+    if (__builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw") && __builtin_cpu_supports("avx512vbmi")) {
+        dequantize_row_znq7_s_avx512(x, y, k);
+        return;
+    }
+#endif
     dequantize_row_znq_local(x, y, k, 4, 6, 3);
 }
 
@@ -6192,6 +6240,208 @@ void dequantize_row_znq7_l(const block_znq7_l * GGML_RESTRICT x, float * GGML_RE
 size_t quantize_znq7_l(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst,
         int64_t nrow, int64_t n_per_row, const float * imatrix) {
     return quantize_znq_local(src, dst, nrow, n_per_row, 8, 7, 4, imatrix);
+}
+
+static bool znq_get_rank1_spec(enum ggml_type type, int * group, int * bits, int * sbits, const int8_t ** values) {
+    struct znq_spec {
+        enum ggml_type type;
+        int group;
+        int bits;
+        int sbits;
+        const int8_t * values;
+    };
+    static const struct znq_spec specs[] = {
+        { GGML_TYPE_ZNQ2_S,   4, 1, 3, kvalues_znq2_s  },
+        { GGML_TYPE_ZNQ2_SM,  4, 1, 4, kvalues_znq2_sm },
+        { GGML_TYPE_ZNQ3_SM,  4, 2, 4, kvalues_znq3_sm },
+        { GGML_TYPE_ZNQ4_SM,  4, 3, 4, kvalues_znq4_sm },
+        { GGML_TYPE_ZNQ5_SM,  4, 4, 4, kvalues_znq5_sm },
+        { GGML_TYPE_ZNQ6_SM,  4, 5, 4, kvalues_znq6_sm },
+        { GGML_TYPE_ZNQ7_SM,  4, 6, 4, kvalues_znq7_sm },
+        { GGML_TYPE_ZNQ2_M,  16, 2, 4, kvalues_znq2_m  },
+        { GGML_TYPE_ZNQ2_L,   8, 2, 4, kvalues_znq2_l  },
+        { GGML_TYPE_ZNQ3_S,   4, 2, 3, kvalues_znq3_s  },
+        { GGML_TYPE_ZNQ3_M,  16, 3, 4, kvalues_znq3_m  },
+        { GGML_TYPE_ZNQ3_L,   8, 3, 4, kvalues_znq3_l  },
+        { GGML_TYPE_ZNQ4_S,   4, 3, 3, kvalues_znq4_s  },
+        { GGML_TYPE_ZNQ4_M,  16, 4, 4, kvalues_znq4_m  },
+        { GGML_TYPE_ZNQ4_L,   8, 4, 4, kvalues_znq4_l  },
+        { GGML_TYPE_ZNQ5_S,   4, 4, 3, kvalues_znq5_s  },
+        { GGML_TYPE_ZNQ5_M,  16, 5, 4, kvalues_znq5_m  },
+        { GGML_TYPE_ZNQ5_L,   8, 5, 4, kvalues_znq5_l  },
+        { GGML_TYPE_ZNQ6_S,   4, 5, 3, kvalues_znq6_s  },
+        { GGML_TYPE_ZNQ6_M,  16, 6, 4, kvalues_znq6_m  },
+        { GGML_TYPE_ZNQ6_L,   8, 6, 4, kvalues_znq6_l  },
+        { GGML_TYPE_ZNQ7_S,   4, 6, 3, kvalues_znq7_s  },
+        { GGML_TYPE_ZNQ7_M,  16, 7, 4, kvalues_znq7_m  },
+        { GGML_TYPE_ZNQ7_L,   8, 7, 4, kvalues_znq7_l  },
+    };
+    for (size_t i = 0; i < sizeof(specs) / sizeof(specs[0]); ++i) {
+        if (specs[i].type == type) {
+            *group  = specs[i].group;
+            *bits   = specs[i].bits;
+            *sbits  = specs[i].sbits;
+            *values = specs[i].values;
+            return true;
+        }
+    }
+    return false;
+}
+
+void quantize_znq_rank1_polish(
+        enum ggml_type type,
+        const float * GGML_RESTRICT src,
+        void * GGML_RESTRICT dst,
+        int64_t nrows,
+        int64_t n_per_row,
+        const float * GGML_RESTRICT imatrix,
+        const float * GGML_RESTRICT activations) {
+    if (!src || !dst || !imatrix || !activations || nrows <= 0 || n_per_row <= 0 || (n_per_row % QK_ZNQ) != 0) {
+        return;
+    }
+
+    int group = 0, bits = 0, sbits = 0;
+    const int8_t * values = NULL;
+    if (!znq_get_rank1_spec(type, &group, &bits, &sbits, &values)) {
+        return;
+    }
+
+    double sum_ex2 = 0.0;
+    double sum_mu2 = 0.0;
+    for (int64_t j = 0; j < n_per_row; ++j) {
+        const float ex2 = isfinite(imatrix[j]) ? fmaxf(imatrix[j], 0.0f) : 0.0f;
+        const float mu  = isfinite(activations[j]) ? activations[j] : 0.0f;
+        sum_ex2 += (double) ex2;
+        sum_mu2 += (double) mu * (double) mu;
+    }
+    const double mean_ex2 = sum_ex2 / (double) n_per_row;
+    // Skip zero/negligible mean inputs so centered activations pay zero extra work.
+    if (mean_ex2 <= 0.0 || sum_mu2 <= 1e-4 * sum_ex2) {
+        return;
+    }
+
+    const int64_t nb = n_per_row / QK_ZNQ;
+    const size_t n_floats = (size_t) (2 * n_per_row + nb);
+    const size_t n_bytes  = (size_t) (n_per_row + 9 * nb);
+    void * scratch = malloc(n_floats * sizeof(float) + n_bytes);
+    GGML_ASSERT(scratch != NULL);
+
+    float   * v_eff     = (float *) scratch;
+    float   * gain      = v_eff + n_per_row;
+    float   * d_arr     = gain + n_per_row;
+    uint8_t * codes     = (uint8_t *) (d_arr + nb);
+    uint8_t * selectors = codes + n_per_row;
+    uint8_t * dirty     = selectors + 8 * nb;
+
+    // Approximate H_tilde = diag(Var(x) + 0.05 * E[x^2]) + mu * mu^T; Tikhonov damping
+    // prevents near-deterministic columns (Var ~ 0) from taking excessive individual weight error.
+    const float var_floor = (float) (1e-8 * mean_ex2);
+    for (int64_t j = 0; j < n_per_row; ++j) {
+        const float ex2 = isfinite(imatrix[j]) ? fmaxf(imatrix[j], 0.0f) : 0.0f;
+        const float mu  = isfinite(activations[j]) ? activations[j] : 0.0f;
+        const float var = fmaxf(var_floor, ex2 - mu * mu);
+        const float ve  = var + 0.05f * ex2;
+        v_eff[j] = ve;
+        gain[j]  = mu / (ve + mu * mu);
+    }
+
+    const int ng = QK_ZNQ / group;
+    const int header = 1 + ng * sbits / 8;
+    const size_t block_size = (size_t) header + (size_t) bits * QK_ZNQ / 8;
+    const size_t row_size   = (size_t) nb * block_size;
+    const int nlevels = 1 << bits;
+    const uint8_t sel_mask = (uint8_t) ((1u << sbits) - 1u);
+
+    for (int64_t row = 0; row < nrows; ++row) {
+        const float * x = src + row * n_per_row;
+        uint8_t * y = (uint8_t *) dst + (size_t) row * row_size;
+        double S = 0.0;
+
+        for (int64_t ib = 0; ib < nb; ++ib) {
+            const uint8_t * blk = y + (size_t) ib * block_size;
+            const float d = blk[0] ? znq_ufp8_to_fp32(blk[0]) : 0.0f;
+            d_arr[ib] = d;
+            dirty[ib] = 0;
+
+            if (d == 0.0f) {
+                for (int j = 0; j < QK_ZNQ; ++j) {
+                    const int64_t k = ib * QK_ZNQ + j;
+                    S -= (double) activations[k] * (double) x[k];
+                }
+                continue;
+            }
+
+            uint8_t * sel_row = selectors + ib * 8;
+            for (int g = 0; g < ng; ++g) {
+                const int shift = sbits * g;
+                uint16_t raw = blk[1 + shift / 8] >> (shift % 8);
+                if (shift % 8 + sbits > 8) {
+                    raw |= (uint16_t) blk[2 + shift / 8] << (8 - shift % 8);
+                }
+                sel_row[g] = (uint8_t) (raw & sel_mask);
+            }
+
+            const uint8_t * qs = blk + header;
+            for (int j = 0; j < QK_ZNQ; ++j) {
+                const int64_t k = ib * QK_ZNQ + j;
+                const uint8_t c = znq_unpack_code(qs, bits, j);
+                codes[k] = c;
+                const int sel = sel_row[j / group];
+                const double e = (double) d * (double) values[sel * nlevels + c] - (double) x[k];
+                S += (double) activations[k] * e;
+            }
+        }
+
+        // Exact 1D-quadratic coordinate descent over codes with fixed block scale & book selectors:
+        // argmin_nw [ ve*(nw - x)^2 + (S_other + mu*(nw - x))^2 ] reduces to nearest level to x - S_other * gain.
+        for (int sweep = 0; sweep < 3; ++sweep) {
+            int changed = 0;
+            for (int64_t ib = 0; ib < nb; ++ib) {
+                const float d = d_arr[ib];
+                if (d == 0.0f) {
+                    continue;
+                }
+                const float inv_d = 1.0f / d;
+                const uint8_t * sel_row = selectors + ib * 8;
+
+                for (int j = 0; j < QK_ZNQ; ++j) {
+                    const int64_t k = ib * QK_ZNQ + j;
+                    const float mu = activations[k];
+                    if (mu == 0.0f) {
+                        continue;
+                    }
+                    const int8_t * lv = values + sel_row[j / group] * nlevels;
+                    const uint8_t old_c = codes[k];
+                    const double old_e = (double) d * (double) lv[old_c] - (double) x[k];
+                    const double S_other = S - (double) mu * old_e;
+                    const double nw_star = (double) x[k] - S_other * (double) gain[k];
+                    const int nc = best_index_int8(nlevels, lv, (float) (nw_star * (double) inv_d));
+                    if (nc != (int) old_c) {
+                        const double new_e = (double) d * (double) lv[nc] - (double) x[k];
+                        const double S_new = S_other + (double) mu * new_e;
+                        const double ve = (double) v_eff[k];
+                        if (ve * new_e * new_e + S_new * S_new < ve * old_e * old_e + S * S) {
+                            codes[k] = (uint8_t) nc;
+                            S = S_new;
+                            dirty[ib] = 1;
+                            changed = 1;
+                        }
+                    }
+                }
+            }
+            if (!changed) {
+                break;
+            }
+        }
+
+        for (int64_t ib = 0; ib < nb; ++ib) {
+            if (dirty[ib]) {
+                znq_pack_codes(bits, codes + ib * QK_ZNQ, y + (size_t) ib * block_size + header);
+            }
+        }
+    }
+
+    free(scratch);
 }
 
 // ============================ 4-bit non-linear quants

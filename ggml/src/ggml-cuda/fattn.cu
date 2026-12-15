@@ -1165,6 +1165,7 @@ static bool ggml_cuda_fattn_kv_type_supported(const ggml_type type) {
         case GGML_TYPE_Q5_0:
         case GGML_TYPE_Q5_1:
         case GGML_TYPE_Q8_0:
+        case GGML_TYPE_ZNQ7_S:
         case GGML_TYPE_F8_E4M3:
             return true;
         default:
@@ -1177,7 +1178,10 @@ static bool ggml_cuda_fattn_tile_q8_0_KV_supported(const ggml_tensor * dst) {
     const ggml_tensor * Q = dst->src[0];
     const ggml_tensor * K = dst->src[1];
     const ggml_tensor * V = dst->src[2];
-    return K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q8_0 &&
+    const bool same_q_pair =
+        (K->type == GGML_TYPE_Q8_0   && V->type == GGML_TYPE_Q8_0) ||
+        (K->type == GGML_TYPE_ZNQ7_S && V->type == GGML_TYPE_ZNQ7_S);
+    return same_q_pair &&
         Q->ne[0] == K->ne[0] && K->ne[0] == V->ne[0] &&
         (Q->ne[0] == 64 || Q->ne[0] == 128 || Q->ne[0] == 256);
 #else
@@ -1495,9 +1499,12 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
         ggml_cuda_flash_attn_ext_tile_shall_use_sparse(dst, sparse_ncols1);
 
 #ifdef GGML_USE_HIP
+    auto is_native_hip_kv = [](ggml_type t) {
+        return t == GGML_TYPE_F16 || t == GGML_TYPE_Q8_0 || t == GGML_TYPE_ZNQ7_S;
+    };
     const bool native_paged_q8 =
         ggml_cuda_fattn_use_paged(dst) &&
-        K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q8_0;
+        is_native_hip_kv(K->type) && is_native_hip_kv(V->type);
 #else
     const bool native_paged_q8 = false;
 #endif

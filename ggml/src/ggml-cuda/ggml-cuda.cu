@@ -6571,6 +6571,52 @@ static int ggml_cuda_try_fuse_fork(ggml_backend_cuda_context * cuda_ctx, ggml_cg
         }
     }
 
+    // RoPE + FWHT (MUL_MAT with HADAMARD hint) [+ 1 or 2 VIEWs + SET_ROWS]
+    if (node->op == GGML_OP_ROPE && i + 1 < cgraph->n_nodes) {
+        ggml_tensor * fwht = cgraph->nodes[i + 1];
+        if (fwht->op == GGML_OP_MUL_MAT && ggml_cuda_op_mul_mat_use_fwht(fwht)) {
+            for (int n_views : { 2, 1 }) {
+                const int out_idx = i + 2 + n_views;
+                if (out_idx >= cgraph->n_nodes) {
+                    continue;
+                }
+                const bool match_ops = n_views == 2
+                    ? ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_ROPE, GGML_OP_MUL_MAT, GGML_OP_VIEW, GGML_OP_VIEW, GGML_OP_SET_ROWS }, { out_idx })
+                    : ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_ROPE, GGML_OP_MUL_MAT, GGML_OP_VIEW, GGML_OP_SET_ROWS }, { out_idx });
+                if (!match_ops) {
+                    continue;
+                }
+                const ggml_tensor * prev = fwht;
+                bool views_ok = true;
+                for (int v = 1; v <= n_views; ++v) {
+                    const ggml_tensor * view = cgraph->nodes[i + 1 + v];
+                    if (view->src[0] != prev || view->view_offs != 0 || !ggml_is_contiguous(view)) {
+                        views_ok = false;
+                        break;
+                    }
+                    prev = view;
+                }
+                ggml_tensor * set_rows = cgraph->nodes[out_idx];
+                if (views_ok && set_rows->src[0] == prev && set_rows->src[2] == nullptr &&
+                        ggml_cuda_op_rope_fwht_set_rows_supported(node, fwht, set_rows) &&
+                        ggml_cuda_check_fusion_memory_ranges(cgraph, i, out_idx - i + 1, &out_idx, 1) &&
+                        ggml_cuda_fusion_same_stream(*cuda_ctx, cgraph, i, out_idx)) {
+                    ggml_cuda_op_rope_fwht_set_rows_fused(*cuda_ctx, node, fwht, set_rows);
+                    return out_idx - i;
+                }
+            }
+
+            const int out_idx = i + 1;
+            if (ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_ROPE, GGML_OP_MUL_MAT }, { out_idx }) &&
+                    ggml_cuda_op_rope_fwht_supported(node, fwht) &&
+                    ggml_cuda_check_fusion_memory_ranges(cgraph, i, 2, &out_idx, 1) &&
+                    ggml_cuda_fusion_same_stream(*cuda_ctx, cgraph, i, out_idx)) {
+                ggml_cuda_op_rope_fwht_fused(*cuda_ctx, node, fwht);
+                return 1;
+            }
+        }
+    }
+
     //RoPE + view + set-rows
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_ROPE, GGML_OP_VIEW, GGML_OP_SET_ROWS }, {})) {
         ggml_tensor * rope     = cgraph->nodes[i];
@@ -6578,6 +6624,40 @@ static int ggml_cuda_try_fuse_fork(ggml_backend_cuda_context * cuda_ctx, ggml_cg
 
         ggml_cuda_op_rope_fused(*cuda_ctx, rope, set_rows);
         return 2;
+    }
+
+    // FWHT (MUL_MAT with HADAMARD hint) + 1 or 2 VIEWs + SET_ROWS
+    if (node->op == GGML_OP_MUL_MAT && ggml_cuda_op_mul_mat_use_fwht(node)) {
+        for (int n_views : { 2, 1 }) {
+            const int out_idx = i + 1 + n_views;
+            if (out_idx >= cgraph->n_nodes) {
+                continue;
+            }
+            const bool match_ops = n_views == 2
+                ? ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_VIEW, GGML_OP_VIEW, GGML_OP_SET_ROWS }, { out_idx })
+                : ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_VIEW, GGML_OP_SET_ROWS }, { out_idx });
+            if (!match_ops) {
+                continue;
+            }
+            const ggml_tensor * prev = node;
+            bool views_ok = true;
+            for (int v = 1; v <= n_views; ++v) {
+                const ggml_tensor * view = cgraph->nodes[i + v];
+                if (view->src[0] != prev || view->view_offs != 0 || !ggml_is_contiguous(view)) {
+                    views_ok = false;
+                    break;
+                }
+                prev = view;
+            }
+            ggml_tensor * set_rows = cgraph->nodes[out_idx];
+            if (views_ok && set_rows->src[0] == prev && set_rows->src[2] == nullptr &&
+                    ggml_cuda_op_fwht_set_rows_supported(node, set_rows) &&
+                    ggml_cuda_check_fusion_memory_ranges(cgraph, i, out_idx - i + 1, &out_idx, 1) &&
+                    ggml_cuda_fusion_same_stream(*cuda_ctx, cgraph, i, out_idx)) {
+                ggml_cuda_op_fwht_set_rows_fused(*cuda_ctx, node, set_rows);
+                return out_idx - i;
+            }
+        }
     }
 
     // Snake activation: y = x + sin(a*x)^2 * inv_b
@@ -8990,7 +9070,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                            (
                                (op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_BF16 || op->type == GGML_TYPE_F8_E4M3 ||
                                op->type == GGML_TYPE_Q4_0 || op->type == GGML_TYPE_Q4_1 || op->type == GGML_TYPE_Q5_0 ||
-                               op->type == GGML_TYPE_Q5_1 || op->type == GGML_TYPE_Q8_0 || op->type == GGML_TYPE_IQ4_NL) &&
+                               op->type == GGML_TYPE_Q5_1 || op->type == GGML_TYPE_Q8_0 || op->type == GGML_TYPE_IQ4_NL ||
+                               op->type == GGML_TYPE_ZNQ7_S) &&
                                (op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_BF16)
                            ) || (
                                op->type == GGML_TYPE_F16 && op->src[0]->type == GGML_TYPE_F16
@@ -9057,6 +9138,12 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                     return true;
                 }
                 if (src0_type == GGML_TYPE_F32 && src1_type == GGML_TYPE_IQ4_NL) {
+                    return true;
+                }
+                if (src0_type == GGML_TYPE_F32 && src1_type == GGML_TYPE_ZNQ7_S) {
+                    return true;
+                }
+                if (src0_type == GGML_TYPE_ZNQ7_S && src1_type == GGML_TYPE_F32) {
                     return true;
                 }
                 if (src0_type == GGML_TYPE_F32 && src1_type == GGML_TYPE_I32) {
@@ -9599,6 +9686,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_qsa_kv_q8_supported") == 0) {
         return (void *)ggml_backend_cuda_qsa_kv_q8_supported;
+    }
+    if (strcmp(name, "ggml_backend_qsa_kv_type_supported") == 0) {
+        return (void *)ggml_backend_cuda_qsa_kv_type_supported;
     }
     if (strcmp(name, "ggml_backend_qsa_kv_tensor_device_size") == 0) {
         return (void *)ggml_backend_cuda_qsa_kv_tensor_device_size;

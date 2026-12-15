@@ -8870,6 +8870,31 @@ size_t ggml_quantize_chunk(
     return result;
 }
 
+size_t ggml_quantize_chunk_with_activations(
+        enum ggml_type   type,
+           const float * src,
+                  void * dst,
+               int64_t   start,
+               int64_t   nrows,
+               int64_t   n_per_row,
+           const float * imatrix,
+           const float * activations) {
+    const size_t result = ggml_quantize_chunk(type, src, dst, start, nrows, n_per_row, imatrix);
+    if (imatrix != NULL && activations != NULL) {
+        const size_t start_row = start / n_per_row;
+        const size_t row_size  = ggml_row_size(type, n_per_row);
+        quantize_znq_rank1_polish(
+                type,
+                src + start,
+                (char *) dst + start_row * row_size,
+                nrows,
+                n_per_row,
+                imatrix,
+                activations);
+    }
+    return result;
+}
+
 ////////////////////////////////////////////////////////////////////////////////
 
 void ggml_log_get(ggml_log_callback * log_callback, void ** user_data) {

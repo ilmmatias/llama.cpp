@@ -31,6 +31,7 @@ bool ggml_backend_buft_is_cuda_qsa_kv(ggml_backend_buffer_type_t buft);
 ggml_backend_buffer_type_t ggml_backend_cuda_qsa_kv_buffer_type(ggml_backend_dev_t dev, uint32_t resident_tokens);
 size_t ggml_backend_cuda_qsa_kv_tensor_device_size(ggml_backend_buffer_type_t buft, const ggml_tensor * tensor);
 bool ggml_backend_cuda_qsa_kv_q8_supported();
+bool ggml_backend_cuda_qsa_kv_type_supported(ggml_type type);
 
 void * ggml_cuda_qsa_kv_device_ptr(const ggml_tensor * tensor);
 bool ggml_cuda_qsa_kv_is_paged(const ggml_tensor * tensor);

@@ -4,43 +4,6 @@
 #include "rope.cuh"
 #include "qsa-kv.cuh"
 
-struct rope_corr_dims {
-    float v[2];
-};
-
-
-struct mrope_sections {
-    int v[4];
-};
-
-static __device__ float rope_yarn_ramp(const float low, const float high, const int i0) {
-    const float y = (i0 / 2 - low) / max(0.001f, high - low);
-    return 1.0f - min(1.0f, max(0.0f, y));
-}
-
-// YaRN algorithm based on LlamaYaRNScaledRotaryEmbedding.py from https://github.com/jquesnelle/yarn
-// MIT licensed. Copyright (c) 2023 Jeffrey Quesnelle and Bowen Peng.
-template<bool forward>
-static __device__ void rope_yarn(
-        const float theta_extrap, const float freq_scale, const rope_corr_dims corr_dims, const int64_t i0, const float ext_factor,
-        float mscale, float & cos_theta, float & sin_theta) {
-    // Get n-d rotational scaling corrected for extrapolation
-    float theta_interp = freq_scale * theta_extrap;
-    float theta = theta_interp;
-    if (ext_factor != 0.0f) {
-        float ramp_mix = rope_yarn_ramp(corr_dims.v[0], corr_dims.v[1], i0) * ext_factor;
-        theta = theta_interp * (1 - ramp_mix) + theta_extrap * ramp_mix;
-
-        // Get n-d magnitude scaling corrected for interpolation
-        mscale *= 1.0f + 0.1f * logf(1.0f / freq_scale);
-    }
-    cos_theta = cosf(theta) * mscale;
-    sin_theta = sinf(theta) * mscale;
-    if (!forward) {
-        sin_theta *= -1.0f;
-    }
-}
-
 template <typename D>
 static __device__ __forceinline__ void rope_store_pair(D * dst, float x0, float x1) {
     if constexpr (std::is_same_v<float, D>) {
@@ -244,36 +207,6 @@ static __global__ void rope_neox(const T *            x,
 
     dst[idst + n_offs/2 + 0]          = ggml_cuda_cast<D>(out0);
     dst[idst + n_offs/2 + n_dims / 2] = ggml_cuda_cast<D>(out1);
-}
-
-static __device__ __forceinline__ int rope_mrope_pos_idx(
-        const int iw, const int channel, const int nchannels,
-        const mrope_sections sections, const bool is_imrope) {
-    const int sect_dims = sections.v[0] + sections.v[1] + sections.v[2] + sections.v[3];
-    const int sec_w     = sections.v[1] + sections.v[0];
-    const int sector    = (iw / 2) % sect_dims;
-
-    if (is_imrope) {
-        if (sector % 3 == 1 && sector < 3 * sections.v[1]) {
-            return channel + nchannels * 1;
-        } else if (sector % 3 == 2 && sector < 3 * sections.v[2]) {
-            return channel + nchannels * 2;
-        } else if (sector % 3 == 0 && sector < 3 * sections.v[0]) {
-            return channel;
-        } else {
-            return channel + nchannels * 3;
-        }
-    } else {
-        if (sector < sections.v[0]) {
-            return channel;
-        } else if (sector < sec_w) {
-            return channel + nchannels * 1;
-        } else if (sector < sec_w + sections.v[2]) {
-            return channel + nchannels * 2;
-        } else {
-            return channel + nchannels * 3;
-        }
-    }
 }
 
 template <bool forward, bool has_ff, typename T, typename D>

@@ -10,6 +10,7 @@
 #include <cerrno>
 #include <cinttypes>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <fstream>
@@ -833,6 +834,7 @@ static size_t llama_tensor_quantize_impl(ggml_type new_type,
     int64_t nrows_per_expert,
     int64_t n_per_row,
     const float * imatrix,
+    const float * activations,
     std::vector<std::thread> & workers,
     const int nthread
 ) {
@@ -840,6 +842,9 @@ static size_t llama_tensor_quantize_impl(ggml_type new_type,
 
     auto imatrix_for_row = [=](int64_t row_global) {
         return imatrix ? imatrix + (row_global / nrows_per_expert) * n_per_row : nullptr;
+    };
+    auto activations_for_row = [=](int64_t row_global) {
+        return activations ? activations + (row_global / nrows_per_expert) * n_per_row : nullptr;
     };
 
     if (nthread < 2) {
@@ -849,7 +854,9 @@ static size_t llama_tensor_quantize_impl(ggml_type new_type,
             const int64_t row_global = first_row + row;
             const int64_t this_nrow  = std::min(nrows - row, nrows_per_expert - row_global % nrows_per_expert);
             void * this_data = (char *) new_data + row * row_size;
-            size_t this_size = ggml_quantize_chunk(new_type, f32_data + row * n_per_row, this_data, 0, this_nrow, n_per_row, imatrix_for_row(row_global));
+            size_t this_size = ggml_quantize_chunk_with_activations(
+                new_type, f32_data + row * n_per_row, this_data, 0, this_nrow, n_per_row,
+                imatrix_for_row(row_global), activations_for_row(row_global));
             if (!ggml_validate_row_data(new_type, this_data, this_size)) { throw std::runtime_error("quantized data validation failed"); }
 
             new_size += this_size;
@@ -864,7 +871,7 @@ static size_t llama_tensor_quantize_impl(ggml_type new_type,
     size_t new_size = 0;
     bool valid = true;
     auto compute = [&mutex, &counter, &new_size, &valid, new_type, f32_data, new_data, chunk_size,
-            first_row, nrows, nrows_per_expert, n_per_row, row_size, imatrix_for_row] {
+            first_row, nrows, nrows_per_expert, n_per_row, row_size, imatrix_for_row, activations_for_row] {
         const int64_t nrows_per_chunk = chunk_size / n_per_row;
         size_t local_size = 0;
         while (true) {
@@ -881,7 +888,9 @@ static size_t llama_tensor_quantize_impl(ggml_type new_type,
             lock.unlock();
 
             void * this_data = (char *) new_data + row * row_size;
-            size_t this_size = ggml_quantize_chunk(new_type, f32_data + row * n_per_row, this_data, 0, this_nrow, n_per_row, imatrix_for_row(row_global));
+            size_t this_size = ggml_quantize_chunk_with_activations(
+                new_type, f32_data + row * n_per_row, this_data, 0, this_nrow, n_per_row,
+                imatrix_for_row(row_global), activations_for_row(row_global));
             local_size += this_size;
 
             // validate the quantized data
@@ -1346,8 +1355,8 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
         const ggml_type_traits * traits = ggml_get_type_traits(quant_type);
         if (!traits || !traits->to_float) { return qe; }
 
-        auto quant_dequant_row = [&](const float * src, float * dst, const float * v) {
-            ggml_quantize_chunk(quant_type, src, quantized_buffer.data(), 0, 1, n_per_row, v);
+        auto quant_dequant_row = [&](const float * src, float * dst, const float * v, const float * a) {
+            ggml_quantize_chunk_with_activations(quant_type, src, quantized_buffer.data(), 0, 1, n_per_row, v, a);
             if (quant_type == GGML_TYPE_F16) { ggml_fp16_to_fp32_row((const ggml_fp16_t *)quantized_buffer.data(), dst, (int)n_per_row); }
             else if (quant_type == GGML_TYPE_BF16) { ggml_bf16_to_fp32_row((const ggml_bf16_t *)quantized_buffer.data(), dst, (int)n_per_row); }
             else { traits->to_float(quantized_buffer.data(), dst, (int)n_per_row); }
@@ -1423,14 +1432,15 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
                 const int64_t rs = rows_sample[s];
                 if (rs == 0) { continue; }
 
-                const float * v  = values_sample + s * n_per_row;
-                const float * vw = valw + s * n_per_row;
+                const float * v   = values_sample + s * n_per_row;
+                const float * vw  = valw + s * n_per_row;
+                const float * act = has_acts ? activations_sample + s * n_per_row : nullptr;
                 double slice_sum = 0.0;
 
                 for (int64_t r = 0; r < rs; ++r, ++sample_idx) {
                     const float * wx = f32_sample.data() + off;
                     float * wy = dequantized_buffer.data();
-                    quant_dequant_row(wx, wy, v);
+                    quant_dequant_row(wx, wy, v, act);
 
                     double dot = 0.0;
                     double ny = 0.0;
@@ -1500,7 +1510,7 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
             for (int64_t r = 0; r < rs; ++r, ++row_idx) {
                 const float * x = f32_sample.data() + off;
                 float * y = dequantized_buffer.data();
-                quant_dequant_row(x, y, val);
+                quant_dequant_row(x, y, val, act);
 
                 double w_err = 0.0;
                 double bias_num = 0.0;
@@ -3697,42 +3707,49 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
                     fout.write((const char *) load_range(offs, size), size);
                 }
             } else {
-                const float * imatrix = nullptr;
-                if (values_data) {
-                    auto it = values_data->find(tm.remapped_imatrix_name);
-                    if (it == values_data->end()) {
+                auto find_side_entry = [&](const std::unordered_map<std::string, std::vector<float>> & side_map) {
+                    auto it = side_map.find(tm.remapped_imatrix_name);
+                    if (it == side_map.end()) {
                         // Fused tensors share the same input activations as their unfused counterparts.
                         const size_t pos_gu = tm.remapped_imatrix_name.find("ffn_gate_up_exps.weight");
                         if (pos_gu != std::string::npos) {
                             std::string alt = tm.remapped_imatrix_name;
                             alt.replace(pos_gu, strlen("ffn_gate_up_exps.weight"), "ffn_gate_exps.weight");
-                            it = values_data->find(alt);
+                            it = side_map.find(alt);
                         }
                     }
-                    if (it == values_data->end()) {
+                    if (it == side_map.end()) {
                         const size_t pos_gus = tm.remapped_imatrix_name.find("ffn_gate_up_shexp.weight");
                         if (pos_gus != std::string::npos) {
                             std::string alt = tm.remapped_imatrix_name;
                             alt.replace(pos_gus, strlen("ffn_gate_up_shexp.weight"), "ffn_gate_shexp.weight");
-                            it = values_data->find(alt);
+                            it = side_map.find(alt);
                         }
                     }
-                    if (it == values_data->end()) {
+                    if (it == side_map.end()) {
                         const size_t pos_qkv = tm.remapped_imatrix_name.find("attn_qkv.weight");
                         if (pos_qkv != std::string::npos) {
                             std::string alt = tm.remapped_imatrix_name;
                             alt.replace(pos_qkv, strlen("attn_qkv.weight"), "attn_q.weight");
-                            it = values_data->find(alt);
+                            it = side_map.find(alt);
                         }
                     }
+                    return it;
+                };
+
+                const float * imatrix = nullptr;
+                const float * activations = nullptr;
+                const size_t expected_side_elems = (size_t)tensor->ne[0]*tensor->ne[2]*tensor->ne[3];
+                if (values_data) {
+                    auto it = find_side_entry(*values_data);
                     if (it == values_data->end()) {
                         LLAMA_LOG_INFO("\n====== %s: did not find imatrix data for %s\n", __func__, tensor->name);
                     } else {
-                        if (it->second.size() == (size_t)tensor->ne[0]*tensor->ne[2]*tensor->ne[3]) {
+                        if (it->second.size() == expected_side_elems) {
                             imatrix = it->second.data();
                         } else {
                             LLAMA_LOG_INFO("\n====== %s: imatrix size %d is different from tensor size %d for %s\n", __func__,
-                                    (int)it->second.size(), (int)tensor->ne[0] * (int)tensor->ne[2] * (int)tensor->ne[3], tensor->name);
+                                    (int)it->second.size(), (int)expected_side_elems, tensor->name);
 
                             // this can happen when quantizing an old mixtral model with split tensors with a new incompatible imatrix
                             // this is a significant error and it may be good idea to abort the process if this happens,
@@ -3740,9 +3757,17 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
                             // tok_embd should be ignored in this case, since it always causes this warning
                             if (!tensor_name_match_token_embd(tensor->name)) {
                                 throw std::runtime_error(format("imatrix size %d is different from tensor size %d for %s",
-                                    (int)it->second.size(), (int)tensor->ne[0] * (int)tensor->ne[2] * (int)tensor->ne[3], tensor->name));
+                                    (int)it->second.size(), (int)expected_side_elems, tensor->name));
                             }
                         }
+                    }
+                }
+                const char * env_no_rank1 = std::getenv("LLAMA_ZNQ_NO_RANK1");
+                const bool use_rank1_acts = (env_no_rank1 == nullptr || env_no_rank1[0] != '1');
+                if (activations_data && use_rank1_acts) {
+                    auto it = find_side_entry(*activations_data);
+                    if (it != activations_data->end() && it->second.size() == expected_side_elems) {
+                        activations = it->second.data();
                     }
                 }
                 if (!imatrix && tm.requires_imatrix) {
@@ -3800,7 +3825,7 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
                     const int64_t nchunk = (nelements_cur + chunk_size - 1)/chunk_size;
                     const int64_t nthread_use = nthread > 1 ? std::max((int64_t)1, std::min((int64_t)nthread, nchunk)) : 1;
 
-                    const size_t size_cur = llama_tensor_quantize_impl(new_type, f32_data, work.data(), chunk_size, ir, nrows_cur, nrows_per_expert, n_per_row, imatrix, workers, nthread_use);
+                    const size_t size_cur = llama_tensor_quantize_impl(new_type, f32_data, work.data(), chunk_size, ir, nrows_cur, nrows_per_expert, n_per_row, imatrix, activations, workers, nthread_use);
 
                     fout.write((const char *) work.data(), size_cur);
                     new_size += size_cur;

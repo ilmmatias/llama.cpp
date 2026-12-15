@@ -2846,7 +2846,8 @@ struct test_set_rows : public test_case {
     double max_nmse_err() override {
         if (type_dst == GGML_TYPE_Q2_0 || type_dst == GGML_TYPE_Q4_0 || type_dst == GGML_TYPE_Q4_1 ||
             type_dst == GGML_TYPE_IQ4_NL ||
-            type_dst == GGML_TYPE_Q5_0 || type_dst == GGML_TYPE_Q5_1 || type_dst == GGML_TYPE_Q8_0) {
+            type_dst == GGML_TYPE_Q5_0 || type_dst == GGML_TYPE_Q5_1 || type_dst == GGML_TYPE_Q8_0 ||
+            type_dst == GGML_TYPE_ZNQ7_S) {
             // estimate what the max nmse error would be if one quantized value is
             // off by one. The test values are distributed in [-1,1], so it'll be
             // roughly (2.0 / 2^bits)^2, divided by the mean square value of the reference,
@@ -2857,6 +2858,10 @@ struct test_set_rows : public test_case {
             }
             if (type_dst == GGML_TYPE_Q5_0 || type_dst == GGML_TYPE_Q5_1) {
                 err_estimate /= 2.0f;
+            }
+            if (type_dst == GGML_TYPE_ZNQ7_S) {
+                // Fast single-pass online ZNQ7_S scale vs reference scale search.
+                return type_src == GGML_TYPE_F16 ? 5e-4 : 2.5e-4;
             }
             if (type_dst == GGML_TYPE_Q8_0) {
                 err_estimate /= 8.0f;
@@ -3030,6 +3035,286 @@ struct test_rope_set_rows : public test_case {
                 } else {
                     init_tensor_uniform(t);
                 }
+            }
+        }
+    }
+};
+
+// GGML_OP_MUL_MAT (GGML_HINT_SRC0_IS_HADAMARD) + VIEW(s) + GGML_OP_SET_ROWS
+struct test_fwht_set_rows : public test_case {
+    const ggml_type type_dst;
+    const ggml_type type_idx;
+    const int64_t n_rot;
+    const int64_t n_head;
+    const int64_t n_tok;
+
+    std::string op_desc(ggml_tensor *) override {
+        return "FWHT_SET_ROWS";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR5(type_dst, type_idx, n_rot, n_head, n_tok);
+    }
+
+    double max_nmse_err() override {
+        if (type_dst == GGML_TYPE_F16) {
+            return 1e-5;
+        }
+        if (type_dst == GGML_TYPE_Q8_0) {
+            return 1e-4;
+        }
+        return 5e-4;
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    test_fwht_set_rows(ggml_type type_dst, ggml_type type_idx, int64_t n_rot, int64_t n_head, int64_t n_tok)
+        : type_dst(type_dst), type_idx(type_idx), n_rot(n_rot), n_head(n_head), n_tok(n_tok) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t head_dim = 256;
+        ggml_tensor * had = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_rot, n_rot);
+        ggml_set_name(had, "hadamard");
+
+        ggml_tensor * cur = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, head_dim, n_head, n_tok);
+        ggml_set_name(cur, "cur");
+
+        ggml_tensor * r2d = ggml_reshape_2d(ctx, cur, n_rot, ggml_nelements(cur) / n_rot);
+        ggml_tensor * fwht = ggml_mul_mat(ctx, had, r2d);
+        ggml_mul_mat_set_hint(fwht, GGML_HINT_SRC0_IS_HADAMARD);
+        ggml_tensor * r4d = ggml_reshape_4d(ctx, fwht, head_dim, n_head, n_tok, 1);
+        ggml_tensor * v2d = ggml_view_2d(ctx, r4d, head_dim * n_head, n_tok, r4d->nb[2], 0);
+
+        ggml_tensor * dst = ggml_new_tensor_2d(ctx, type_dst, head_dim * n_head, n_tok + 4);
+        ggml_set_name(dst, "dst");
+
+        ggml_tensor * row_idxs = ggml_new_tensor_1d(ctx, type_idx, n_tok);
+        ggml_set_name(row_idxs, "row_idxs");
+
+        ggml_tensor * out = ggml_set_rows(ctx, dst, v2d, row_idxs);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (ggml_is_view_op(t->op)) {
+                continue;
+            }
+            if (strcmp(t->name, "hadamard") == 0) {
+                std::vector<float> data(n_rot * n_rot);
+                const float scale = 1.0f / sqrtf(float(n_rot));
+                for (int64_t r = 0; r < n_rot; r++) {
+                    for (int64_t c = 0; c < n_rot; c++) {
+                        int pop = 0;
+                        int64_t val = r & c;
+                        while (val) {
+                            pop += (val & 1);
+                            val >>= 1;
+                        }
+                        data[r * n_rot + c] = (pop % 2 == 0) ? scale : -scale;
+                    }
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size() * sizeof(float));
+            } else if (strcmp(t->name, "row_idxs") == 0) {
+                init_set_rows_row_ids(t, n_tok + 4);
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
+struct test_rope_fwht : public test_case {
+    const ggml_type type_src;
+    const int64_t n_rot;
+    const int64_t n_head;
+    const int64_t n_tok;
+    const int mode;
+
+    std::string op_desc(ggml_tensor *) override {
+        return "ROPE_FWHT";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR5(type_src, n_rot, n_head, n_tok, mode);
+    }
+
+    double max_nmse_err() override {
+        return type_src == GGML_TYPE_F32 ? 1e-5 : 5e-4;
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    test_rope_fwht(ggml_type type_src, int64_t n_rot, int64_t n_head, int64_t n_tok, int mode)
+        : type_src(type_src), n_rot(n_rot), n_head(n_head), n_tok(n_tok), mode(mode) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t head_dim = n_rot;
+        const int n_dims = 64;
+        const bool is_mrope = (mode & GGML_ROPE_TYPE_MROPE) != 0;
+
+        ggml_tensor * had = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_rot, n_rot);
+        ggml_set_name(had, "hadamard");
+
+        ggml_tensor * cur = ggml_new_tensor_3d(ctx, type_src, head_dim, n_head, n_tok);
+        ggml_set_name(cur, "cur");
+
+        ggml_tensor * pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, is_mrope ? n_tok * 4 : n_tok);
+        ggml_set_name(pos, "pos");
+
+        ggml_tensor * rope = nullptr;
+        if (is_mrope) {
+            int rope_sections[4] = {n_dims / 8, n_dims / 8, n_dims / 8, n_dims / 8};
+            rope = ggml_rope_multi(ctx, cur, pos, nullptr, n_dims, rope_sections, mode, 0, 10000.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f);
+        } else {
+            rope = ggml_rope_ext(ctx, cur, pos, nullptr, n_dims, mode, 0, 10000.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f);
+        }
+
+        ggml_tensor * r2d = ggml_reshape_2d(ctx, rope, n_rot, ggml_nelements(rope) / n_rot);
+        ggml_tensor * fwht = ggml_mul_mat(ctx, had, r2d);
+        ggml_mul_mat_set_hint(fwht, GGML_HINT_SRC0_IS_HADAMARD);
+        ggml_set_name(fwht, "fwht");
+        return fwht;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        const bool is_mrope = (mode & GGML_ROPE_TYPE_MROPE) != 0;
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (ggml_is_view_op(t->op)) {
+                continue;
+            }
+            if (strcmp(t->name, "hadamard") == 0) {
+                std::vector<float> data(n_rot * n_rot);
+                const float scale = 1.0f / sqrtf(float(n_rot));
+                for (int64_t r = 0; r < n_rot; r++) {
+                    for (int64_t c = 0; c < n_rot; c++) {
+                        int pop = 0;
+                        int64_t val = r & c;
+                        while (val) {
+                            pop += (val & 1);
+                            val >>= 1;
+                        }
+                        data[r * n_rot + c] = (pop % 2 == 0) ? scale : -scale;
+                    }
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size() * sizeof(float));
+            } else if (strcmp(t->name, "pos") == 0) {
+                const int num_pos_ids = is_mrope ? n_tok * 4 : n_tok;
+                std::vector<int> data(num_pos_ids);
+                for (int i = 0; i < num_pos_ids; i++) {
+                    data[i] = rand() % 512;
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size() * sizeof(int));
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
+struct test_rope_fwht_set_rows : public test_case {
+    const ggml_type type_dst;
+    const ggml_type type_idx;
+    const int64_t n_rot;
+    const int64_t n_head;
+    const int64_t n_tok;
+    const int mode;
+
+    std::string op_desc(ggml_tensor *) override {
+        return "ROPE_FWHT_SET_ROWS";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR6(type_dst, type_idx, n_rot, n_head, n_tok, mode);
+    }
+
+    double max_nmse_err() override {
+        if (type_dst == GGML_TYPE_F16) {
+            return 1e-5;
+        }
+        if (type_dst == GGML_TYPE_Q8_0) {
+            return 1e-4;
+        }
+        return 5e-4;
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    test_rope_fwht_set_rows(ggml_type type_dst, ggml_type type_idx, int64_t n_rot, int64_t n_head, int64_t n_tok, int mode)
+        : type_dst(type_dst), type_idx(type_idx), n_rot(n_rot), n_head(n_head), n_tok(n_tok), mode(mode) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t head_dim = n_rot;
+        const int n_dims = 64;
+        const bool is_mrope = (mode & GGML_ROPE_TYPE_MROPE) != 0;
+
+        ggml_tensor * had = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_rot, n_rot);
+        ggml_set_name(had, "hadamard");
+
+        ggml_tensor * cur = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, head_dim, n_head, n_tok);
+        ggml_set_name(cur, "cur");
+
+        ggml_tensor * pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, is_mrope ? n_tok * 4 : n_tok);
+        ggml_set_name(pos, "pos");
+
+        ggml_tensor * rope = nullptr;
+        if (is_mrope) {
+            int rope_sections[4] = {n_dims / 8, n_dims / 8, n_dims / 8, n_dims / 8};
+            rope = ggml_rope_multi(ctx, cur, pos, nullptr, n_dims, rope_sections, mode, 0, 10000.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f);
+        } else {
+            rope = ggml_rope_ext(ctx, cur, pos, nullptr, n_dims, mode, 0, 10000.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f);
+        }
+
+        ggml_tensor * r2d = ggml_reshape_2d(ctx, rope, n_rot, ggml_nelements(rope) / n_rot);
+        ggml_tensor * fwht = ggml_mul_mat(ctx, had, r2d);
+        ggml_mul_mat_set_hint(fwht, GGML_HINT_SRC0_IS_HADAMARD);
+        ggml_tensor * r4d = ggml_reshape_4d(ctx, fwht, head_dim, n_head, n_tok, 1);
+        ggml_tensor * v2d = ggml_view_2d(ctx, r4d, head_dim * n_head, n_tok, r4d->nb[2], 0);
+
+        ggml_tensor * dst = ggml_new_tensor_2d(ctx, type_dst, head_dim * n_head, n_tok + 4);
+        ggml_set_name(dst, "dst");
+
+        ggml_tensor * row_idxs = ggml_new_tensor_1d(ctx, type_idx, n_tok);
+        ggml_set_name(row_idxs, "row_idxs");
+
+        ggml_tensor * out = ggml_set_rows(ctx, dst, v2d, row_idxs);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        const bool is_mrope = (mode & GGML_ROPE_TYPE_MROPE) != 0;
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (ggml_is_view_op(t->op)) {
+                continue;
+            }
+            if (strcmp(t->name, "hadamard") == 0) {
+                std::vector<float> data(n_rot * n_rot);
+                const float scale = 1.0f / sqrtf(float(n_rot));
+                for (int64_t r = 0; r < n_rot; r++) {
+                    for (int64_t c = 0; c < n_rot; c++) {
+                        int pop = 0;
+                        int64_t val = r & c;
+                        while (val) {
+                            pop += (val & 1);
+                            val >>= 1;
+                        }
+                        data[r * n_rot + c] = (pop % 2 == 0) ? scale : -scale;
+                    }
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size() * sizeof(float));
+            } else if (strcmp(t->name, "pos") == 0) {
+                const int num_pos_ids = is_mrope ? n_tok * 4 : n_tok;
+                std::vector<int> data(num_pos_ids);
+                for (int i = 0; i < num_pos_ids; i++) {
+                    data[i] = rand() % 512;
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size() * sizeof(int));
+            } else if (strcmp(t->name, "row_idxs") == 0) {
+                init_set_rows_row_ids(t, n_tok + 4);
+            } else {
+                init_tensor_uniform(t);
             }
         }
     }
@@ -3554,6 +3839,9 @@ struct test_cpy : public test_case {
     double max_nmse_err() override {
         if (type_src == type_dst) {
             return 0.0;
+        }
+        if (type_dst == GGML_TYPE_ZNQ7_S) {
+            return 5e-4;
         }
         if (type_dst == GGML_TYPE_Q4_0 || type_dst == GGML_TYPE_Q4_1 || type_dst == GGML_TYPE_IQ4_NL ||
             type_dst == GGML_TYPE_Q5_0 || type_dst == GGML_TYPE_Q5_1 || type_dst == GGML_TYPE_Q8_0) {
@@ -15214,6 +15502,37 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_set_rows(GGML_TYPE_F32, GGML_TYPE_F32, GGML_TYPE_I32, { 1, 8, 1, 3 }, { 1, 1 }, 2, false));
     test_cases.emplace_back(new test_set_rows(GGML_TYPE_F32, GGML_TYPE_F8_E4M3, GGML_TYPE_I64, { 512, 256, 1, 1 }, { 1, 1 }, 128, false));
     test_cases.emplace_back(new test_set_rows(GGML_TYPE_F32, GGML_TYPE_Q8_0, GGML_TYPE_I32, { 256, 5, 1, 3 }, { 1, 1, }, 1, false));
+    for (ggml_type idx_type : {GGML_TYPE_I32, GGML_TYPE_I64}) {
+        for (bool v : {false, true}) {
+            test_cases.emplace_back(new test_set_rows(GGML_TYPE_F32, GGML_TYPE_ZNQ7_S, idx_type, { 256, 5, 1, 3 }, { 1, 1 }, 1, v));
+            test_cases.emplace_back(new test_set_rows(GGML_TYPE_F32, GGML_TYPE_ZNQ7_S, idx_type, { 256, 11, 2, 1 }, { 1, 1 }, 10, v));
+            test_cases.emplace_back(new test_set_rows(GGML_TYPE_F32, GGML_TYPE_ZNQ7_S, idx_type, { 96, 5, 1, 2 }, { 2, 3 }, 3, v));
+            test_cases.emplace_back(new test_set_rows(GGML_TYPE_BF16, GGML_TYPE_ZNQ7_S, idx_type, { 256, 5, 1, 2 }, { 1, 1 }, 3, v));
+        }
+    }
+    for (ggml_type dst_type : {GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_ZNQ7_S}) {
+        for (ggml_type idx_type : {GGML_TYPE_I32, GGML_TYPE_I64}) {
+            for (int64_t n_rot : {64, 256}) {
+                for (int64_t n_tok : {1, 17}) {
+                    test_cases.emplace_back(new test_fwht_set_rows(dst_type, idx_type, n_rot, 2, n_tok));
+                }
+            }
+        }
+    }
+    for (int mode : {GGML_ROPE_TYPE_NORMAL, GGML_ROPE_TYPE_NEOX, GGML_ROPE_TYPE_IMROPE}) {
+        for (int64_t n_rot : {64, 256}) {
+            for (int64_t n_tok : {1, 17}) {
+                for (ggml_type src_type : {GGML_TYPE_F32, GGML_TYPE_F16}) {
+                    test_cases.emplace_back(new test_rope_fwht(src_type, n_rot, 2, n_tok, mode));
+                }
+                for (ggml_type dst_type : {GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_ZNQ7_S}) {
+                    for (ggml_type idx_type : {GGML_TYPE_I32, GGML_TYPE_I64}) {
+                        test_cases.emplace_back(new test_rope_fwht_set_rows(dst_type, idx_type, n_rot, 2, n_tok, mode));
+                    }
+                }
+            }
+        }
+    }
     for (ggml_type src_type : {GGML_TYPE_F16, GGML_TYPE_F32}) {
         for (ggml_type type : all_types) {
             for (int b : {1, 7}) {
@@ -15859,6 +16178,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // quant block count not a multiple of the kernel block size
     test_cases.emplace_back(new test_cpy(GGML_TYPE_F32, GGML_TYPE_Q4_0, {96, 1, 1, 1}));
     test_cases.emplace_back(new test_cpy(GGML_TYPE_Q4_0, GGML_TYPE_F32, {96, 1, 1, 1}));
+    test_cases.emplace_back(new test_cpy(GGML_TYPE_F32, GGML_TYPE_ZNQ7_S, {256, 4, 4, 4}));
+    test_cases.emplace_back(new test_cpy(GGML_TYPE_F32, GGML_TYPE_ZNQ7_S, {256, 2, 3, 4}, {-1,-1,-1,-1}, {0, 2, 1, 3}));
+    test_cases.emplace_back(new test_cpy(GGML_TYPE_ZNQ7_S, GGML_TYPE_F32, {256, 4, 4, 4}));
+    test_cases.emplace_back(new test_cpy(GGML_TYPE_ZNQ7_S, GGML_TYPE_F32, {256, 2, 3, 4}, {-1,-1,-1,-1}, {0, 2, 1, 3}));
+    test_cases.emplace_back(new test_cpy(GGML_TYPE_ZNQ7_S, GGML_TYPE_ZNQ7_S, {96, 2, 3, 4}));
     test_cases.emplace_back(new test_cpy(GGML_TYPE_F32, GGML_TYPE_I32, {256, 2, 3, 4}));
     test_cases.emplace_back(new test_cpy(GGML_TYPE_F32, GGML_TYPE_I32, {256, 2, 3, 4}, {-1,-1,-1,-1}, {1, 0, 2, 3}));
     test_cases.emplace_back(new test_cpy(GGML_TYPE_I32, GGML_TYPE_F32, {256, 2, 3, 4}));
@@ -18385,8 +18709,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, {16, 1}, 4096,  1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F8_E4M3, GGML_TYPE_F8_E4M3, {0, 1, 2, 3}, true, true,  512));
 
     // Native sparse caches: independent storage types, compacted unions and direct QSA indices.
-    for (ggml_type type_K : {GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_Q8_0}) {
-        for (ggml_type type_V : {GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_Q8_0}) {
+    for (ggml_type type_K : {GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_Q8_0, GGML_TYPE_ZNQ7_S}) {
+        for (ggml_type type_V : {GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_Q8_0, GGML_TYPE_ZNQ7_S}) {
+            if ((type_K == GGML_TYPE_ZNQ7_S && type_V == GGML_TYPE_BF16) ||
+                (type_K == GGML_TYPE_BF16 && type_V == GGML_TYPE_ZNQ7_S)) {
+                continue;
+            }
             test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {12, 1}, 8192, 1, true, false, 0, 0,
                 GGML_PREC_F32, type_K, type_V, {0, 2, 1, 3}, true, false, 2051));
             test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {1, 2}, 2048, 3, true, true, 8, 20,
@@ -18395,22 +18723,28 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
                 GGML_TYPE_I32, type_K, type_V));
             test_cases.emplace_back(new test_flash_attn_qsa(128, 2048, 3, 33, 4, 2, true, 20, 0, 0,
                 GGML_TYPE_I64, type_K, type_V));
-            // A K tile starts halfway through a Q8_0 block for this head size.
-            test_cases.emplace_back(new test_flash_attn_qsa(96, 2048, 3, 33, 4, 1, false, 0, 0, 0,
-                GGML_TYPE_I32, type_K, type_V));
-            if (type_K == GGML_TYPE_BF16 || type_V == GGML_TYPE_BF16) {
-                test_cases.emplace_back(new test_flash_attn_qsa(128, 2048, 3, 33, 4, 1, false, 0, 0, 0,
-                    GGML_TYPE_I32, type_K, type_V, true));
-            }
-            if (type_K != GGML_TYPE_F16 || type_V != GGML_TYPE_F16) {
-                // Asymmetric heads and the widest sparse GQA tile exercise native cache strides and SRAM limits.
-                test_cases.emplace_back(new test_flash_attn_qsa(320, 2048, 1, 33, 32, 1, false, 0, 0, 256,
+            if (type_K != GGML_TYPE_ZNQ7_S && type_V != GGML_TYPE_ZNQ7_S) {
+                // A K tile starts halfway through a Q8_0 block for this head size.
+                test_cases.emplace_back(new test_flash_attn_qsa(96, 2048, 3, 33, 4, 1, false, 0, 0, 0,
                     GGML_TYPE_I32, type_K, type_V));
-                test_cases.emplace_back(new test_flash_attn_qsa(576, 2048, 1, 33, 16, 1, false, 0, 0, 512,
-                    GGML_TYPE_I32, type_K, type_V));
+                if (type_K == GGML_TYPE_BF16 || type_V == GGML_TYPE_BF16) {
+                    test_cases.emplace_back(new test_flash_attn_qsa(128, 2048, 3, 33, 4, 1, false, 0, 0, 0,
+                        GGML_TYPE_I32, type_K, type_V, true));
+                }
+                if (type_K != GGML_TYPE_F16 || type_V != GGML_TYPE_F16) {
+                    // Asymmetric heads and the widest sparse GQA tile exercise native cache strides and SRAM limits.
+                    test_cases.emplace_back(new test_flash_attn_qsa(320, 2048, 1, 33, 32, 1, false, 0, 0, 256,
+                        GGML_TYPE_I32, type_K, type_V));
+                    test_cases.emplace_back(new test_flash_attn_qsa(576, 2048, 1, 33, 16, 1, false, 0, 0, 512,
+                        GGML_TYPE_I32, type_K, type_V));
+                }
             }
         }
     }
+    test_cases.emplace_back(new test_flash_attn_ext(64, 64, 4, {1, 1}, 256, 8, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_ZNQ7_S, GGML_TYPE_ZNQ7_S));
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {4, 1}, 1024, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_ZNQ7_S, GGML_TYPE_ZNQ7_S));
+    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {12, 1}, 1024, 9, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_ZNQ7_S, GGML_TYPE_ZNQ7_S));
+    test_cases.emplace_back(new test_flash_attn_qsa(64, 2048, 3, 33, 4, 2, false, 0, 0, 0, GGML_TYPE_I32, GGML_TYPE_ZNQ7_S, GGML_TYPE_ZNQ7_S));
 
     // Direct QSA indices: sort boundaries, duplicates, hidden rows, streams, strides, empty selections, and dense fallback.
     test_cases.emplace_back(new test_flash_attn_qsa( 64,  2048, 3,    1));

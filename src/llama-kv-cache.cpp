@@ -287,15 +287,22 @@ llama_kv_cache::llama_kv_cache(
             bool qsa_kv_type_supported =
                 type_k == GGML_TYPE_F16 && type_v == GGML_TYPE_F16;
 
-            if (type_k == GGML_TYPE_Q8_0 && type_v == GGML_TYPE_Q8_0 &&
+            if ((type_k != GGML_TYPE_F16 || type_v != GGML_TYPE_F16) &&
                 hparams.dsv4_compress_ratios[il] > 0) {
-                using qsa_kv_q8_supported_fn_t = bool (*)();
+                using qsa_kv_type_supported_fn_t = bool (*)(ggml_type);
+                using qsa_kv_q8_supported_fn_t   = bool (*)();
 
-                auto * reg = ggml_backend_dev_backend_reg(dev);
-                auto * fn = reinterpret_cast<qsa_kv_q8_supported_fn_t>(
-                    reg ? ggml_backend_reg_get_proc_address(reg, "ggml_backend_qsa_kv_q8_supported") : nullptr);
+                auto * reg    = ggml_backend_dev_backend_reg(dev);
+                auto * fn_typ = reinterpret_cast<qsa_kv_type_supported_fn_t>(
+                    reg ? ggml_backend_reg_get_proc_address(reg, "ggml_backend_qsa_kv_type_supported") : nullptr);
 
-                qsa_kv_type_supported = fn && fn();
+                if (fn_typ) {
+                    qsa_kv_type_supported = fn_typ(type_k) && fn_typ(type_v);
+                } else if (type_k == GGML_TYPE_Q8_0 && type_v == GGML_TYPE_Q8_0) {
+                    auto * fn_q8 = reinterpret_cast<qsa_kv_q8_supported_fn_t>(
+                        reg ? ggml_backend_reg_get_proc_address(reg, "ggml_backend_qsa_kv_q8_supported") : nullptr);
+                    qsa_kv_type_supported = fn_q8 && fn_q8();
+                }
             }
 
             if (qsa_kv_paged && qsa_kv_shape && qsa_kv_type_supported) {
@@ -447,6 +454,11 @@ llama_kv_cache::llama_kv_cache(
         }
         if (attn_rot_v) {
             n_rot_v = 64;
+            if (type_v == GGML_TYPE_ZNQ7_S) {
+                while (n_embd_head_v_all % (2*n_rot_v) == 0) {
+                    n_rot_v *= 2;
+                }
+            }
             // using smaller rotation matrices for V seems beneficial
             // ref: https://github.com/ggml-org/llama.cpp/pull/21038#issuecomment-4146397570
             //while (hparams.n_embd_head_v() % (2*n_rot_v) == 0) {

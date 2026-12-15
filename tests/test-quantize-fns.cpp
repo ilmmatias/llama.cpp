@@ -971,6 +971,87 @@ static int test_quantize_imatrix_degenerate(bool verbose) {
     return num_failed;
 }
 
+static int test_quantize_znq_rank1(bool verbose) {
+    printf("Testing znq rank-1 activation polish\n");
+
+    int num_failed = 0;
+    const int64_t n_per_row = 512;
+    const int64_t nrows = 4;
+
+    std::vector<float> src(nrows * n_per_row);
+    std::vector<float> mu(n_per_row);
+    std::vector<float> ex2(n_per_row);
+    for (int64_t r = 0; r < nrows; ++r) {
+        for (int64_t j = 0; j < n_per_row; ++j) {
+            src[r * n_per_row + j] = 0.04f * std::sin(0.17f * float(r * n_per_row + j)) + 0.02f * std::cos(0.41f * float(j));
+        }
+    }
+    for (int64_t j = 0; j < n_per_row; ++j) {
+        const float m = 0.15f + 0.05f * std::cos(0.11f * float(j));
+        const float v = 0.02f + 0.01f * (j % 5);
+        mu[j]  = m;
+        ex2[j] = v + m * m;
+    }
+
+    const ggml_type znq_types[] = {
+        GGML_TYPE_ZNQ2_S, GGML_TYPE_ZNQ2_SM, GGML_TYPE_ZNQ2_M, GGML_TYPE_ZNQ2_L,
+        GGML_TYPE_ZNQ3_S, GGML_TYPE_ZNQ3_SM, GGML_TYPE_ZNQ3_M, GGML_TYPE_ZNQ3_L,
+        GGML_TYPE_ZNQ4_S, GGML_TYPE_ZNQ4_SM, GGML_TYPE_ZNQ4_M, GGML_TYPE_ZNQ4_L,
+        GGML_TYPE_ZNQ5_S, GGML_TYPE_ZNQ5_SM, GGML_TYPE_ZNQ5_M, GGML_TYPE_ZNQ5_L,
+        GGML_TYPE_ZNQ6_S, GGML_TYPE_ZNQ6_SM, GGML_TYPE_ZNQ6_M, GGML_TYPE_ZNQ6_L,
+        GGML_TYPE_ZNQ7_S, GGML_TYPE_ZNQ7_SM, GGML_TYPE_ZNQ7_M, GGML_TYPE_ZNQ7_L,
+    };
+
+    for (ggml_type type : znq_types) {
+        const size_t nbytes = ggml_row_size(type, n_per_row) * (size_t) nrows;
+        std::vector<uint8_t> q_base(nbytes);
+        std::vector<uint8_t> q_null(nbytes);
+        std::vector<uint8_t> q_rank1(nbytes);
+        std::vector<float> dec_base(nrows * n_per_row);
+        std::vector<float> dec_rank1(nrows * n_per_row);
+
+        ggml_quantize_chunk(type, src.data(), q_base.data(), 0, nrows, n_per_row, ex2.data());
+        ggml_quantize_chunk_with_activations(type, src.data(), q_null.data(), 0, nrows, n_per_row, ex2.data(), nullptr);
+        ggml_quantize_chunk_with_activations(type, src.data(), q_rank1.data(), 0, nrows, n_per_row, ex2.data(), mu.data());
+
+        const auto * traits = ggml_get_type_traits(type);
+        traits->to_float(q_base.data(),  dec_base.data(),  nrows * n_per_row);
+        traits->to_float(q_rank1.data(), dec_rank1.data(), nrows * n_per_row);
+
+        double eoe_base = 0.0, eoe_rank1 = 0.0;
+        double drift_base = 0.0, drift_rank1 = 0.0;
+        for (int64_t r = 0; r < nrows; ++r) {
+            double db = 0.0, dr = 0.0;
+            for (int64_t j = 0; j < n_per_row; ++j) {
+                const int64_t idx = r * n_per_row + j;
+                const double var = std::max(0.0, (double) ex2[j] - (double) mu[j] * (double) mu[j]) + 0.05 * (double) ex2[j];
+                const double eb = (double) dec_base[idx]  - (double) src[idx];
+                const double er = (double) dec_rank1[idx] - (double) src[idx];
+                eoe_base  += var * eb * eb;
+                eoe_rank1 += var * er * er;
+                db += (double) mu[j] * eb;
+                dr += (double) mu[j] * er;
+            }
+            eoe_base    += db * db;
+            eoe_rank1   += dr * dr;
+            drift_base  += std::abs(db);
+            drift_rank1 += std::abs(dr);
+        }
+
+        const bool finite_ok = std::all_of(dec_rank1.begin(), dec_rank1.end(), [](float v) { return std::isfinite(v); });
+        const bool null_eq   = (q_base == q_null);
+        const bool improved  = (eoe_rank1 <= eoe_base) && (drift_rank1 < drift_base);
+        const bool failed    = !finite_ok || !null_eq || !improved;
+        num_failed += failed;
+        if (failed || verbose) {
+            printf("%7s rank1 polish: EOE %.4e -> %.4e, |mu*e| %.4e -> %.4e (%s)\n",
+                   ggml_type_name(type), eoe_base, eoe_rank1, drift_base, drift_rank1, RESULT_STR[failed]);
+        }
+    }
+
+    return num_failed;
+}
+
 int main(int argc, char * argv[]) {
     bool verbose = false;
 
@@ -1019,6 +1100,7 @@ int main(int argc, char * argv[]) {
         num_failed += test_repack(verbose, type, GGML_TYPE_Q8_0, true, 3);
     }
     num_failed += test_quantize_imatrix_degenerate(verbose);
+    num_failed += test_quantize_znq_rank1(verbose);
 
     if (num_failed || verbose) {
         printf("%d tests failed\n", num_failed);

@@ -2140,6 +2140,153 @@ void quantize_row_znq6_l(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, 
     quantize_row_znq6_l_ref(x, y, k);
 }
 
+static int8_t  znq7_s_nearest_val_cpu[512][8];
+static uint8_t znq7_s_nearest_code_cpu[512][8];
+static int     znq7_s_tables_init_state = 0;
+
+static void znq7_s_ensure_tables_cpu(void) {
+    if (__atomic_load_n(&znq7_s_tables_init_state, __ATOMIC_ACQUIRE) == 2) {
+        return;
+    }
+    int expected = 0;
+    if (__atomic_compare_exchange_n(&znq7_s_tables_init_state, &expected, 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        for (int book = 0; book < 8; ++book) {
+            int code = 0;
+            for (int i = 0; i < 512; ++i) {
+                while (code < 63 && i - 256 >= kvalues_znq7_s[64 * book + code] + kvalues_znq7_s[64 * book + code + 1]) {
+                    ++code;
+                }
+                znq7_s_nearest_code_cpu[i][book] = (uint8_t) code;
+                znq7_s_nearest_val_cpu[i][book]  = kvalues_znq7_s[64 * book + code];
+            }
+        }
+        __atomic_store_n(&znq7_s_tables_init_state, 2, __ATOMIC_RELEASE);
+    } else {
+        while (__atomic_load_n(&znq7_s_tables_init_state, __ATOMIC_ACQUIRE) != 2) {
+        }
+    }
+}
+
+static inline uint8_t znq_cpu_fp32_to_ufp8_fast(float x) {
+    if (!(x > 0.0f)) {
+        return 0;
+    }
+    if (x <= 7.5f / 131072.0f) {
+        const int sc = (int) roundf(x * 131072.0f);
+        return (uint8_t) (sc < 1 ? 1 : (sc > 7 ? 7 : sc));
+    }
+    uint32_t u;
+    memcpy(&u, &x, sizeof(u));
+    u += 0x00080000u;
+    const int e = (int) ((u >> 23) & 0xffu) - 112;
+    if (e >= 32) {
+        return 255;
+    }
+    const int m = (int) ((u >> 20) & 7u);
+    return (uint8_t) ((e << 3) | m);
+}
+
+void quantize_row_znq7_s_fast(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, int64_t k) {
+    assert(k % QK_ZNQ == 0);
+    znq7_s_ensure_tables_cpu();
+
+    block_znq7_s * y = (block_znq7_s *) vy;
+    const int64_t nb = k / QK_ZNQ;
+
+    for (int64_t ib = 0; ib < nb; ++ib) {
+        const float * xb = x + ib * QK_ZNQ;
+        float amax = 0.0f;
+        for (int j = 0; j < QK_ZNQ; ++j) {
+            const float ax = fabsf(xb[j]);
+            amax = ax > amax ? ax : amax;
+        }
+
+        const uint8_t sc_mid_u8 = znq_cpu_fp32_to_ufp8_fast(amax * (1.0f / 112.0f));
+        if (sc_mid_u8 == 0) {
+            memset(&y[ib], 0, sizeof(y[ib]));
+            continue;
+        }
+
+        const int sc_mid = (int) sc_mid_u8;
+        uint8_t win_sc = sc_mid_u8;
+        float min_blk_e = 1e38f;
+        int win_books[8] = { 0 };
+        int win_bins[8][4] = { { 0 } };
+
+        for (int delta = -1; delta <= 1; ++delta) {
+            const int cand_i = sc_mid + delta;
+            const uint8_t cand_sc = (uint8_t) (cand_i < 1 ? 1 : (cand_i > 255 ? 255 : cand_i));
+            const float d = znq_cpu_ufp8_to_fp32(cand_sc);
+            const float inv_d = 1.0f / d;
+            float blk_e = 0.0f;
+            int cand_books[8];
+            int cand_bins[8][4];
+
+            for (int g = 0; g < 8; ++g) {
+                float err[8] = { 0 };
+                for (int j = 0; j < 4; ++j) {
+                    const float v = xb[4 * g + j] * inv_d;
+                    const int b = v >= 127.5f ? 511 : (v >= -128.0f ? (int) floorf(2.0f * v) + 256 : 0);
+                    cand_bins[g][j] = b;
+                    const int8_t * qv = znq7_s_nearest_val_cpu[b];
+                    for (int book = 0; book < 8; ++book) {
+                        const float diff = v - (float) qv[book];
+                        err[book] += diff * diff;
+                    }
+                }
+                int best_book = 0;
+                float best_e = err[0];
+                for (int book = 1; book < 8; ++book) {
+                    if (err[book] < best_e) {
+                        best_e = err[book];
+                        best_book = book;
+                    }
+                }
+                cand_books[g] = best_book;
+                blk_e += best_e;
+            }
+            blk_e *= (d * d);
+            if (blk_e < min_blk_e) {
+                min_blk_e = blk_e;
+                win_sc = cand_sc;
+                memcpy(win_books, cand_books, sizeof(cand_books));
+                memcpy(win_bins, cand_bins, sizeof(cand_bins));
+            }
+        }
+
+        y[ib].d = win_sc;
+
+        uint32_t books = 0;
+        uint32_t packed_quads[8];
+
+        for (int g = 0; g < 8; ++g) {
+            const int best_book = win_books[g];
+            books |= (uint32_t) best_book << (3 * g);
+            packed_quads[g] =
+                ((uint32_t) znq7_s_nearest_code_cpu[win_bins[g][0]][best_book] <<  0) |
+                ((uint32_t) znq7_s_nearest_code_cpu[win_bins[g][1]][best_book] <<  6) |
+                ((uint32_t) znq7_s_nearest_code_cpu[win_bins[g][2]][best_book] << 12) |
+                ((uint32_t) znq7_s_nearest_code_cpu[win_bins[g][3]][best_book] << 18);
+        }
+
+        y[ib].books[0] = (uint8_t) (books & 0xffu);
+        y[ib].books[1] = (uint8_t) ((books >> 8) & 0xffu);
+        y[ib].books[2] = (uint8_t) ((books >> 16) & 0xffu);
+
+        uint32_t words[6];
+        for (int h = 0; h < 2; ++h) {
+            const uint32_t p0 = packed_quads[4 * h + 0];
+            const uint32_t p1 = packed_quads[4 * h + 1];
+            const uint32_t p2 = packed_quads[4 * h + 2];
+            const uint32_t p3 = packed_quads[4 * h + 3];
+            words[3 * h + 0] = p0 | (p1 << 24);
+            words[3 * h + 1] = (p1 >> 8) | (p2 << 16);
+            words[3 * h + 2] = (p2 >> 16) | (p3 << 8);
+        }
+        memcpy(y[ib].qs, words, sizeof(words));
+    }
+}
+
 void quantize_row_znq7_s(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) {
     quantize_row_znq7_s_ref(x, y, k);
 }

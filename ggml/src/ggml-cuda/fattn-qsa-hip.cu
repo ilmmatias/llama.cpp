@@ -1,6 +1,7 @@
 #include "fattn-common.cuh"
 #include "fattn-qsa-hip.cuh"
 #include "fattn-tile.cuh"
+#include "znq.cuh"
 
 #include <cfloat>
 #include <cstring>
@@ -157,6 +158,31 @@ static __device__ __forceinline__ void qsa_load_q8_0_block(
     }
 }
 
+static __device__ __forceinline__ void qsa_load_znq7_s_block_to_s4(
+        const char * bp, const half * znq_lds_h, uint4 (&out4)[4]) {
+    uint32_t hdr;
+    ggml_cuda_memcpy_1<4, 4>(&hdr, bp);
+    const half2 dh2 = __half2half2(__float2half_rn(znq_scale_cuda(hdr & 0xffu)));
+    const uint32_t books = hdr >> 8;
+    const uint32_t * qs_u32 = reinterpret_cast<const uint32_t *>(bp + 4);
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+        const uint32_t w0 = qs_u32[3 * h + 0];
+        const uint32_t w1 = qs_u32[3 * h + 1];
+        const uint32_t w2 = qs_u32[3 * h + 2];
+        const uint32_t c0 = w0;
+        const uint32_t c1 = (w0 >> 24) | (w1 << 8);
+        const uint32_t c2 = (w1 >> 16) | (w2 << 16);
+        const uint32_t c3 = w2 >> 8;
+        half2 * h2_a = reinterpret_cast<half2 *>(&out4[2 * h + 0]);
+        half2 * h2_b = reinterpret_cast<half2 *>(&out4[2 * h + 1]);
+        znq6_decode_quad_h2_cuda(c0, (books >> (3 * (4 * h + 0))) & 7, znq_lds_h, dh2, h2_a[0], h2_a[1]);
+        znq6_decode_quad_h2_cuda(c1, (books >> (3 * (4 * h + 1))) & 7, znq_lds_h, dh2, h2_a[2], h2_a[3]);
+        znq6_decode_quad_h2_cuda(c2, (books >> (3 * (4 * h + 2))) & 7, znq_lds_h, dh2, h2_b[0], h2_b[1]);
+        znq6_decode_quad_h2_cuda(c3, (books >> (3 * (4 * h + 3))) & 7, znq_lds_h, dh2, h2_b[2], h2_b[3]);
+    }
+}
+
 static __device__ __forceinline__ void qsa_dequant_q8_4_to_h2(
         const half2 dh2, const uint32_t q4, half2 & h0, half2 & h1) {
     h0 = __hmul2(dh2, make_half2(float(int8_t(q4 & 0xff)),         float(int8_t((q4 >>  8) & 0xff))));
@@ -165,7 +191,7 @@ static __device__ __forceinline__ void qsa_dequant_q8_4_to_h2(
 
 template <ggml_type TK, int D, int NW>
 static __device__ __forceinline__ void load_k_tile_to_smem(
-        const char * const * K_ptrs, int warp, int lane, uint4 (*K_s4)[32]) {
+        const char * const * K_ptrs, int warp, int lane, uint4 (*K_s4)[32], const half * znq_lds_h) {
     constexpr int KEYS_PER_WARP = 32 / NW;
     const int group   = lane >> 3;
     const int sublane = lane & 7;
@@ -186,9 +212,10 @@ static __device__ __forceinline__ void load_k_tile_to_smem(
             }
         }
     } else {
-        static_assert(TK == GGML_TYPE_Q8_0 && D % QK8_0 == 0, "Q8_0 K requires D % 32 == 0");
-        constexpr int NBLK = D / QK8_0;
+        static_assert((TK == GGML_TYPE_Q8_0 || TK == GGML_TYPE_ZNQ7_S) && D % 32 == 0, "quantized K requires D % 32 == 0");
+        constexpr int NBLK = D / 32;
         constexpr int KEY_LANES = 32 / NBLK; // 4 when D=256 (NBLK=8), 8 when D=128 (NBLK=4)
+        constexpr size_t BLK_BYTES = TK == GGML_TYPE_Q8_0 ? sizeof(block_q8_0) : sizeof(block_znq7_s);
         const int kg  = lane / NBLK;         // 0..KEY_LANES-1
         const int blk = lane % NBLK;         // 0..NBLK-1
 
@@ -204,19 +231,29 @@ static __device__ __forceinline__ void load_k_tile_to_smem(
                 }
                 continue;
             }
-            const char * bp = row_p + size_t(blk) * sizeof(block_q8_0);
-            half d_h;
-            uint32_t qs[8];
-            qsa_load_q8_0_block(bp, d_h, qs);
-            const half2 dh2 = __half2half2(d_h);
+            const char * bp = row_p + size_t(blk) * BLK_BYTES;
+            if constexpr (TK == GGML_TYPE_Q8_0) {
+                half d_h;
+                uint32_t qs[8];
+                qsa_load_q8_0_block(bp, d_h, qs);
+                const half2 dh2 = __half2half2(d_h);
 #pragma unroll
-            for (int w = 0; w < 4; ++w) {
-                uint4 out4;
-                half2 * h2 = reinterpret_cast<half2 *>(&out4);
-                qsa_dequant_q8_4_to_h2(dh2, qs[2 * w + 0], h2[0], h2[1]);
-                qsa_dequant_q8_4_to_h2(dh2, qs[2 * w + 1], h2[2], h2[3]);
-                const int d8 = blk * 4 + w;
-                K_s4[d8][k ^ (d8 & 31)] = out4;
+                for (int w = 0; w < 4; ++w) {
+                    uint4 out4;
+                    half2 * h2 = reinterpret_cast<half2 *>(&out4);
+                    qsa_dequant_q8_4_to_h2(dh2, qs[2 * w + 0], h2[0], h2[1]);
+                    qsa_dequant_q8_4_to_h2(dh2, qs[2 * w + 1], h2[2], h2[3]);
+                    const int d8 = blk * 4 + w;
+                    K_s4[d8][k ^ (d8 & 31)] = out4;
+                }
+            } else {
+                uint4 out4[4];
+                qsa_load_znq7_s_block_to_s4(bp, znq_lds_h, out4);
+#pragma unroll
+                for (int w = 0; w < 4; ++w) {
+                    const int d8 = blk * 4 + w;
+                    K_s4[d8][k ^ (d8 & 31)] = out4[w];
+                }
             }
         }
     }
@@ -224,7 +261,7 @@ static __device__ __forceinline__ void load_k_tile_to_smem(
 
 template <ggml_type TV, int D, int NW>
 static __device__ __forceinline__ void load_v_tile_to_smem(
-        const char * const * V_ptrs, int tid, uint4 (*V_s2)[D / 4]) {
+        const char * const * V_ptrs, int tid, uint4 (*V_s2)[D / 4], const half * znq_lds_h) {
     constexpr int TH_PV    = D / 4; // 64 (D=256) or 32 (D=128)
     const int     kp_local = tid / (2 * TH_PV);
     const int     col      = (tid >> 1) & (TH_PV - 1);
@@ -242,8 +279,8 @@ static __device__ __forceinline__ void load_v_tile_to_smem(
         if (row_p) {
             if constexpr (TV == GGML_TYPE_F16) {
                 ggml_cuda_memcpy_1<8>(&v2, row_p + size_t(col) * 8);
-            } else {
-                static_assert(TV == GGML_TYPE_Q8_0 && D % QK8_0 == 0);
+            } else if constexpr (TV == GGML_TYPE_Q8_0) {
+                static_assert(D % QK8_0 == 0);
                 const char * bp = row_p + size_t(blk) * sizeof(block_q8_0);
                 half dh;
                 ggml_cuda_memcpy_1<2, 2>(&dh, bp);
@@ -252,6 +289,22 @@ static __device__ __forceinline__ void load_v_tile_to_smem(
                 ggml_cuda_memcpy_1<4, 2>(&q4, bp + sizeof(half) + sub * 4);
                 half2 * h2 = reinterpret_cast<half2 *>(&v2);
                 qsa_dequant_q8_4_to_h2(dh2, q4, h2[0], h2[1]);
+            } else {
+                static_assert(TV == GGML_TYPE_ZNQ7_S && D % QK_ZNQ == 0);
+                const char * bp = row_p + size_t(blk) * sizeof(block_znq7_s);
+                uint32_t hdr;
+                ggml_cuda_memcpy_1<4, 4>(&hdr, bp);
+                const half2 dh2 = __half2half2(__float2half_rn(znq_scale_cuda(hdr & 0xffu)));
+                const int book = (hdr >> (8 + 3 * sub)) & 7;
+                const uint32_t * qs_u32 = reinterpret_cast<const uint32_t *>(bp + 4);
+                const int word_idx = (3 * sub) >> 2;
+                const int shift    = ((3 * sub) & 3) * 8;
+                uint32_t codes = qs_u32[word_idx] >> shift;
+                if (shift > 8) {
+                    codes |= qs_u32[word_idx + 1] << (32 - shift);
+                }
+                half2 * h2 = reinterpret_cast<half2 *>(&v2);
+                znq6_decode_quad_h2_cuda(codes, book, znq_lds_h, dh2, h2[0], h2[1]);
             }
         }
         const uint32_t peer_x = qsa_shfl_xor_u32<1>(v2.x);
@@ -361,6 +414,14 @@ static __global__ void flash_attn_qsa_hip_prefill(
         } meta;
     } sh_aux;
 
+    __shared__ struct {
+        half data[(TK == GGML_TYPE_ZNQ7_S || TV == GGML_TYPE_ZNQ7_S) ? 512 : 1];
+    } znq_lds_s;
+
+    if constexpr (TK == GGML_TYPE_ZNQ7_S || TV == GGML_TYPE_ZNQ7_S) {
+        znq_load_half_table_lds_cuda<GGML_TYPE_ZNQ7_S>(znq_lds_s.data, tid, NW * WARP);
+    }
+
     if (tid == 0) {
         any_finite_s = 0;
     }
@@ -458,7 +519,7 @@ static __global__ void flash_attn_qsa_hip_prefill(
 
         __syncthreads();
 
-        load_k_tile_to_smem<TK, D, NW>(sh_aux.step.K, warp, lane, kv_smem.K_s4);
+        load_k_tile_to_smem<TK, D, NW>(sh_aux.step.K, warp, lane, kv_smem.K_s4, znq_lds_s.data);
 
         __syncthreads();
 
@@ -584,7 +645,7 @@ static __global__ void flash_attn_qsa_hip_prefill(
             continue;
         }
 
-        load_v_tile_to_smem<TV, D, NW>(sh_aux.step.V, tid, kv_smem.V_s2);
+        load_v_tile_to_smem<TV, D, NW>(sh_aux.step.V, tid, kv_smem.V_s2, znq_lds_s.data);
 
         __syncthreads();
 
@@ -680,7 +741,8 @@ static __global__ void flash_attn_qsa_hip_prefill(
 }
 
 template <ggml_type TKV, int D, int E>
-static __device__ __forceinline__ void decode_load_vec_h2(const char * row_p, int lane, half2 (&out)[E / 2]) {
+static __device__ __forceinline__ void decode_load_vec_h2(
+        const char * row_p, int lane, half2 (&out)[E / 2], const half * znq_lds_h) {
     if constexpr (TKV == GGML_TYPE_F16) {
         if constexpr (D == 256) {
             uint4 u = make_uint4(0, 0, 0, 0);
@@ -696,8 +758,8 @@ static __device__ __forceinline__ void decode_load_vec_h2(const char * row_p, in
 #pragma unroll
             for (int i = 0; i < 2; ++i) { out[i] = h2[i]; }
         }
-    } else {
-        static_assert(TKV == GGML_TYPE_Q8_0 && D % QK8_0 == 0);
+    } else if constexpr (TKV == GGML_TYPE_Q8_0) {
+        static_assert(D % QK8_0 == 0);
         if (!row_p) {
 #pragma unroll
             for (int i = 0; i < E / 2; ++i) { out[i] = make_half2(0.0f, 0.0f); }
@@ -718,6 +780,46 @@ static __device__ __forceinline__ void decode_load_vec_h2(const char * row_p, in
             const int8_t a = int8_t(q2 & 0xff);
             const int8_t b = int8_t((q2 >> 8) & 0xff);
             out[p] = __hmul2(dh2, make_half2(float(a), float(b)));
+        }
+    } else {
+        static_assert(TKV == GGML_TYPE_ZNQ7_S && D % QK_ZNQ == 0);
+        if (!row_p) {
+#pragma unroll
+            for (int i = 0; i < E / 2; ++i) { out[i] = make_half2(0.0f, 0.0f); }
+            return;
+        }
+        constexpr int SUB_DIV = (D == 256) ? 4 : 8;
+        const int blk = lane / SUB_DIV;
+        const int sb  = lane % SUB_DIV;
+        const char * bp = row_p + size_t(blk) * sizeof(block_znq7_s);
+        uint32_t hdr = 0;
+        uint32_t dh2_u = 0;
+        if (sb == 0) {
+            ggml_cuda_memcpy_1<4, 4>(&hdr, bp);
+            const half2 dh2_local = __half2half2(__float2half_rn(znq_scale_cuda(hdr & 0xffu)));
+            memcpy(&dh2_u, &dh2_local, sizeof(dh2_u));
+        }
+        hdr   = __shfl(hdr,   lane & ~(SUB_DIV - 1), 32);
+        dh2_u = __shfl(dh2_u, lane & ~(SUB_DIV - 1), 32);
+        half2 dh2;
+        memcpy(&dh2, &dh2_u, sizeof(dh2));
+        const uint32_t * qs_u32 = reinterpret_cast<const uint32_t *>(bp + 4);
+
+        if constexpr (D == 256) {
+            const int word_idx = (6 * sb) >> 2;
+            const int shift    = (sb & 1) * 16;
+            const uint64_t raw48 = ((uint64_t(qs_u32[word_idx + 1]) << 32) | uint64_t(qs_u32[word_idx])) >> shift;
+            znq6_decode_quad_h2_cuda(uint32_t(raw48),       (hdr >> (8 + 3 * (2 * sb + 0))) & 7, znq_lds_h, dh2, out[0], out[1]);
+            znq6_decode_quad_h2_cuda(uint32_t(raw48 >> 24), (hdr >> (8 + 3 * (2 * sb + 1))) & 7, znq_lds_h, dh2, out[2], out[3]);
+        } else {
+            static_assert(D == 128);
+            const int word_idx = (3 * sb) >> 2;
+            const int shift    = ((3 * sb) & 3) * 8;
+            uint32_t codes = qs_u32[word_idx] >> shift;
+            if (shift > 8) {
+                codes |= qs_u32[word_idx + 1] << (32 - shift);
+            }
+            znq6_decode_quad_h2_cuda(codes, (hdr >> (8 + 3 * sb)) & 7, znq_lds_h, dh2, out[0], out[1]);
         }
     }
 }
@@ -792,6 +894,15 @@ static __global__ void flash_attn_qsa_hip_decode(
     const bool emit_meta = (dst_meta_ptr != nullptr);
     constexpr int NBATCH_DEC = 32;
 
+    __shared__ struct {
+        half data[(TK == GGML_TYPE_ZNQ7_S || TV == GGML_TYPE_ZNQ7_S) ? 512 : 1];
+    } znq_lds_s;
+
+    if constexpr (TK == GGML_TYPE_ZNQ7_S || TV == GGML_TYPE_ZNQ7_S) {
+        znq_load_half_table_lds_cuda<GGML_TYPE_ZNQ7_S>(znq_lds_s.data, warp * 32 + lane, NW * 32);
+        __syncthreads();
+    }
+
     if constexpr (ncols2 >= 4) {
         constexpr int HPW = ncols2 / NW; // 3 (GQA=12), 2 (GQA=8), 1 (GQA=4)
 
@@ -845,8 +956,8 @@ static __global__ void flash_attn_qsa_hip_decode(
 
                 half2 k_loc[E2];
                 half2 v_loc[E2];
-                decode_load_vec_h2<TK, D, E>(kr, lane, k_loc);
-                decode_load_vec_h2<TV, D, E>(vr, lane, v_loc);
+                decode_load_vec_h2<TK, D, E>(kr, lane, k_loc, znq_lds_s.data);
+                decode_load_vec_h2<TV, D, E>(vr, lane, v_loc, znq_lds_s.data);
 
                 if (lane == 0) {
                     row_s[warp] = (raw_row >= 0 && (use_sparse || raw_row < ne11)) ? raw_row : -1;
@@ -990,8 +1101,8 @@ static __global__ void flash_attn_qsa_hip_decode(
 
                 half2 kv_reg[E2];
                 half2 vv_reg[E2];
-                decode_load_vec_h2<TK, D, E>(kr, lane, kv_reg);
-                decode_load_vec_h2<TV, D, E>(vr, lane, vv_reg);
+                decode_load_vec_h2<TK, D, E>(kr, lane, kv_reg, znq_lds_s.data);
+                decode_load_vec_h2<TV, D, E>(vr, lane, vv_reg, znq_lds_s.data);
 
 #pragma unroll
                 for (int c = 0; c < ncols2; ++c) {
@@ -1153,25 +1264,41 @@ static void launch_mode(
     }
 }
 
+template <int D, int ncols2, ggml_type TK>
+static void launch_types_v(
+        ggml_backend_cuda_context & ctx, ggml_tensor * dst,
+        ggml_type eff_v,
+        bool use_prefill, int ncols1_prefill, bool use_sparse, bool use_paged,
+        bool need_f16_K, bool need_f16_V) {
+    if (eff_v == GGML_TYPE_F16) {
+        launch_mode<D, ncols2, TK, GGML_TYPE_F16>(
+                ctx, dst, use_prefill, ncols1_prefill, use_sparse, use_paged, need_f16_K, need_f16_V);
+    } else if (eff_v == GGML_TYPE_Q8_0) {
+        launch_mode<D, ncols2, TK, GGML_TYPE_Q8_0>(
+                ctx, dst, use_prefill, ncols1_prefill, use_sparse, use_paged, need_f16_K, need_f16_V);
+    } else {
+        GGML_ASSERT(eff_v == GGML_TYPE_ZNQ7_S);
+        launch_mode<D, ncols2, TK, GGML_TYPE_ZNQ7_S>(
+                ctx, dst, use_prefill, ncols1_prefill, use_sparse, use_paged, need_f16_K, need_f16_V);
+    }
+}
+
 template <int D, int ncols2>
 static void launch_types(
         ggml_backend_cuda_context & ctx, ggml_tensor * dst,
         ggml_type eff_k, ggml_type eff_v,
         bool use_prefill, int ncols1_prefill, bool use_sparse, bool use_paged,
         bool need_f16_K, bool need_f16_V) {
-    if (eff_k == GGML_TYPE_F16 && eff_v == GGML_TYPE_F16) {
-        launch_mode<D, ncols2, GGML_TYPE_F16, GGML_TYPE_F16>(
-                ctx, dst, use_prefill, ncols1_prefill, use_sparse, use_paged, need_f16_K, need_f16_V);
-    } else if (eff_k == GGML_TYPE_Q8_0 && eff_v == GGML_TYPE_Q8_0) {
-        launch_mode<D, ncols2, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0>(
-                ctx, dst, use_prefill, ncols1_prefill, use_sparse, use_paged, need_f16_K, need_f16_V);
-    } else if (eff_k == GGML_TYPE_Q8_0 && eff_v == GGML_TYPE_F16) {
-        launch_mode<D, ncols2, GGML_TYPE_Q8_0, GGML_TYPE_F16>(
-                ctx, dst, use_prefill, ncols1_prefill, use_sparse, use_paged, need_f16_K, need_f16_V);
+    if (eff_k == GGML_TYPE_F16) {
+        launch_types_v<D, ncols2, GGML_TYPE_F16>(
+                ctx, dst, eff_v, use_prefill, ncols1_prefill, use_sparse, use_paged, need_f16_K, need_f16_V);
+    } else if (eff_k == GGML_TYPE_Q8_0) {
+        launch_types_v<D, ncols2, GGML_TYPE_Q8_0>(
+                ctx, dst, eff_v, use_prefill, ncols1_prefill, use_sparse, use_paged, need_f16_K, need_f16_V);
     } else {
-        GGML_ASSERT(eff_k == GGML_TYPE_F16 && eff_v == GGML_TYPE_Q8_0);
-        launch_mode<D, ncols2, GGML_TYPE_F16, GGML_TYPE_Q8_0>(
-                ctx, dst, use_prefill, ncols1_prefill, use_sparse, use_paged, need_f16_K, need_f16_V);
+        GGML_ASSERT(eff_k == GGML_TYPE_ZNQ7_S);
+        launch_types_v<D, ncols2, GGML_TYPE_ZNQ7_S>(
+                ctx, dst, eff_v, use_prefill, ncols1_prefill, use_sparse, use_paged, need_f16_K, need_f16_V);
     }
 }
 
@@ -1192,7 +1319,7 @@ static void launch_ncols2(
 }
 
 static bool qsa_hip_supported_types(ggml_type t) {
-    return t == GGML_TYPE_F16 || t == GGML_TYPE_Q8_0;
+    return t == GGML_TYPE_F16 || t == GGML_TYPE_Q8_0 || t == GGML_TYPE_ZNQ7_S;
 }
 
 static int qsa_hip_select_ncols2(const ggml_tensor * dst, float max_bias) {
@@ -1253,8 +1380,7 @@ bool ggml_cuda_flash_attn_ext_qsa_hip_supported(const ggml_tensor * dst) {
     const bool dense_m   = ggml_cuda_fattn_dense_mask(dst);
 
     if (use_paged) {
-        return (K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16) ||
-               (K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q8_0);
+        return qsa_hip_supported_types(K->type) && qsa_hip_supported_types(V->type);
     }
 
     const int ncols2 = qsa_hip_select_ncols2(dst, max_bias);
@@ -1295,8 +1421,8 @@ void ggml_cuda_flash_attn_ext_qsa_hip(ggml_backend_cuda_context & ctx, ggml_tens
     const bool use_sparse = ggml_cuda_flash_attn_ext_tile_shall_use_sparse(dst, use_prefill ? c1_prefill : 1);
     const bool dense_m    = ggml_cuda_fattn_dense_mask(dst);
 
-    const bool q8_pair = K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q8_0;
-    const bool need_f16_K = !(use_sparse || (use_paged && q8_pair) || (q8_pair && !dense_m));
+    const bool native_kv = qsa_hip_supported_types(K->type) && qsa_hip_supported_types(V->type);
+    const bool need_f16_K = !(use_sparse || (native_kv && (use_paged || !dense_m)));
     const bool need_f16_V = need_f16_K;
 
     const ggml_type eff_k = need_f16_K ? GGML_TYPE_F16 : K->type;

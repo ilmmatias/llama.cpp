@@ -2954,6 +2954,18 @@ extern "C" {
                    int64_t   n_per_row,
                const float * imatrix);
 
+    // Quantizes like ggml_quantize_chunk and, when activations (per-column E[x]) are provided,
+    // refines ZNQ blocks against the diag(Var) + mu*mu^T rank-1 Hessian approximation.
+    GGML_API size_t ggml_quantize_chunk_with_activations(
+            enum ggml_type   type,
+               const float * src,
+                      void * dst,
+                   int64_t   start,
+                   int64_t   nrows,
+                   int64_t   n_per_row,
+               const float * imatrix,
+               const float * activations);
+
 #ifdef __cplusplus
     // restrict not standard in C++
 #    if defined(__GNUC__)
