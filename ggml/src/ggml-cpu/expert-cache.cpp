@@ -8,11 +8,14 @@
 #include "repack.h"
 
 #include <algorithm>
+#include <chrono>
 #include <array>
 #include <atomic>
 #include <condition_variable>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <iterator>
@@ -130,15 +133,13 @@ struct expert_cache_merge {
     ggml_tensor * misses = nullptr;
     ggml_tensor * output = nullptr;
     ggml_tensor * direct_output = nullptr;
-    size_t miss_route_begin = 0;
-    size_t miss_route_end = 0;
+    std::vector<int32_t> miss_routes;
     bool all_cached = false;
 
     void build(int64_t output_dim, int64_t n_expert_used, int64_t n_tokens) {
         ggml_reset(ctx);
         direct_output = nullptr;
-        miss_route_begin = 0;
-        miss_route_end = 0;
+        miss_routes.clear();
         const int64_t rows = n_expert_used * n_tokens;
         packed = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, output_dim, 2 * rows);
         ids = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, rows);
@@ -191,8 +192,10 @@ struct expert_cache_layer {
     std::vector<uint64_t> slot_stamp;
     std::vector<uint64_t> slot_generation;
     std::vector<uint8_t> slot_ready;
+    std::chrono::steady_clock::time_point dprof_op_start {};
     std::vector<uint8_t> slot_cold;
     std::vector<int64_t> last_seen;
+    std::vector<float> expert_heat;
     std::vector<int32_t> admissions;
     std::vector<int32_t> cold_admissions;
     std::vector<uint8_t> admission_pending;
@@ -200,6 +203,7 @@ struct expert_cache_layer {
     uint32_t next_free_slot = 0;
     uint64_t stamp = 0;
     int64_t observed_tokens = 0;
+    int64_t decay_tokens = 0;
     bool disabled = false;
 
     bool checked = false;
@@ -235,9 +239,19 @@ struct expert_cache_layer {
     int active_hits = 0;
     bool active_gpu_launched = false;
     bool active_deferred = false;
+    bool active_prefill_async = false;
+    bool active_prefill_native_hits = false;
+    bool active_prefill_hits_f16 = false;
+    bool active_prefill_waited = false;
+    bool active_prefill_scattered = false;
+    int64_t active_prefill_n_tokens = 0;
+    int64_t active_prefill_n_ids = 0;
+    std::vector<uint64_t> active_hit_masks;
     std::vector<int32_t> merge_routes;
     ggml_backend_event_t reads_done = nullptr;
     bool reads_recorded = false;
+    uint64_t reads_epoch = 0;
+    uint64_t reads_waited_epoch = 0;
 };
 
 struct expert_cache_request {
@@ -256,13 +270,10 @@ struct expert_cache_converted_request {
 
 struct expert_cache_staging {
     ggml_backend_buffer_t buffer = nullptr;
+    ggml_backend_event_t upload_done = nullptr;
     void * ptr = nullptr;
     size_t size = 0;
     std::vector<uint8_t> fallback;
-
-    std::mutex mutex;
-    std::condition_variable cv;
-    bool available = true;
 };
 
 static bool is_cpu_repack_tensor(const ggml_tensor * tensor) {
@@ -915,14 +926,40 @@ public:
             }
         }
 
+        if (const char * env = std::getenv("LLAMA_EXPERT_CACHE_PREFILL_STREAM")) {
+            const int v = std::atoi(env);
+            prefill_stream_min = v > 0 ? v : 0;
+        }
+        if (const char * env = std::getenv("LLAMA_EXPERT_CACHE_PREFILL_GPU_PCT")) {
+            const int v = std::atoi(env);
+            prefill_gpu_miss_pct = std::max(0, std::min(100, v));
+        }
+        if (const char * env = std::getenv("LLAMA_EXPERT_CACHE_PREFILL_HIT_PCT")) {
+            const int v = std::atoi(env);
+            prefill_hit_pct = std::max(0, std::min(100, v));
+        }
+        if (const char * env = std::getenv("LLAMA_EXPERT_CACHE_PREFILL_F16")) {
+            prefill_hits_f16 = std::atoi(env) != 0;
+        }
+        if (const char * env = std::getenv("LLAMA_EXPERT_CACHE_PREFILL_PROFILE")) {
+            prefill_profile = std::atoi(env) != 0;
+        }
+        if (const char * env = std::getenv("LLAMA_EXPERT_CACHE_DECODE_PROFILE")) {
+            decode_profile = std::atoi(env) != 0;
+        }
+
         valid = true;
-        staging.reserve(this->convert_workers);
+        const uint32_t staging_count = std::min<uint32_t>(std::max<uint32_t>(this->convert_workers + 1, 2), 4);
+        staging.reserve(staging_count);
         convert_threads.reserve(this->convert_workers);
-        for (uint32_t i = 0; i < this->convert_workers; ++i) {
-            staging.push_back(std::make_unique<expert_cache_staging>());
+        for (uint32_t i = 0; i < staging_count; ++i) {
+            auto s = std::make_unique<expert_cache_staging>();
+            s->upload_done = ggml_backend_event_new(device);
+            staging.push_back(std::move(s));
+            free_staging.push_back(i);
         }
         for (uint32_t i = 0; i < this->convert_workers; ++i) {
-            convert_threads.emplace_back([this, i]() { worker_main_convert(i); });
+            convert_threads.emplace_back([this]() { worker_main_convert(); });
         }
         upload_thread = std::thread([this]() { worker_main_upload(); });
     }
@@ -934,7 +971,12 @@ public:
                 std::lock_guard<std::mutex> lock(queue_mutex);
                 stop = true;
             }
+            {
+                std::lock_guard<std::mutex> lock(staging_free_mutex);
+                staging_stop = true;
+            }
             queue_cv.notify_all();
+            staging_free_cv.notify_all();
 
             for (auto & t : convert_threads) {
                 if (t.joinable()) {
@@ -951,6 +993,37 @@ public:
             }
         }
 
+        shutdown_prefill_ring();
+        if (decode_profile && dprof_layers > 0) {
+            fprintf(stderr,
+                    "expert_cache decode profile (%llu layers): begin=%.1fms end=%.1fms copy=%.1fms cpu=%.1fms (avg hit_routes=%.2f/%.1f all_hit=%llu partial=%llu zero=%llu admits=%llu cold=%llu)\n",
+                    (unsigned long long) dprof_layers,
+                    (double) dprof_begin_us / 1000.0,
+                    (double) dprof_end_us / 1000.0,
+                    (double) dprof_copy_us / 1000.0,
+                    (double) dprof_cpu_us / 1000.0,
+                    (double) dprof_hit_routes / (double) dprof_layers,
+                    (double) dprof_total_routes / (double) dprof_layers,
+                    (unsigned long long) dprof_all_hit,
+                    (unsigned long long) dprof_partial,
+                    (unsigned long long) dprof_zero_hit,
+                    (unsigned long long) dprof_admits,
+                    (unsigned long long) dprof_cold_admits);
+        }
+        if (prefill_profile && prof_layers > 0) {
+            fprintf(stderr,
+                    "expert_cache prefill profile (%llu layers): begin=%.1fms gpu=%.1fms wait=%.1fms scatter=%.1fms obs=%.1fms (avg hit_routes=%.1f/%.1f n_ids=%.0f miss_exp=%.1f)\n",
+                    (unsigned long long) prof_layers,
+                    (double) prof_begin_us / 1000.0,
+                    (double) prof_gpu_us / 1000.0,
+                    (double) prof_wait_us / 1000.0,
+                    (double) prof_scatter_us / 1000.0,
+                    (double) prof_obs_us / 1000.0,
+                    (double) prof_hit_routes / (double) prof_layers,
+                    (double) prof_total_routes / (double) prof_layers,
+                    (double) prof_n_ids / (double) prof_layers,
+                    (double) prof_miss_experts / (double) prof_layers);
+        }
         if (compute_backend != nullptr) {
             ggml_backend_synchronize(compute_backend);
         }
@@ -966,9 +1039,15 @@ public:
             mapped_dev  = nullptr;
         }
         for (auto & s : staging) {
-            if (s && s->buffer != nullptr) {
-                ggml_backend_buffer_free(s->buffer);
-                s->buffer = nullptr;
+            if (s) {
+                if (s->upload_done != nullptr) {
+                    ggml_backend_event_free(s->upload_done);
+                    s->upload_done = nullptr;
+                }
+                if (s->buffer != nullptr) {
+                    ggml_backend_buffer_free(s->buffer);
+                    s->buffer = nullptr;
+                }
             }
         }
         if (input_buffer != nullptr) {
@@ -1016,6 +1095,18 @@ public:
         if (merge) {
             bytes += ggml_gallocr_get_buffer_size(merge->allocator, 0);
         }
+        if (prefill_ring.vram_buffer) {
+            bytes += ggml_backend_buffer_get_size(prefill_ring.vram_buffer);
+        }
+        if (prefill_ring.x_vram_buffer) {
+            bytes += ggml_backend_buffer_get_size(prefill_ring.x_vram_buffer);
+        }
+        if (prefill_ring.graph_alloc) {
+            bytes += ggml_gallocr_get_buffer_size(prefill_ring.graph_alloc, 0);
+        }
+        if (prefill_ring.hits_graph_alloc) {
+            bytes += ggml_gallocr_get_buffer_size(prefill_ring.hits_graph_alloc, 0);
+        }
         for (const auto & layer : layers) {
             if (layer.second->cache_buffer) {
                 bytes += ggml_backend_buffer_get_size(layer.second->cache_buffer);
@@ -1034,6 +1125,7 @@ public:
 
     ggml_backend_dev_t offload_device(const ggml_tensor * op) const {
         if (op == nullptr || !ggml_cpu_expert_cache_supports_ids(op->src[2]) ||
+            op->src[2]->ne[1] > GGML_CPU_EXPERT_CACHE_MAX_TOKENS ||
             op->type != GGML_TYPE_F32 || !ggml_is_contiguous(op)) {
             return nullptr;
         }
@@ -1045,6 +1137,7 @@ public:
             return;
         }
 
+        wait_prefill_dispatch();
         ggml_backend_synchronize(compute_backend);
         std::lock_guard<std::mutex> lock(state_mutex);
         pending_output = nullptr;
@@ -1070,7 +1163,9 @@ public:
 
         for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
             const auto * down = ggml_graph_node(graph, i);
-            const auto dev = offload_device(down);
+            const auto dev = (down != nullptr && ggml_cpu_expert_cache_supports_ids(down->src[2]) &&
+                              down->type == GGML_TYPE_F32 && ggml_is_contiguous(down))
+                ? device(down) : nullptr;
             if (dev == nullptr) {
                 continue;
             }
@@ -1107,6 +1202,9 @@ public:
                 }
             }
             discover_locked(layer, down);
+            if (down->src[2]->ne[1] > GGML_CPU_EXPERT_CACHE_MAX_TOKENS) {
+                continue;
+            }
             ggml_backend_dev_props props;
             ggml_backend_dev_get_props(dev, &props);
             if (!props.caps.events || (down->flags & GGML_TENSOR_FLAG_OUTPUT)) {
@@ -1172,6 +1270,7 @@ public:
     }
 
     bool copy(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst) {
+        const auto t_copy0 = decode_profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         std::lock_guard<std::mutex> lock(state_mutex);
 
         if (src != pending_output ||
@@ -1184,21 +1283,36 @@ public:
         if (m.direct_output != nullptr && ggml_nbytes(m.direct_output) == ggml_nbytes(dst) && ggml_is_contiguous(dst)) {
             ggml_backend_tensor_copy_async(compute_backend, compute_backend, m.direct_output, dst);
         } else {
-            if (!m.all_cached && m.miss_route_begin < m.miss_route_end) {
+            if (!m.all_cached && !m.miss_routes.empty()) {
                 const size_t row_bytes = (size_t) m.output->ne[0] * sizeof(float);
+                const size_t n_miss    = m.miss_routes.size();
+                const size_t bytes     = n_miss * row_bytes;
                 if (ggml_is_contiguous(src) && ggml_nbytes(src) == (size_t) m.ids->ne[0] * row_bytes) {
-                    const size_t offset = m.miss_route_begin * row_bytes;
-                    const size_t bytes  = (m.miss_route_end - m.miss_route_begin) * row_bytes;
                     void * miss_host = nullptr;
                     void * miss_dev  = nullptr;
                     if (bytes <= MAPPED_INLINE_MAX && alloc_mapped_ring(bytes, miss_host, miss_dev)) {
-                        memcpy(miss_host, (const uint8_t *) src->data + offset, bytes);
-                        ggml_backend_tensor_set_async(compute_backend, m.misses, miss_host, offset, bytes);
+                        for (size_t k = 0; k < n_miss; ++k) {
+                            memcpy((uint8_t *) miss_host + k * row_bytes,
+                                   (const uint8_t *) src->data + (size_t) m.miss_routes[k] * row_bytes,
+                                   row_bytes);
+                        }
+                        ggml_backend_tensor_set_async(compute_backend, m.misses, miss_host, 0, bytes);
                     } else {
-                        ggml_backend_tensor_set_async(compute_backend, m.misses, (const uint8_t *) src->data + offset, offset, bytes);
+                        for (size_t k = 0; k < n_miss; ++k) {
+                            ggml_backend_tensor_set_async(compute_backend, m.misses,
+                                    (const uint8_t *) src->data + (size_t) m.miss_routes[k] * row_bytes,
+                                    k * row_bytes, row_bytes);
+                        }
                     }
                 } else {
-                    ggml_backend_tensor_set_async(compute_backend, m.misses, src->data, 0, ggml_nbytes(src));
+                    for (size_t k = 0; k < n_miss; ++k) {
+                        const int32_t r = m.miss_routes[k];
+                        const size_t id  = (size_t) r % (size_t) src->ne[1];
+                        const size_t tok = (size_t) r / (size_t) src->ne[1];
+                        ggml_backend_tensor_set_async(compute_backend, m.misses,
+                                (const uint8_t *) src->data + id * src->nb[1] + tok * src->nb[2],
+                                k * row_bytes, row_bytes);
+                    }
                 }
             }
 
@@ -1241,10 +1355,16 @@ public:
         }
 
         // Copy on the compute stream before reusing the shared output or template workspace.
-        ggml_backend_event_record(m.copied, compute_backend);
-        ggml_backend_event_wait(backend, m.copied);
+        if (backend != compute_backend) {
+            ggml_backend_event_record(m.copied, compute_backend);
+            ggml_backend_event_wait(backend, m.copied);
+        }
         m.direct_output = nullptr;
         pending_output = nullptr;
+        if (decode_profile) {
+            const auto t_copy1 = std::chrono::steady_clock::now();
+            dprof_copy_us += (uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(t_copy1 - t_copy0).count();
+        }
         return true;
     }
 
@@ -1253,6 +1373,8 @@ public:
             op->src[0] == nullptr || op->src[2] == nullptr || registered.count(op->src[0]) == 0) {
             return nullptr;
         }
+        const bool is_decode_prof = decode_profile && op->src[2]->ne[1] == 1;
+        const auto t_beg0 = is_decode_prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 
         int layer_id = -1;
         const auto part = expert_cache_parse_tensor(op->src[0]->name, layer_id);
@@ -1267,6 +1389,12 @@ public:
             layer.projection_only = true;
         }
 
+        if (part != expert_cache_part::down && layer.checked && layer.compatible && layer.cache_buffer == nullptr) {
+            if (!prepare_layer(layer, layer_id)) {
+                layer.compatible = false;
+                return nullptr;
+            }
+        }
         if (part == expert_cache_part::down && (!layer.checked || layer.cache_buffer == nullptr)) {
             discover_locked(layer, op);
             if (!layer.compatible || !prepare_layer(layer, layer_id)) {
@@ -1282,6 +1410,9 @@ public:
         }
 
         if (!layer.active) {
+            if (is_decode_prof) {
+                layer.dprof_op_start = t_beg0;
+            }
             if (layer.projection_only) {
                 start_projection_locked(layer, part, op);
             } else if (part == expert_cache_part::down) {
@@ -1294,7 +1425,162 @@ public:
             return nullptr;
         }
 
+        if (is_decode_prof) {
+            const auto t_beg1 = std::chrono::steady_clock::now();
+            dprof_begin_us += (uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(t_beg1 - t_beg0).count();
+        }
         return layer.active_gpu_launched ? layer.active_ready_masks.data() : nullptr;
+    }
+
+    bool wait_op(ggml_tensor * op) {
+        if (!valid || op == nullptr || op->op != GGML_OP_MUL_MAT_ID ||
+            op->src[0] == nullptr || op->src[2] == nullptr) {
+            return false;
+        }
+        int layer_id = -1;
+        const auto part = expert_cache_parse_tensor(op->src[0]->name, layer_id);
+        if (part != expert_cache_part::down || layer_id < 0 || !ggml_cpu_expert_cache_supports_ids(op->src[2])) {
+            return false;
+        }
+        expert_cache_layer * layer_ptr = nullptr;
+        bool need_wait = false;
+        {
+            std::lock_guard<std::mutex> lock(state_mutex);
+            auto lit = layers.find(layer_id);
+            if (lit == layers.end()) {
+                return false;
+            }
+            layer_ptr = lit->second.get();
+            auto & layer = *layer_ptr;
+            if (!layer.compatible || !layer.active || layer.active_ids != op->src[2] ||
+                !layer.active_gpu_launched || !layer.active_prefill_async || layer.active_deferred) {
+                return false;
+            }
+            need_wait = !layer.active_prefill_waited;
+        }
+        if (need_wait) {
+            const auto t0 = prefill_profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+            wait_prefill_dispatch();
+            if (prefill_profile) {
+                const auto t1 = std::chrono::steady_clock::now();
+                prof_wait_us += (uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count();
+            }
+            layer_ptr->active_prefill_waited = true;
+        }
+        return true;
+    }
+
+    void scatter_op(ggml_tensor * op, int ith, int nth) {
+        if (!valid || op == nullptr || op->op != GGML_OP_MUL_MAT_ID ||
+            op->src[0] == nullptr || op->src[2] == nullptr) {
+            return;
+        }
+        int layer_id = -1;
+        const auto part = expert_cache_parse_tensor(op->src[0]->name, layer_id);
+        if (part != expert_cache_part::down || layer_id < 0) {
+            return;
+        }
+        auto lit = layers.find(layer_id);
+        if (lit == layers.end()) {
+            return;
+        }
+        auto & layer = *lit->second;
+        if (!layer.compatible || !layer.active || layer.active_ids != op->src[2] ||
+            !layer.active_gpu_launched || !layer.active_prefill_async || layer.active_deferred ||
+            !layer.active_prefill_waited) {
+            return;
+        }
+
+        const auto t0 = (ith == 0 && prefill_profile) ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        const int64_t out_dim = op->ne[0];
+        const size_t output_row_bytes = (size_t) out_dim * sizeof(float);
+        const int64_t n_tokens = layer.active_prefill_n_tokens;
+        const int64_t n_ids    = layer.active_prefill_n_ids;
+        const uint8_t * src_base = (const uint8_t *) output_ptr;
+        uint8_t * dst_base = (uint8_t *) op->data;
+        const size_t nb1_out = op->nb[1];
+        const size_t nb2_out = op->nb[2];
+
+        const auto copy_f16_to_f32 = [](float * __restrict__ dst, const uint16_t * __restrict__ src, int64_t n) {
+            int64_t k = 0;
+#if defined(__AVX512F__)
+            for (; k + 15 < n; k += 16) {
+                const __m256i h = _mm256_loadu_si256((const __m256i *) (src + k));
+                _mm512_storeu_ps(dst + k, _mm512_cvtph_ps(h));
+            }
+#elif defined(__F16C__)
+            for (; k + 7 < n; k += 8) {
+                const __m128i h = _mm_loadu_si128((const __m128i *) (src + k));
+                _mm256_storeu_ps(dst + k, _mm256_cvtph_ps(h));
+            }
+#endif
+            for (; k < n; ++k) {
+                dst[k] = ggml_fp16_to_fp32((ggml_fp16_t) src[k]);
+            }
+        };
+
+        size_t miss_src_byte_base = 0;
+        if (layer.active_prefill_native_hits) {
+            const bool hits_f16 = layer.active_prefill_hits_f16;
+            const size_t hit_row_bytes = hits_f16 ? (size_t) out_dim * sizeof(uint16_t) : output_row_bytes;
+            const uint64_t all_mask = n_ids >= 64 ? ~UINT64_C(0) : ((UINT64_C(1) << n_ids) - 1);
+            const bool contiguous_slots = nb1_out == output_row_bytes;
+            const size_t tok_src_bytes = (size_t) n_ids * hit_row_bytes;
+            for (int64_t token = ith; token < n_tokens; token += nth) {
+                const uint64_t mask = layer.active_hit_masks[(size_t) token];
+                if (mask == 0) {
+                    continue;
+                }
+                const uint8_t * tok_src = src_base + (size_t) token * tok_src_bytes;
+                uint8_t * tok_dst = dst_base + (size_t) token * nb2_out;
+                if (hits_f16) {
+                    if (contiguous_slots && mask == all_mask) {
+                        copy_f16_to_f32((float *) tok_dst, (const uint16_t *) tok_src, n_ids * out_dim);
+                    } else {
+                        uint64_t m = mask;
+                        while (m != 0) {
+                            const int id = __builtin_ctzll(m);
+                            m &= m - 1;
+                            copy_f16_to_f32(
+                                (float *) (tok_dst + (size_t) id * nb1_out),
+                                (const uint16_t *) (tok_src + (size_t) id * hit_row_bytes),
+                                out_dim);
+                        }
+                    }
+                } else if (contiguous_slots && mask == all_mask) {
+                    memcpy(tok_dst, tok_src, tok_src_bytes);
+                } else {
+                    uint64_t m = mask;
+                    while (m != 0) {
+                        const int id = __builtin_ctzll(m);
+                        m &= m - 1;
+                        memcpy(tok_dst + (size_t) id * nb1_out,
+                               tok_src + (size_t) id * hit_row_bytes, hit_row_bytes);
+                    }
+                }
+            }
+            miss_src_byte_base = (size_t) n_tokens * tok_src_bytes;
+        }
+
+        const size_t n_miss_rows = layer.active_route_positions.size();
+        for (size_t i = (size_t) ith; i < n_miss_rows; i += (size_t) nth) {
+            const int32_t route = layer.active_route_positions[i];
+            if (route < 0) {
+                continue;
+            }
+            const size_t token = (size_t) route / (size_t) op->ne[1];
+            const size_t id    = (size_t) route % (size_t) op->ne[1];
+            memcpy(dst_base + id * nb1_out + token * nb2_out,
+                   src_base + miss_src_byte_base + i * output_row_bytes, output_row_bytes);
+        }
+
+        if (ith == 0) {
+            layer.active_prefill_scattered = true;
+            if (prefill_profile) {
+                const auto t1 = std::chrono::steady_clock::now();
+                prof_scatter_us += (uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count();
+            }
+        }
     }
 
     void end(ggml_tensor * op) {
@@ -1309,9 +1595,11 @@ public:
             return;
         }
 
+        const bool is_decode_prof = decode_profile && op->src[2]->ne[1] == 1;
+        const auto t_end0 = is_decode_prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         expert_cache_layer * layer_ptr = nullptr;
         bool launched = false;
-        bool deferred = false;
+        bool prefill_async = false;
         int output_rows = 0;
         const std::vector<int32_t> * route_positions = nullptr;
         size_t output_row_bytes = 0;
@@ -1331,45 +1619,82 @@ public:
                 return;
             }
             launched = layer.active_gpu_launched;
-            deferred = launched && layer.active_deferred;
+            const bool deferred = launched && layer.active_deferred;
+            if (deferred) {
+                ggml_backend_event_record(layer_ptr->reads_done, compute_backend);
+                layer_ptr->reads_recorded = true;
+                ++layer_ptr->reads_epoch;
+                pending_output = op;
+                if (is_decode_prof) {
+                    ++dprof_layers;
+                    if (layer_ptr->dprof_op_start != std::chrono::steady_clock::time_point{}) {
+                        dprof_cpu_us += (uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(t_end0 - layer_ptr->dprof_op_start).count();
+                        layer_ptr->dprof_op_start = {};
+                    }
+                    dprof_hit_routes += (uint64_t) layer_ptr->active_hits;
+                    dprof_total_routes += (uint64_t) op->src[2]->ne[0];
+                    if (layer_ptr->active_hits == op->src[2]->ne[0]) {
+                        ++dprof_all_hit;
+                    } else if (layer_ptr->active_hits == 0) {
+                        ++dprof_zero_hit;
+                    } else {
+                        ++dprof_partial;
+                    }
+                }
+                observe_locked(*layer_ptr, layer_id, op->src[2]);
+                clear_active_locked(*layer_ptr);
+                if (is_decode_prof) {
+                    const auto t_end1 = std::chrono::steady_clock::now();
+                    dprof_end_us += (uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(t_end1 - t_end0).count();
+                }
+                return;
+            }
+            prefill_async = launched && layer.active_prefill_async;
             route_positions = &layer.active_route_positions;
             output_rows = (int) route_positions->size();
             output_row_bytes = (size_t) op->ne[0] * sizeof(float);
         }
 
-        if (deferred) {
-            std::lock_guard<std::mutex> lock(state_mutex);
-            ggml_backend_event_record(layer_ptr->reads_done, compute_backend);
-            layer_ptr->reads_recorded = true;
-            pending_output = op;
-            observe_locked(*layer_ptr, layer_id, op->src[2]);
-            clear_active_locked(*layer_ptr);
-            return;
-        }
-
         if (launched) {
-            ggml_backend_synchronize(compute_backend);
-
-            const uint8_t * src = (const uint8_t *) output_ptr;
-            for (int i = 0; i < output_rows; ++i) {
-                const int32_t route = (*route_positions)[(size_t) i];
-                if (route < 0) {
-                    continue;
+            if (prefill_async) {
+                if (!layer_ptr->active_prefill_waited) {
+                    wait_op(op);
                 }
-                const size_t token = route / op->ne[1];
-                const size_t id = route % op->ne[1];
-                memcpy((uint8_t *) op->data + id * op->nb[1] + token * op->nb[2],
-                       src + (size_t) i * output_row_bytes, output_row_bytes);
+                if (!layer_ptr->active_prefill_scattered) {
+                    scatter_op(op, 0, 1);
+                }
+            } else {
+                ggml_backend_synchronize(compute_backend);
+                const uint8_t * src = (const uint8_t *) output_ptr;
+                const int64_t n_ids_out = op->ne[1];
+                const size_t nb1_out = op->nb[1];
+                const size_t nb2_out = op->nb[2];
+                uint8_t * dst_base = (uint8_t *) op->data;
+                for (int i = 0; i < output_rows; ++i) {
+                    const int32_t route = (*route_positions)[(size_t) i];
+                    if (route < 0) {
+                        continue;
+                    }
+                    const size_t token = (size_t) route / (size_t) n_ids_out;
+                    const size_t id = (size_t) route % (size_t) n_ids_out;
+                    memcpy(dst_base + id * nb1_out + token * nb2_out,
+                           src + (size_t) i * output_row_bytes, output_row_bytes);
+                }
             }
         }
 
         {
+            const auto t0 = prefill_async && prefill_profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             std::lock_guard<std::mutex> lock(state_mutex);
             // Layer storage stays valid until the workers stop.
             if (part == expert_cache_part::down) {
                 observe_locked(*layer_ptr, layer_id, op->src[2]);
             }
             clear_active_locked(*layer_ptr);
+            if (prefill_async && prefill_profile) {
+                const auto t1 = std::chrono::steady_clock::now();
+                prof_obs_us += (uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count();
+            }
         }
     }
 
@@ -1551,6 +1876,8 @@ private:
         layer.slot_ready.assign(slots, 0);
         layer.slot_cold.assign(slots, 0);
         layer.last_seen.assign((size_t) layer.n_expert, -1);
+        layer.expert_heat.assign((size_t) layer.n_expert, 0.0f);
+        layer.decay_tokens = 0;
         layer.admissions.reserve((size_t) layer.n_expert);
         layer.cold_admissions.reserve((size_t) layer.n_expert);
         layer.admission_pending.assign((size_t) layer.n_expert, 0);
@@ -1986,13 +2313,12 @@ private:
             }
         }
         m.all_cached = (size_t) layer.active_hits == rows;
-        m.miss_route_begin = rows;
-        m.miss_route_end = 0;
+        m.miss_routes.clear();
         if (!m.all_cached) {
             for (size_t i = 0; i < rows; ++i) {
                 if (layer.merge_routes[i] >= (int32_t) rows) {
-                    m.miss_route_begin = std::min(m.miss_route_begin, i);
-                    m.miss_route_end = i + 1;
+                    layer.merge_routes[i] = (int32_t) (rows + m.miss_routes.size());
+                    m.miss_routes.push_back((int32_t) i);
                 }
             }
         }
@@ -2101,6 +2427,24 @@ private:
         layer.active_batches.clear();
         layer.active_hits = 0;
         layer.active_gpu_launched = false;
+        layer.active_prefill_async = false;
+        layer.active_prefill_native_hits = false;
+        layer.active_prefill_hits_f16 = false;
+        layer.active_prefill_waited = false;
+        layer.active_prefill_scattered = false;
+        layer.active_prefill_n_tokens = 0;
+        layer.active_prefill_n_ids = 0;
+        layer.active_hit_masks.clear();
+
+        const bool projection = layer.projection_only;
+        if (allow_gpu && !projection && prefill_stream_min > 0 &&
+            ids->ne[1] >= prefill_stream_min && op != nullptr && op->src[1] != nullptr &&
+            supports_input(op) && op->src[1]->ne[1] == 1 &&
+            op->src[1]->ne[2] == ids->ne[1] && op->src[1]->ne[3] == 1) {
+            if (run_prefill_stream_locked(layer, ids, op)) {
+                return;
+            }
+        }
 
         for (int64_t token = 0; token < ids->ne[1]; ++token) {
             for (int64_t i = 0; i < ids->ne[0]; ++i) {
@@ -2121,8 +2465,9 @@ private:
             }
         }
         layer.active_hits = (int) layer.active_slots.size();
-
-        const bool projection = layer.projection_only;
+        if (ids->ne[1] > GGML_CPU_EXPERT_CACHE_MAX_TOKENS) {
+            return;
+        }
         if (!allow_gpu || layer.active_hits == 0 || op == nullptr || op->src[1] == nullptr ||
             !supports_input(op) || (op->src[1]->ne[1] != 1 && (!projection || op->src[1]->ne[1] != ids->ne[0])) ||
             op->src[1]->ne[2] != ids->ne[1] || op->src[1]->ne[3] != 1) {
@@ -2142,109 +2487,135 @@ private:
             return projection ? get_projection_template_locked(layer, layer.active_part, op, hits, batch) :
                 get_template_locked(layer, hits, batch);
         };
-        const int max_batch = 1 << (EXPERT_CACHE_BATCH_SIZES - 1);
-        int check_batch = 1;
-        while (check_batch < max_batch && check_batch * 2 <= ids->ne[1]) {
-            check_batch *= 2;
-        }
-        if (get_template(layer.n_expert_used, check_batch) == nullptr) {
-            return;
-        }
-
         const int n_ids = (int) ids->ne[0];
-        std::array<int, 65> bucket_counts = {};
-        std::array<int, 65> bucket_starts = {};
-        std::array<int, 65> bucket_write = {};
-        std::vector<int> token_hits((size_t) ids->ne[1], 0);
-        int total_hit_tokens = 0;
-        for (int64_t token = 0; token < ids->ne[1]; ++token) {
-            int hits = 0;
-            for (int id = 0; id < n_ids; ++id) {
-                hits += (layer.active_ready_masks[(size_t) token] >> id) & 1;
+        if (ids->ne[1] == 1) {
+            expert_cache_template * t = get_template(layer.active_hits, 1);
+            if (t == nullptr) {
+                return;
             }
-            token_hits[(size_t) token] = hits;
-            if (hits != 0) {
-                ++bucket_counts[(size_t) hits];
-                ++total_hit_tokens;
-            }
-        }
-
-        std::vector<int64_t> tokens((size_t) total_hit_tokens);
-        int running_off = 0;
-        for (int h = 1; h <= n_ids; ++h) {
-            bucket_starts[(size_t) h] = running_off;
-            bucket_write[(size_t) h] = running_off;
-            running_off += bucket_counts[(size_t) h];
-        }
-        for (int64_t token = 0; token < ids->ne[1]; ++token) {
-            const int h = token_hits[(size_t) token];
-            if (h != 0) {
-                tokens[(size_t) bucket_write[(size_t) h]++] = token;
-            }
-        }
-
-        layer.active_slots.clear();
-        layer.active_route_positions.clear();
-        size_t input_offset = 0;
-        for (int h = 1; h <= n_ids; ++h) {
-            const size_t bucket_end = (size_t) bucket_starts[(size_t) h] + (size_t) bucket_counts[(size_t) h];
-            for (size_t first = (size_t) bucket_starts[(size_t) h]; first < bucket_end;) {
-                int batch_size = 1;
-                while (batch_size < max_batch && first + 2 * (size_t) batch_size <= bucket_end) {
-                    batch_size *= 2;
+            const auto * input_data = (const uint8_t *) op->src[1]->data;
+            auto * packed = (uint8_t *) input_ptr;
+            if (!projection) {
+                if (t->input_q8) {
+                    pack_input_q8_1(input_data, op->src[1]->type, packed, input_dim);
+                } else {
+                    pack_input_f32(input_data, op->src[1]->type, packed, input_dim);
                 }
-
-                const int padded_hits = h;
-                expert_cache_template * t = nullptr;
-                while (true) {
-                    t = get_template(padded_hits, batch_size);
-                    if (t != nullptr || batch_size == 1) {
-                        break;
+            } else {
+                const uint64_t mask = layer.active_ready_masks[0];
+                int hit_idx = 0;
+                for (int id = 0; id < n_ids; ++id) {
+                    if (mask & (UINT64_C(1) << id)) {
+                        const auto * row = input_data + (id % op->src[1]->ne[1]) * op->src[1]->nb[1];
+                        pack_input_f32(row, op->src[1]->type, packed + hit_idx * t->input->nb[1], input_dim);
+                        ++hit_idx;
                     }
-                    batch_size /= 2;
                 }
-                if (t == nullptr) {
-                    return;
+            }
+            layer.active_batches.push_back({ t, 0, 0 });
+        } else {
+            const int max_batch = 1 << (EXPERT_CACHE_BATCH_SIZES - 1);
+            int check_batch = 1;
+            while (check_batch < max_batch && check_batch * 2 <= ids->ne[1]) {
+                check_batch *= 2;
+            }
+            if (get_template(layer.n_expert_used, check_batch) == nullptr) {
+                return;
+            }
+            std::array<int, 65> bucket_counts = {};
+            std::array<int, 65> bucket_starts = {};
+            std::array<int, 65> bucket_write = {};
+            std::vector<int> token_hits((size_t) ids->ne[1], 0);
+            int total_hit_tokens = 0;
+            for (int64_t token = 0; token < ids->ne[1]; ++token) {
+                int hits = 0;
+                for (int id = 0; id < n_ids; ++id) {
+                    hits += (layer.active_ready_masks[(size_t) token] >> id) & 1;
                 }
+                token_hits[(size_t) token] = hits;
+                if (hits != 0) {
+                    ++bucket_counts[(size_t) hits];
+                    ++total_hit_tokens;
+                }
+            }
 
-                const size_t route_offset = layer.active_slots.size();
-                for (int i = 0; i < batch_size; ++i) {
-                    const int64_t token = tokens[first + i];
-                    const auto * input_data = (const uint8_t *) op->src[1]->data + token * op->src[1]->nb[2];
-                    auto * packed = (uint8_t *) input_ptr + input_offset + i * t->input->nb[2];
-                    if (!projection) {
-                        if (t->input_q8) {
-                            pack_input_q8_1(input_data, op->src[1]->type, packed, input_dim);
-                        } else {
-                            pack_input_f32(input_data, op->src[1]->type, packed, input_dim);
+            std::vector<int64_t> tokens((size_t) total_hit_tokens);
+            int running_off = 0;
+            for (int h = 1; h <= n_ids; ++h) {
+                bucket_starts[(size_t) h] = running_off;
+                bucket_write[(size_t) h] = running_off;
+                running_off += bucket_counts[(size_t) h];
+            }
+            for (int64_t token = 0; token < ids->ne[1]; ++token) {
+                const int h = token_hits[(size_t) token];
+                if (h != 0) {
+                    tokens[(size_t) bucket_write[(size_t) h]++] = token;
+                }
+            }
+
+            layer.active_slots.clear();
+            layer.active_route_positions.clear();
+            size_t input_offset = 0;
+            for (int h = 1; h <= n_ids; ++h) {
+                const size_t bucket_end = (size_t) bucket_starts[(size_t) h] + (size_t) bucket_counts[(size_t) h];
+                for (size_t first = (size_t) bucket_starts[(size_t) h]; first < bucket_end;) {
+                    int batch_size = 1;
+                    while (batch_size < max_batch && first + 2 * (size_t) batch_size <= bucket_end) {
+                        batch_size *= 2;
+                    }
+
+                    const int padded_hits = h;
+                    expert_cache_template * t = nullptr;
+                    while (true) {
+                        t = get_template(padded_hits, batch_size);
+                        if (t != nullptr || batch_size == 1) {
+                            break;
                         }
+                        batch_size /= 2;
+                    }
+                    if (t == nullptr) {
+                        return;
                     }
 
-                    int hits = 0;
-                    int32_t pad_slot = -1;
-                    for (int id = 0; id < n_ids; ++id) {
-                        if (layer.active_ready_masks[(size_t) token] & (UINT64_C(1) << id)) {
-                            const size_t route = (size_t) token * ids->ne[0] + id;
-                            const int32_t slot = layer.active_route_slots[route];
-                            layer.active_slots.push_back(slot);
-                            layer.active_route_positions.push_back((int32_t) route);
-                            if (pad_slot < 0) {
-                                pad_slot = slot;
+                    const size_t route_offset = layer.active_slots.size();
+                    for (int i = 0; i < batch_size; ++i) {
+                        const int64_t token = tokens[first + i];
+                        const auto * input_data = (const uint8_t *) op->src[1]->data + token * op->src[1]->nb[2];
+                        auto * packed = (uint8_t *) input_ptr + input_offset + i * t->input->nb[2];
+                        if (!projection) {
+                            if (t->input_q8) {
+                                pack_input_q8_1(input_data, op->src[1]->type, packed, input_dim);
+                            } else {
+                                pack_input_f32(input_data, op->src[1]->type, packed, input_dim);
                             }
-                            if (projection) {
-                                const auto * row = input_data + (id % op->src[1]->ne[1]) * op->src[1]->nb[1];
-                                pack_input_f32(row, op->src[1]->type, packed + hits * t->input->nb[1], input_dim);
-                            }
-                            ++hits;
                         }
+
+                        int hits = 0;
+                        int32_t pad_slot = -1;
+                        for (int id = 0; id < n_ids; ++id) {
+                            if (layer.active_ready_masks[(size_t) token] & (UINT64_C(1) << id)) {
+                                const size_t route = (size_t) token * ids->ne[0] + id;
+                                const int32_t slot = layer.active_route_slots[route];
+                                layer.active_slots.push_back(slot);
+                                layer.active_route_positions.push_back((int32_t) route);
+                                if (pad_slot < 0) {
+                                    pad_slot = slot;
+                                }
+                                if (projection) {
+                                    const auto * row = input_data + (id % op->src[1]->ne[1]) * op->src[1]->nb[1];
+                                    pack_input_f32(row, op->src[1]->type, packed + hits * t->input->nb[1], input_dim);
+                                }
+                                ++hits;
+                            }
+                        }
+
+                        GGML_ASSERT(hits == padded_hits && pad_slot >= 0);
                     }
 
-                    GGML_ASSERT(hits == padded_hits && pad_slot >= 0);
+                    layer.active_batches.push_back({ t, route_offset, input_offset });
+                    input_offset += GGML_PAD(ggml_nbytes(t->input), 64);
+                    first += batch_size;
                 }
-
-                layer.active_batches.push_back({ t, route_offset, input_offset });
-                input_offset += GGML_PAD(ggml_nbytes(t->input), 64);
-                first += batch_size;
             }
         }
 
@@ -2373,17 +2744,48 @@ private:
         }
         layer.active_hits = 0;
         layer.active_gpu_launched = false;
+        layer.active_prefill_async = false;
+        layer.active_prefill_native_hits = false;
+        layer.active_prefill_hits_f16 = false;
+        layer.active_prefill_waited = false;
+        layer.active_prefill_scattered = false;
+        layer.active_prefill_n_tokens = 0;
+        layer.active_prefill_n_ids = 0;
+        layer.active_hit_masks.clear();
+    }
+
+    static void decay_heat_locked(expert_cache_layer & layer, int64_t n_tokens) {
+        static constexpr int64_t HEAT_DECAY_PERIOD = 16;
+        static constexpr float   HEAT_DECAY_FACTOR = 0.75f;
+        layer.decay_tokens += n_tokens;
+        if (layer.decay_tokens < HEAT_DECAY_PERIOD) {
+            return;
+        }
+        int steps = (int) (layer.decay_tokens / HEAT_DECAY_PERIOD);
+        layer.decay_tokens %= HEAT_DECAY_PERIOD;
+        if (steps > 4) {
+            steps = 4;
+        }
+        float scale = 1.0f;
+        for (int s = 0; s < steps; ++s) {
+            scale *= HEAT_DECAY_FACTOR;
+        }
+        for (float & h : layer.expert_heat) {
+            h *= scale;
+        }
     }
 
     void observe_locked(expert_cache_layer & layer, int layer_id, const ggml_tensor * ids) {
         const int64_t first_token = layer.observed_tokens;
         const bool is_decode = ids->ne[1] == 1;
         layer.observed_tokens += ids->ne[1];
+        decay_heat_locked(layer, ids->ne[1]);
         layer.admissions.clear();
         layer.cold_admissions.clear();
 
         if (ids->ne[1] > 8) {
             std::vector<uint32_t> miss_freq((size_t) layer.n_expert, 0);
+            std::vector<uint32_t> chunk_freq((size_t) layer.n_expert, 0);
             for (int64_t t = 0; t < ids->ne[1]; ++t) {
                 const int64_t token = first_token + t;
                 for (int64_t i = 0; i < ids->ne[0]; ++i) {
@@ -2391,6 +2793,7 @@ private:
                     if (expert < 0 || expert >= layer.n_expert) {
                         continue;
                     }
+                    ++chunk_freq[(size_t) expert];
                     const int32_t slot_at_begin = layer.active_route_slots[(size_t) t * ids->ne[0] + i];
                     if (slot_at_begin >= 0) {
                         if ((size_t) slot_at_begin < layer.slot_stamp.size() &&
@@ -2403,6 +2806,14 @@ private:
                     layer.last_seen[(size_t) expert] = token;
                 }
             }
+            // Keep prefill heat below a single decode hit (<= 0.80f vs 1.0f) so decode misses
+            // can immediately replace prefill-only experts without waiting for decay.
+            for (int32_t e = 0; e < layer.n_expert; ++e) {
+                if (chunk_freq[(size_t) e] > 0) {
+                    layer.expert_heat[(size_t) e] = std::min<float>(
+                        6.0f, layer.expert_heat[(size_t) e] + std::min<float>((float) chunk_freq[(size_t) e], 4.0f) * 0.20f);
+                }
+            }
 
             size_t pp_depth = 0;
             {
@@ -2410,6 +2821,9 @@ private:
                 pp_depth = pp_queue.size();
             }
             const uint32_t free_slots = layer.next_free_slot < slots ? slots - layer.next_free_slot : 0;
+            if (prefill_stream_min > 0 && ids->ne[1] >= prefill_stream_min && free_slots == 0) {
+                return;
+            }
             const uint32_t min_freq = free_slots > 0 ? 1 : 2;
             const uint32_t budget = free_slots > 0 ?
                 free_slots :
@@ -2431,6 +2845,11 @@ private:
                         [&](const auto & a, const auto & b) {
                             if (a.first != b.first) {
                                 return a.first > b.first;
+                            }
+                            const float ha = layer.expert_heat[(size_t) a.second];
+                            const float hb = layer.expert_heat[(size_t) b.second];
+                            if (std::fabs(ha - hb) > 1e-4f) {
+                                return ha > hb;
                             }
                             return layer.last_seen[(size_t) a.second] > layer.last_seen[(size_t) b.second];
                         });
@@ -2454,6 +2873,7 @@ private:
                     continue;
                 }
 
+                layer.expert_heat[(size_t) expert] = std::min<float>(6.0f, layer.expert_heat[(size_t) expert] + 1.0f);
                 const int32_t slot_at_begin = layer.active_route_slots[(size_t) t * ids->ne[0] + i];
 
                 if (slot_at_begin >= 0) {
@@ -2493,6 +2913,9 @@ private:
         for (const int32_t expert : layer.admissions) {
             layer.admission_pending[(size_t) expert] = 0;
             if (layer.expert_to_slot[(size_t) expert] < 0) {
+                if (decode_profile && is_decode) {
+                    ++dprof_admits;
+                }
                 admit_expert_locked(layer, layer_id, expert, false, is_decode);
             }
         }
@@ -2502,6 +2925,9 @@ private:
                 continue;
             }
             if (layer.expert_to_slot[(size_t) expert] < 0) {
+                if (decode_profile && is_decode) {
+                    ++dprof_cold_admits;
+                }
                 admit_expert_locked(layer, layer_id, expert, true, is_decode);
             }
         }
@@ -2548,8 +2974,33 @@ private:
         if (layer.next_free_slot < slots) {
             slot = (int32_t) layer.next_free_slot++;
         } else {
-            slot = (int32_t) std::distance(layer.slot_stamp.begin(),
-                std::min_element(layer.slot_stamp.begin(), layer.slot_stamp.end()));
+            // Decayed-heat (LFU-decay) victim selection with LRU tiebreaker; avoid evicting in-flight uploads.
+            int32_t best_ready = -1;
+            float best_ready_heat = std::numeric_limits<float>::max();
+            uint64_t best_ready_stamp = std::numeric_limits<uint64_t>::max();
+            int32_t best_any = 0;
+            float best_any_heat = std::numeric_limits<float>::max();
+            uint64_t best_any_stamp = std::numeric_limits<uint64_t>::max();
+
+            for (uint32_t s = 0; s < slots; ++s) {
+                const int32_t e = layer.slot_to_expert[s];
+                const float h = (e >= 0 && (size_t) e < layer.expert_heat.size()) ? layer.expert_heat[(size_t) e] : 0.0f;
+                const uint64_t st = layer.slot_stamp[s];
+                if (h + 1e-4f < best_any_heat || (std::fabs(h - best_any_heat) <= 1e-4f && st < best_any_stamp)) {
+                    best_any = (int32_t) s;
+                    best_any_heat = h;
+                    best_any_stamp = st;
+                }
+                if (layer.slot_ready[s] != 0) {
+                    if (h + 1e-4f < best_ready_heat || (std::fabs(h - best_ready_heat) <= 1e-4f && st < best_ready_stamp)) {
+                        best_ready = (int32_t) s;
+                        best_ready_heat = h;
+                        best_ready_stamp = st;
+                    }
+                }
+            }
+
+            slot = best_ready >= 0 ? best_ready : best_any;
         }
 
         const int32_t old_expert = layer.slot_to_expert[(size_t) slot];
@@ -2597,28 +3048,28 @@ private:
         return s.ptr != nullptr;
     }
 
-    void release_staging(uint32_t index) {
-        GGML_ASSERT(index < staging.size() && staging[index]);
-        auto & s = *staging[index];
-        {
-            std::lock_guard<std::mutex> lock(s.mutex);
-            s.available = true;
+    bool acquire_staging(uint32_t & out_index) {
+        std::unique_lock<std::mutex> lock(staging_free_mutex);
+        staging_free_cv.wait(lock, [this]() { return !free_staging.empty() || staging_stop; });
+        if (staging_stop || free_staging.empty()) {
+            return false;
         }
-        s.cv.notify_one();
+        out_index = free_staging.front();
+        free_staging.pop_front();
+        return true;
     }
 
-    void worker_main_convert(uint32_t staging_index) {
-        GGML_ASSERT(staging_index < staging.size() && staging[staging_index]);
-        auto & s = *staging[staging_index];
+    void release_staging(uint32_t index) {
+        GGML_ASSERT(index < staging.size() && staging[index]);
+        {
+            std::lock_guard<std::mutex> lock(staging_free_mutex);
+            free_staging.push_back(index);
+        }
+        staging_free_cv.notify_one();
+    }
 
+    void worker_main_convert() {
         for (;;) {
-            // One pinned buffer belongs to each converter. It cannot be reused
-            // until the single uploader has finished the preceding H2D copy.
-            {
-                std::unique_lock<std::mutex> lock(s.mutex);
-                s.cv.wait(lock, [&s]() { return s.available; });
-            }
-
             expert_cache_request req;
             {
                 std::unique_lock<std::mutex> lock(queue_mutex);
@@ -2666,9 +3117,15 @@ private:
                 part_bytes = layer.part_bytes;
             }
 
+            uint32_t staging_index = 0;
+            if (!acquire_staging(staging_index)) {
+                break;
+            }
             if (!ensure_staging(staging_index, bundle_bytes)) {
+                release_staging(staging_index);
                 continue;
             }
+            auto & s = *staging[staging_index];
 
             uint8_t * dst = (uint8_t *) s.ptr;
             bool converted = true;
@@ -2683,14 +3140,10 @@ private:
                 dst += part_bytes[i];
             }
             if (!converted) {
+                release_staging(staging_index);
                 continue;
             }
 
-            {
-                std::lock_guard<std::mutex> lock(s.mutex);
-                GGML_ASSERT(s.available);
-                s.available = false;
-            }
             {
                 std::lock_guard<std::mutex> lock(converted_mutex);
                 converted_queue.push_back({ req, staging_index });
@@ -2700,19 +3153,55 @@ private:
     }
 
     void worker_main_upload() {
+        std::deque<expert_cache_converted_request> in_flight;
+
+        auto retire_oldest = [&]() {
+            if (in_flight.empty()) {
+                return;
+            }
+            const auto done = in_flight.front();
+            in_flight.pop_front();
+            auto & s = *staging[done.staging_index];
+            if (s.upload_done != nullptr) {
+                ggml_backend_event_synchronize(s.upload_done);
+            } else {
+                ggml_backend_synchronize(upload_backend);
+            }
+            {
+                std::lock_guard<std::mutex> lock(state_mutex);
+                auto lit = layers.find(done.req.layer);
+                if (lit != layers.end()) {
+                    auto & layer = *lit->second;
+                    if (done.req.slot >= 0 && (size_t) done.req.slot < layer.slot_generation.size() &&
+                        layer.slot_generation[(size_t) done.req.slot] == done.req.generation &&
+                        layer.slot_to_expert[(size_t) done.req.slot] == done.req.expert) {
+                        layer.slot_ready[(size_t) done.req.slot] = 1;
+                    }
+                }
+            }
+            release_staging(done.staging_index);
+        };
+
         for (;;) {
             expert_cache_converted_request job;
+            bool have_job = false;
             {
                 std::unique_lock<std::mutex> lock(converted_mutex);
-                converted_cv.wait(lock, [this]() { return converters_done || !converted_queue.empty(); });
-                if (converted_queue.empty()) {
-                    if (converters_done) {
-                        break;
-                    }
-                    continue;
+                if (in_flight.empty()) {
+                    converted_cv.wait(lock, [this]() { return converters_done || !converted_queue.empty(); });
                 }
-                job = converted_queue.front();
-                converted_queue.pop_front();
+                if (!converted_queue.empty() && in_flight.size() < std::min<size_t>(staging.size(), 2)) {
+                    job = converted_queue.front();
+                    converted_queue.pop_front();
+                    have_job = true;
+                } else if (converted_queue.empty() && converters_done && in_flight.empty()) {
+                    break;
+                }
+            }
+
+            if (!have_job) {
+                retire_oldest();
+                continue;
             }
 
             const auto & req = job.req;
@@ -2733,8 +3222,9 @@ private:
                         cache_parts = layer.cache_parts;
                         part_bytes = layer.part_bytes;
                         current = true;
-                        if (layer.reads_recorded) {
+                        if (layer.reads_recorded && layer.reads_waited_epoch != layer.reads_epoch) {
                             ggml_backend_event_wait(upload_backend, layer.reads_done);
+                            layer.reads_waited_epoch = layer.reads_epoch;
                         }
                     }
                 }
@@ -2753,28 +3243,1206 @@ private:
                         (const uint8_t *) s.ptr + staging_offset, slot_offset, bytes);
                 staging_offset += bytes;
             }
-            ggml_backend_synchronize(upload_backend);
-
-            {
-                std::lock_guard<std::mutex> lock(state_mutex);
-                auto lit = layers.find(req.layer);
-                if (lit != layers.end()) {
-                    auto & layer = *lit->second;
-                    if ((size_t) req.slot < layer.slot_generation.size() &&
-                        layer.slot_generation[(size_t) req.slot] == req.generation &&
-                        layer.slot_to_expert[(size_t) req.slot] == req.expert) {
-                        layer.slot_ready[(size_t) req.slot] = 1;
-                    }
-                }
+            if (s.upload_done != nullptr) {
+                ggml_backend_event_record(s.upload_done, upload_backend);
             }
+            in_flight.push_back(job);
+            if (s.upload_done == nullptr) {
+                retire_oldest();
+            }
+        }
 
-            release_staging(job.staging_index);
+        while (!in_flight.empty()) {
+            retire_oldest();
         }
     }
 
 
+    struct prefill_dispatch_job {
+        expert_cache_layer * layer = nullptr;
+        bool has_hits = false;
+        bool hits_f16 = false;
+        int64_t n_tokens = 0;
+        int64_t n_ids = 0;
+        int64_t hits_chunk_tokens = 256;
+        size_t input_row_bytes = 0;
+        size_t output_row_bytes = 0;
+        const int32_t * pinned_hit_slot_ids = nullptr;
+
+        std::vector<int32_t> miss_experts;
+        std::vector<int32_t> counts;
+        std::vector<size_t>  miss_row_start;
+        std::vector<size_t>  part_offsets;
+        size_t layer_slot_bytes = 0;
+        size_t x_total_bytes = 0;
+        size_t miss_out_byte_base = 0;
+        size_t idx_gate_up = SIZE_MAX;
+        size_t idx_gate = SIZE_MAX;
+        size_t idx_up = SIZE_MAX;
+        size_t idx_down = SIZE_MAX;
+        const int32_t * pinned_miss_tok_ids = nullptr;
+    };
+
+    struct prefill_ring_state {
+        static constexpr int VRAM_SLOTS  = 4;
+        static constexpr int HOST_SLOTS  = 8;
+        static constexpr int MAX_CHUNK_K = 128;
+
+        bool failed = false;
+        ggml_backend_t dma_backend = nullptr;
+
+        ggml_backend_buffer_t vram_buffer = nullptr;
+        void * vram_base = nullptr;
+        ggml_context * vram_ctx = nullptr;
+        ggml_tensor * vram_bytes_tensor = nullptr;
+        size_t slot_bytes = 0;
+        size_t alignment = 256;
+
+        ggml_backend_event_t vram_copied[VRAM_SLOTS] = {};
+        ggml_backend_event_t vram_used[VRAM_SLOTS]   = {};
+        bool vram_used_recorded[VRAM_SLOTS]          = {};
+
+        ggml_backend_buffer_t host_buffer = nullptr;
+        void * host_base = nullptr;
+        std::vector<uint8_t> host_fallback;
+        ggml_backend_event_t host_dma_done[HOST_SLOTS] = {};
+        bool host_dma_recorded[HOST_SLOTS]             = {};
+
+        ggml_backend_buffer_t x_vram_buffer = nullptr;
+        size_t x_vram_bytes = 0;
+        ggml_context * x_ctx = nullptr;
+        ggml_tensor * x_all = nullptr;
+
+        ggml_gallocr_t graph_alloc = nullptr;
+        ggml_context * graph_ctx = nullptr;
+        int64_t reserved_input_dim = 0;
+        int64_t reserved_ffn_dim = 0;
+        int64_t reserved_output_dim = 0;
+        ggml_type reserved_gate_type = GGML_TYPE_COUNT;
+        ggml_type reserved_down_type = GGML_TYPE_COUNT;
+        bool reserved_has_gate_up = false;
+
+        ggml_gallocr_t hits_graph_alloc = nullptr;
+        ggml_context * hits_graph_ctx = nullptr;
+        int64_t hits_reserved_input_dim = 0;
+        int64_t hits_reserved_ffn_dim = 0;
+        int64_t hits_reserved_output_dim = 0;
+        int64_t hits_reserved_n_ids = 0;
+        int64_t hits_reserved_chunk_tokens = 0;
+        ggml_type hits_reserved_gate_type = GGML_TYPE_COUNT;
+        ggml_type hits_reserved_down_type = GGML_TYPE_COUNT;
+        bool hits_reserved_has_gate_up = false;
+        bool hits_reserved_f16 = false;
+
+        std::thread dispatch_thread;
+        std::mutex dispatch_mutex;
+        std::condition_variable dispatch_cv;
+        std::condition_variable dispatch_done_cv;
+        bool dispatch_stop = false;
+        bool dispatch_busy = false;
+        prefill_dispatch_job dispatch_job;
+
+        std::vector<std::thread> unpack_threads;
+        std::mutex unpack_mutex;
+        std::condition_variable unpack_cv;
+        std::condition_variable unpack_done_cv;
+        bool unpack_stop = false;
+        uint64_t unpack_epoch = 0;
+        size_t unpack_total = 0;
+        size_t unpack_next = 0;
+        size_t unpack_limit = 0;
+        int unpack_active_workers = 0;
+        bool unpack_failed = false;
+        int64_t host_slot_ready[HOST_SLOTS] = {};
+
+        const std::vector<const ggml_tensor *> * job_parts = nullptr;
+        const std::vector<size_t> * job_part_bytes = nullptr;
+        const std::vector<size_t> * job_part_offsets = nullptr;
+        const std::vector<int32_t> * job_miss_experts = nullptr;
+    };
+
+    static int64_t prefill_hits_chunk_tokens(int64_t n_ids, bool hits_f16) {
+        const int64_t k = std::max<int64_t>(1, n_ids);
+        const int64_t cap = hits_f16 ? 1024 : 512;
+        int64_t c = (hits_f16 ? 10240 : 5120) / k;
+        c = (c / 16) * 16;
+        return std::max<int64_t>(16, std::min<int64_t>(cap, c));
+    }
+
+    void wait_prefill_dispatch() {
+        auto & r = prefill_ring;
+        if (!r.dispatch_thread.joinable()) {
+            return;
+        }
+        std::unique_lock<std::mutex> lock(r.dispatch_mutex);
+        r.dispatch_done_cv.wait(lock, [&]() { return !r.dispatch_busy; });
+    }
+
+    void shutdown_prefill_ring() {
+        auto & r = prefill_ring;
+        if (r.dispatch_thread.joinable()) {
+            {
+                std::lock_guard<std::mutex> lock(r.dispatch_mutex);
+                r.dispatch_stop = true;
+            }
+            r.dispatch_cv.notify_all();
+            r.dispatch_thread.join();
+        }
+        if (!r.unpack_threads.empty()) {
+            {
+                std::lock_guard<std::mutex> lock(r.unpack_mutex);
+                r.unpack_stop = true;
+            }
+            r.unpack_cv.notify_all();
+            for (auto & t : r.unpack_threads) {
+                if (t.joinable()) {
+                    t.join();
+                }
+            }
+            r.unpack_threads.clear();
+        }
+        if (r.dma_backend != nullptr) {
+            ggml_backend_synchronize(r.dma_backend);
+        }
+        if (compute_backend != nullptr) {
+            ggml_backend_synchronize(compute_backend);
+        }
+        for (int i = 0; i < prefill_ring_state::VRAM_SLOTS; ++i) {
+            if (r.vram_copied[i] != nullptr) {
+                ggml_backend_event_free(r.vram_copied[i]);
+                r.vram_copied[i] = nullptr;
+            }
+            if (r.vram_used[i] != nullptr) {
+                ggml_backend_event_free(r.vram_used[i]);
+                r.vram_used[i] = nullptr;
+            }
+            r.vram_used_recorded[i] = false;
+        }
+        for (int i = 0; i < prefill_ring_state::HOST_SLOTS; ++i) {
+            if (r.host_dma_done[i] != nullptr) {
+                ggml_backend_event_free(r.host_dma_done[i]);
+                r.host_dma_done[i] = nullptr;
+            }
+            r.host_dma_recorded[i] = false;
+        }
+        if (r.hits_graph_alloc != nullptr) {
+            ggml_gallocr_free(r.hits_graph_alloc);
+            r.hits_graph_alloc = nullptr;
+        }
+        if (r.hits_graph_ctx != nullptr) {
+            ggml_free(r.hits_graph_ctx);
+            r.hits_graph_ctx = nullptr;
+        }
+        if (r.graph_alloc != nullptr) {
+            ggml_gallocr_free(r.graph_alloc);
+            r.graph_alloc = nullptr;
+        }
+        if (r.graph_ctx != nullptr) {
+            ggml_free(r.graph_ctx);
+            r.graph_ctx = nullptr;
+        }
+        if (r.x_ctx != nullptr) {
+            ggml_free(r.x_ctx);
+            r.x_ctx = nullptr;
+            r.x_all = nullptr;
+        }
+        if (r.x_vram_buffer != nullptr) {
+            ggml_backend_buffer_free(r.x_vram_buffer);
+            r.x_vram_buffer = nullptr;
+            r.x_vram_bytes = 0;
+        }
+        if (r.vram_ctx != nullptr) {
+            ggml_free(r.vram_ctx);
+            r.vram_ctx = nullptr;
+            r.vram_bytes_tensor = nullptr;
+        }
+        if (r.vram_buffer != nullptr) {
+            ggml_backend_buffer_free(r.vram_buffer);
+            r.vram_buffer = nullptr;
+            r.vram_base = nullptr;
+        }
+        if (r.host_buffer != nullptr) {
+            ggml_backend_buffer_free(r.host_buffer);
+            r.host_buffer = nullptr;
+            r.host_base = nullptr;
+        }
+        r.host_fallback.clear();
+        r.slot_bytes = 0;
+        if (r.dma_backend != nullptr) {
+            ggml_backend_free(r.dma_backend);
+            r.dma_backend = nullptr;
+        }
+    }
+
+    size_t compute_layer_slot_layout(const expert_cache_layer & layer, size_t alignment, std::vector<size_t> & offsets) const {
+        offsets.resize(layer.part_bytes.size());
+        size_t total = 0;
+        for (size_t i = 0; i < layer.part_bytes.size(); ++i) {
+            total = GGML_PAD(total, alignment);
+            offsets[i] = total;
+            total += GGML_PAD(layer.part_bytes[i], alignment);
+        }
+        return total;
+    }
+
+    void prefill_unpack_worker_main() {
+        auto & r = prefill_ring;
+        uint64_t seen_epoch = 0;
+        for (;;) {
+            size_t idx = 0;
+            {
+                std::unique_lock<std::mutex> lock(r.unpack_mutex);
+                r.unpack_cv.wait(lock, [&]() {
+                    return r.unpack_stop ||
+                           (r.unpack_epoch > seen_epoch && r.unpack_next < r.unpack_total &&
+                            r.unpack_next < r.unpack_limit && !r.unpack_failed);
+                });
+                if (r.unpack_stop) {
+                    return;
+                }
+                if (r.unpack_next >= r.unpack_total || r.unpack_failed) {
+                    seen_epoch = r.unpack_epoch;
+                    continue;
+                }
+                idx = r.unpack_next++;
+                ++r.unpack_active_workers;
+            }
+
+            const int hs = (int) (idx % prefill_ring_state::HOST_SLOTS);
+            const int32_t expert = (*r.job_miss_experts)[idx];
+            uint8_t * dst_slot = (uint8_t *) r.host_base + (size_t) hs * r.slot_bytes;
+            bool ok = true;
+            for (size_t p = 0; p < r.job_parts->size(); ++p) {
+                const ggml_tensor * part_tensor = (*r.job_parts)[p];
+                const size_t bytes = (*r.job_part_bytes)[p];
+                uint8_t * dst = dst_slot + (*r.job_part_offsets)[p];
+                const bool part_ok = (nvme_store != nullptr && nvme_store->has_tensor(part_tensor))
+                    ? nvme_store->copy_expert_to_staging(part_tensor, expert, dst, bytes)
+                    : copy_native_expert(part_tensor, expert, dst, bytes);
+                if (!part_ok) {
+                    ok = false;
+                    break;
+                }
+            }
+
+            {
+                std::lock_guard<std::mutex> lock(r.unpack_mutex);
+                if (!ok) {
+                    r.unpack_failed = true;
+                } else {
+                    r.host_slot_ready[hs] = (int64_t) idx;
+                }
+                --r.unpack_active_workers;
+                if (r.unpack_next >= r.unpack_total || r.unpack_failed) {
+                    seen_epoch = r.unpack_epoch;
+                }
+            }
+            r.unpack_done_cv.notify_all();
+        }
+    }
+
+    ggml_cgraph * build_prefill_hits_graph(
+            const expert_cache_layer & layer,
+            ggml_context * ctx,
+            int64_t n_ids,
+            int64_t n_chunk_tokens,
+            bool cast_f16,
+            ggml_tensor * & out_input,
+            ggml_tensor * & out_ids,
+            ggml_tensor * & out_result) {
+        ggml_reset(ctx);
+        out_ids   = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_ids, n_chunk_tokens);
+        out_input = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, layer.input_dim, 1, n_chunk_tokens);
+
+        ggml_tensor * act = nullptr;
+        if (layer.cache_gate_up != nullptr) {
+            ggml_tensor * gate_up = ggml_mul_mat_id(ctx, layer.cache_gate_up, out_input, out_ids);
+            memcpy(gate_up->op_params, layer.gate_up_params.data(), GGML_MAX_OP_PARAMS);
+            const int64_t n_ff = gate_up->ne[0] / 2;
+            ggml_tensor * gate = ggml_view_3d(ctx, gate_up, n_ff, gate_up->ne[1], gate_up->ne[2],
+                    gate_up->nb[1], gate_up->nb[2], 0);
+            ggml_tensor * up   = ggml_view_3d(ctx, gate_up, n_ff, gate_up->ne[1], gate_up->ne[2],
+                    gate_up->nb[1], gate_up->nb[2], n_ff * gate_up->nb[0]);
+            act = ggml_glu_split(ctx, gate, up, layer.glu_op);
+        } else {
+            ggml_tensor * gate = ggml_mul_mat_id(ctx, layer.cache_gate, out_input, out_ids);
+            ggml_tensor * up   = ggml_mul_mat_id(ctx, layer.cache_up,   out_input, out_ids);
+            memcpy(gate->op_params, layer.gate_params.data(), GGML_MAX_OP_PARAMS);
+            memcpy(up->op_params,   layer.up_params.data(),   GGML_MAX_OP_PARAMS);
+            act = ggml_glu_split(ctx, gate, up, layer.glu_op);
+        }
+        memcpy(act->op_params, layer.glu_params.data(), GGML_MAX_OP_PARAMS);
+
+        ggml_tensor * down_out = ggml_mul_mat_id(ctx, layer.cache_down, act, out_ids);
+        memcpy(down_out->op_params, layer.down_params.data(), GGML_MAX_OP_PARAMS);
+        out_result = cast_f16 ? ggml_cast(ctx, down_out, GGML_TYPE_F16) : down_out;
+
+        ggml_cgraph * graph = ggml_new_graph_custom(ctx, 16, false);
+        ggml_build_forward_expand(graph, out_result);
+        return graph;
+    }
+
+    ggml_cgraph * build_prefill_expert_graph(
+            const expert_cache_layer & layer,
+            ggml_context * ctx,
+            ggml_tensor * x_all,
+            int64_t k_tokens,
+            void * w_gate_up_data, ggml_backend_buffer_t w_gate_up_buf,
+            void * w_gate_data,    ggml_backend_buffer_t w_gate_buf,
+            void * w_up_data,      ggml_backend_buffer_t w_up_buf,
+            void * w_down_data,    ggml_backend_buffer_t w_down_buf,
+            ggml_tensor * & out_tok_ids,
+            ggml_tensor * & out_result) {
+        ggml_reset(ctx);
+        out_tok_ids = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, k_tokens);
+        ggml_tensor * x = ggml_get_rows(ctx, x_all, out_tok_ids);
+
+        ggml_tensor * act = nullptr;
+        if (layer.gate_up != nullptr) {
+            ggml_tensor * w_gu = ggml_new_tensor_2d(ctx, layer.gate_up->type, layer.gate_up->ne[0], layer.gate_up->ne[1]);
+            w_gu->data   = w_gate_up_data;
+            w_gu->buffer = w_gate_up_buf;
+            ggml_tensor * gate_up = ggml_mul_mat(ctx, w_gu, x);
+            memcpy(gate_up->op_params, layer.gate_up_params.data(), GGML_MAX_OP_PARAMS);
+            const int64_t n_ff = gate_up->ne[0] / 2;
+            ggml_tensor * gate = ggml_view_2d(ctx, gate_up, n_ff, k_tokens, gate_up->nb[1], 0);
+            ggml_tensor * up   = ggml_view_2d(ctx, gate_up, n_ff, k_tokens, gate_up->nb[1], n_ff * gate_up->nb[0]);
+            act = ggml_glu_split(ctx, gate, up, layer.glu_op);
+        } else {
+            ggml_tensor * w_g = ggml_new_tensor_2d(ctx, layer.gate->type, layer.gate->ne[0], layer.gate->ne[1]);
+            w_g->data   = w_gate_data;
+            w_g->buffer = w_gate_buf;
+            ggml_tensor * w_u = ggml_new_tensor_2d(ctx, layer.up->type, layer.up->ne[0], layer.up->ne[1]);
+            w_u->data   = w_up_data;
+            w_u->buffer = w_up_buf;
+            ggml_tensor * gate = ggml_mul_mat(ctx, w_g, x);
+            ggml_tensor * up   = ggml_mul_mat(ctx, w_u, x);
+            memcpy(gate->op_params, layer.gate_params.data(), GGML_MAX_OP_PARAMS);
+            memcpy(up->op_params,   layer.up_params.data(),   GGML_MAX_OP_PARAMS);
+            act = ggml_glu_split(ctx, gate, up, layer.glu_op);
+        }
+        memcpy(act->op_params, layer.glu_params.data(), GGML_MAX_OP_PARAMS);
+
+        ggml_tensor * w_d = ggml_new_tensor_2d(ctx, layer.down->type, layer.down->ne[0], layer.down->ne[1]);
+        w_d->data   = w_down_data;
+        w_d->buffer = w_down_buf;
+        out_result = ggml_mul_mat(ctx, w_d, act);
+        memcpy(out_result->op_params, layer.down_params.data(), GGML_MAX_OP_PARAMS);
+
+        ggml_cgraph * graph = ggml_new_graph_custom(ctx, 16, false);
+        ggml_build_forward_expand(graph, out_result);
+        return graph;
+    }
+
+    bool run_prefill_expert_locked(
+            const expert_cache_layer & layer,
+            const int32_t * pinned_tok_ids,
+            int64_t n_toks,
+            size_t out_byte_base,
+            size_t out_row_offset,
+            size_t output_row_bytes,
+            void * w_gate_up_data, ggml_backend_buffer_t w_gate_up_buf,
+            void * w_gate_data,    ggml_backend_buffer_t w_gate_buf,
+            void * w_up_data,      ggml_backend_buffer_t w_up_buf,
+            void * w_down_data,    ggml_backend_buffer_t w_down_buf) {
+        auto & r = prefill_ring;
+        for (int64_t off = 0; off < n_toks; off += prefill_ring_state::MAX_CHUNK_K) {
+            const int64_t k = std::min<int64_t>(prefill_ring_state::MAX_CHUNK_K, n_toks - off);
+            ggml_tensor * tok_ids = nullptr;
+            ggml_tensor * out_res = nullptr;
+            ggml_cgraph * graph = build_prefill_expert_graph(
+                    layer, r.graph_ctx, r.x_all, k,
+                    w_gate_up_data, w_gate_up_buf,
+                    w_gate_data,    w_gate_buf,
+                    w_up_data,      w_up_buf,
+                    w_down_data,    w_down_buf,
+                    tok_ids, out_res);
+            if (!ggml_gallocr_alloc_graph(r.graph_alloc, graph)) {
+                return false;
+            }
+
+            const size_t ids_bytes = (size_t) k * sizeof(int32_t);
+            void * saved_ids_data = tok_ids->data;
+            void * m_host = nullptr;
+            void * m_dev  = nullptr;
+            if (ids_bytes <= MAPPED_INLINE_MAX && alloc_mapped_ring(ids_bytes, m_host, m_dev)) {
+                memcpy(m_host, pinned_tok_ids + off, ids_bytes);
+                tok_ids->data = m_dev;
+            } else {
+                ggml_backend_tensor_set_async(compute_backend, tok_ids, pinned_tok_ids + off, 0, ids_bytes);
+            }
+
+            const enum ggml_status status = ggml_backend_graph_compute_async(compute_backend, graph);
+            tok_ids->data = saved_ids_data;
+            if (status != GGML_STATUS_SUCCESS) {
+                return false;
+            }
+
+            const size_t row_off = out_row_offset + (size_t) off;
+            ggml_backend_tensor_get_async(compute_backend, out_res,
+                    (uint8_t *) output_ptr + out_byte_base + row_off * output_row_bytes, 0, (size_t) k * output_row_bytes);
+        }
+        return true;
+    }
+
+    void prefill_dispatch_worker_main() {
+        auto & r = prefill_ring;
+        for (;;) {
+            {
+                std::unique_lock<std::mutex> lock(r.dispatch_mutex);
+                r.dispatch_cv.wait(lock, [&]() { return r.dispatch_stop || r.dispatch_busy; });
+                if (r.dispatch_stop && !r.dispatch_busy) {
+                    return;
+                }
+            }
+
+            const auto t_gpu0 = prefill_profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+            auto & job = r.dispatch_job;
+            auto & layer = *job.layer;
+            const size_t n_misses = job.miss_experts.size();
+
+            if (n_misses > 0) {
+                for (int hs = 0; hs < prefill_ring_state::HOST_SLOTS; ++hs) {
+                    if (r.host_dma_recorded[hs]) {
+                        ggml_backend_event_synchronize(r.host_dma_done[hs]);
+                        r.host_dma_recorded[hs] = false;
+                    }
+                    r.host_slot_ready[hs] = -1;
+                }
+                {
+                    std::lock_guard<std::mutex> lock(r.unpack_mutex);
+                    r.job_parts        = &layer.parts;
+                    r.job_part_bytes   = &layer.part_bytes;
+                    r.job_part_offsets = &job.part_offsets;
+                    r.job_miss_experts = &job.miss_experts;
+                    r.unpack_total     = n_misses;
+                    r.unpack_next      = 0;
+                    r.unpack_limit     = std::min<size_t>(n_misses, prefill_ring_state::HOST_SLOTS);
+                    r.unpack_failed    = false;
+                    ++r.unpack_epoch;
+                }
+                r.unpack_cv.notify_all();
+            }
+
+            bool ok = true;
+
+            if (job.has_hits) {
+                for (int64_t tok_off = 0; ok && tok_off < job.n_tokens; tok_off += job.hits_chunk_tokens) {
+                    const int64_t chunk = std::min<int64_t>(job.hits_chunk_tokens, job.n_tokens - tok_off);
+                    ggml_tensor * hits_x   = nullptr;
+                    ggml_tensor * hits_ids = nullptr;
+                    ggml_tensor * hits_out = nullptr;
+                    ggml_cgraph * graph = build_prefill_hits_graph(
+                            layer, r.hits_graph_ctx, job.n_ids, chunk, job.hits_f16, hits_x, hits_ids, hits_out);
+                    if (!ggml_gallocr_alloc_graph(r.hits_graph_alloc, graph)) {
+                        ok = false;
+                        break;
+                    }
+                    ggml_backend_tensor_set_async(compute_backend, hits_x,
+                            (const uint8_t *) input_ptr + (size_t) tok_off * job.input_row_bytes,
+                            0, (size_t) chunk * job.input_row_bytes);
+                    const size_t ids_off = (size_t) tok_off * (size_t) job.n_ids;
+                    const size_t ids_bytes = (size_t) chunk * (size_t) job.n_ids * sizeof(int32_t);
+                    void * saved_ids_data = hits_ids->data;
+                    void * m_host = nullptr;
+                    void * m_dev  = nullptr;
+                    if (ids_bytes <= MAPPED_INLINE_MAX && alloc_mapped_ring(ids_bytes, m_host, m_dev)) {
+                        memcpy(m_host, job.pinned_hit_slot_ids + ids_off, ids_bytes);
+                        hits_ids->data = m_dev;
+                    } else {
+                        ggml_backend_tensor_set_async(compute_backend, hits_ids,
+                                job.pinned_hit_slot_ids + ids_off, 0, ids_bytes);
+                    }
+                    const enum ggml_status status = ggml_backend_graph_compute_async(compute_backend, graph);
+                    hits_ids->data = saved_ids_data;
+                    if (status != GGML_STATUS_SUCCESS) {
+                        ok = false;
+                        break;
+                    }
+                    const size_t hit_row_bytes = job.hits_f16 ? (size_t) layer.output_dim * sizeof(uint16_t) : job.output_row_bytes;
+                    ggml_backend_tensor_get_async(compute_backend, hits_out,
+                            (uint8_t *) output_ptr + ids_off * hit_row_bytes,
+                            0, (size_t) chunk * (size_t) job.n_ids * hit_row_bytes);
+                }
+                if (ok) {
+                    std::lock_guard<std::mutex> lock(state_mutex);
+                    if (layer.reads_done == nullptr) {
+                        layer.reads_done = ggml_backend_event_new(ggml_backend_get_device(compute_backend));
+                    }
+                    if (layer.reads_done != nullptr) {
+                        ggml_backend_event_record(layer.reads_done, compute_backend);
+                        layer.reads_recorded = true;
+                        ++layer.reads_epoch;
+                    }
+                }
+            }
+
+            if (ok && n_misses > 0) {
+                ggml_backend_tensor_set_async(compute_backend, r.x_all, input_ptr, 0, job.x_total_bytes);
+
+                for (size_t m = 0; ok && m < n_misses; ++m) {
+                    const int hs = (int) (m % prefill_ring_state::HOST_SLOTS);
+                    const int vs = (int) (m % prefill_ring_state::VRAM_SLOTS);
+                    {
+                        std::unique_lock<std::mutex> lock(r.unpack_mutex);
+                        r.unpack_done_cv.wait(lock, [&]() {
+                            return r.host_slot_ready[hs] == (int64_t) m || r.unpack_failed;
+                        });
+                        if (r.unpack_failed) {
+                            ok = false;
+                            break;
+                        }
+                    }
+
+                    if (r.vram_used_recorded[vs]) {
+                        ggml_backend_event_wait(r.dma_backend, r.vram_used[vs]);
+                    }
+                    const uint8_t * host_slot_ptr = (const uint8_t *) r.host_base + (size_t) hs * r.slot_bytes;
+                    const size_t vram_slot_off = (size_t) vs * r.slot_bytes;
+                    ggml_backend_tensor_set_async(r.dma_backend, r.vram_bytes_tensor, host_slot_ptr, vram_slot_off, job.layer_slot_bytes);
+                    ggml_backend_event_record(r.vram_copied[vs], r.dma_backend);
+                    ggml_backend_event_record(r.host_dma_done[hs], r.dma_backend);
+                    r.host_dma_recorded[hs] = true;
+
+                    ggml_backend_event_wait(compute_backend, r.vram_copied[vs]);
+
+                    uint8_t * vram_slot_base = (uint8_t *) r.vram_base + vram_slot_off;
+                    void * w_gu = job.idx_gate_up != SIZE_MAX ? vram_slot_base + job.part_offsets[job.idx_gate_up] : nullptr;
+                    void * w_g  = job.idx_gate    != SIZE_MAX ? vram_slot_base + job.part_offsets[job.idx_gate]    : nullptr;
+                    void * w_u  = job.idx_up      != SIZE_MAX ? vram_slot_base + job.part_offsets[job.idx_up]      : nullptr;
+                    void * w_d  = vram_slot_base + job.part_offsets[job.idx_down];
+
+                    const int32_t e = job.miss_experts[m];
+                    const size_t row_off = job.miss_row_start[(size_t) e];
+                    if (!run_prefill_expert_locked(
+                            layer, job.pinned_miss_tok_ids + row_off, job.counts[(size_t) e],
+                            job.miss_out_byte_base, row_off, job.output_row_bytes,
+                            w_gu, r.vram_buffer,
+                            w_g,  r.vram_buffer,
+                            w_u,  r.vram_buffer,
+                            w_d,  r.vram_buffer)) {
+                        ok = false;
+                        break;
+                    }
+                    ggml_backend_event_record(r.vram_used[vs], compute_backend);
+                    r.vram_used_recorded[vs] = true;
+
+                    if (m + 1 >= (size_t) prefill_ring_state::VRAM_SLOTS) {
+                        const size_t retire_m = m + 1 - (size_t) prefill_ring_state::VRAM_SLOTS;
+                        const int retire_hs = (int) (retire_m % prefill_ring_state::HOST_SLOTS);
+                        if (r.host_dma_recorded[retire_hs]) {
+                            ggml_backend_event_synchronize(r.host_dma_done[retire_hs]);
+                            r.host_dma_recorded[retire_hs] = false;
+                        }
+                        {
+                            std::lock_guard<std::mutex> lock(r.unpack_mutex);
+                            r.unpack_limit = std::min<size_t>(n_misses, retire_m + 1 + prefill_ring_state::HOST_SLOTS);
+                        }
+                        r.unpack_cv.notify_all();
+                    }
+                }
+            }
+
+            if (n_misses > 0) {
+                std::unique_lock<std::mutex> lock(r.unpack_mutex);
+                if (!ok) {
+                    r.unpack_failed = true;
+                    r.unpack_cv.notify_all();
+                }
+                r.unpack_done_cv.wait(lock, [&]() {
+                    return r.unpack_active_workers == 0 && (r.unpack_next >= r.unpack_total || r.unpack_failed);
+                });
+                r.job_parts        = nullptr;
+                r.job_part_bytes   = nullptr;
+                r.job_part_offsets = nullptr;
+                r.job_miss_experts = nullptr;
+            }
+
+            ggml_backend_synchronize(compute_backend);
+            if (prefill_profile) {
+                const auto t_gpu1 = std::chrono::steady_clock::now();
+                prof_gpu_us += (uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(t_gpu1 - t_gpu0).count();
+            }
+
+            {
+                std::lock_guard<std::mutex> lock(r.dispatch_mutex);
+                r.dispatch_busy = false;
+            }
+            r.dispatch_done_cv.notify_all();
+        }
+    }
+
+    bool ensure_prefill_ring_locked(const expert_cache_layer & layer, int64_t n_tokens, bool need_miss_ring) {
+        auto & r = prefill_ring;
+        if (r.failed) {
+            return false;
+        }
+        ggml_backend_dev_t dev = ggml_backend_get_device(compute_backend);
+        if (dev == nullptr) {
+            r.failed = true;
+            return false;
+        }
+        ggml_backend_dev_props props;
+        ggml_backend_dev_get_props(dev, &props);
+        if (!props.caps.events) {
+            r.failed = true;
+            return false;
+        }
+        r.alignment = std::max<size_t>(256, ggml_backend_buft_get_alignment(device_buft));
+
+        if (need_miss_ring) {
+            if (r.dma_backend == nullptr) {
+                r.dma_backend = ggml_backend_dev_init(dev, nullptr);
+                if (r.dma_backend == nullptr) {
+                    r.failed = true;
+                    return false;
+                }
+                for (int i = 0; i < prefill_ring_state::VRAM_SLOTS; ++i) {
+                    r.vram_copied[i] = ggml_backend_event_new(dev);
+                    r.vram_used[i]   = ggml_backend_event_new(dev);
+                    if (r.vram_copied[i] == nullptr || r.vram_used[i] == nullptr) {
+                        r.failed = true;
+                        return false;
+                    }
+                }
+                for (int i = 0; i < prefill_ring_state::HOST_SLOTS; ++i) {
+                    r.host_dma_done[i] = ggml_backend_event_new(dev);
+                    if (r.host_dma_done[i] == nullptr) {
+                        r.failed = true;
+                        return false;
+                    }
+                }
+            }
+
+            std::vector<size_t> tmp_offsets;
+            size_t max_slot = compute_layer_slot_layout(layer, r.alignment, tmp_offsets);
+            for (const auto & kv : layers) {
+                if (kv.second && !kv.second->part_bytes.empty()) {
+                    max_slot = std::max(max_slot, compute_layer_slot_layout(*kv.second, r.alignment, tmp_offsets));
+                }
+            }
+            max_slot = GGML_PAD(max_slot, r.alignment);
+            if (max_slot == 0) {
+                return false;
+            }
+
+            if (r.vram_buffer == nullptr || r.slot_bytes < max_slot) {
+                ggml_backend_synchronize(r.dma_backend);
+                ggml_backend_synchronize(compute_backend);
+                for (int i = 0; i < prefill_ring_state::VRAM_SLOTS; ++i) {
+                    r.vram_used_recorded[i] = false;
+                }
+                for (int i = 0; i < prefill_ring_state::HOST_SLOTS; ++i) {
+                    r.host_dma_recorded[i] = false;
+                }
+                if (r.vram_ctx != nullptr) {
+                    ggml_free(r.vram_ctx);
+                    r.vram_ctx = nullptr;
+                    r.vram_bytes_tensor = nullptr;
+                }
+                if (r.vram_buffer != nullptr) {
+                    ggml_backend_buffer_free(r.vram_buffer);
+                    r.vram_buffer = nullptr;
+                    r.vram_base = nullptr;
+                }
+                if (r.host_buffer != nullptr) {
+                    ggml_backend_buffer_free(r.host_buffer);
+                    r.host_buffer = nullptr;
+                    r.host_base = nullptr;
+                }
+                r.host_fallback.clear();
+
+                const size_t total_vram = max_slot * (size_t) prefill_ring_state::VRAM_SLOTS;
+                r.vram_buffer = ggml_backend_buft_alloc_buffer(device_buft, total_vram);
+                if (r.vram_buffer == nullptr) {
+                    fprintf(stderr, "expert_cache: failed to allocate %.1f MiB prefill ring in VRAM; falling back to CPU prefill\n",
+                            (double) total_vram / (1024.0 * 1024.0));
+                    r.failed = true;
+                    return false;
+                }
+                ggml_backend_buffer_set_usage(r.vram_buffer, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+                r.vram_base = ggml_backend_buffer_get_base(r.vram_buffer);
+                r.vram_ctx = ggml_init({ 2 * ggml_tensor_overhead() + 512, nullptr, true });
+                if (r.vram_ctx == nullptr) {
+                    r.failed = true;
+                    return false;
+                }
+                r.vram_bytes_tensor = ggml_new_tensor_1d(r.vram_ctx, GGML_TYPE_I8, (int64_t) total_vram);
+                if (ggml_backend_tensor_alloc(r.vram_buffer, r.vram_bytes_tensor, r.vram_base) != GGML_STATUS_SUCCESS) {
+                    r.failed = true;
+                    return false;
+                }
+
+                const size_t total_host = max_slot * (size_t) prefill_ring_state::HOST_SLOTS;
+                if (host_buft != nullptr) {
+                    r.host_buffer = ggml_backend_buft_alloc_buffer(host_buft, total_host);
+                    if (r.host_buffer != nullptr) {
+                        r.host_base = ggml_backend_buffer_get_base(r.host_buffer);
+                    }
+                }
+                if (r.host_base == nullptr) {
+                    r.host_fallback.resize(total_host);
+                    r.host_base = r.host_fallback.data();
+                }
+                r.slot_bytes = max_slot;
+            }
+
+            if (r.x_ctx == nullptr) {
+                r.x_ctx = ggml_init({ 2 * ggml_tensor_overhead() + 512, nullptr, true });
+                if (r.x_ctx == nullptr) {
+                    r.failed = true;
+                    return false;
+                }
+            }
+            ggml_reset(r.x_ctx);
+            r.x_all = ggml_new_tensor_2d(r.x_ctx, GGML_TYPE_F32, layer.input_dim, n_tokens);
+            const size_t need_x_bytes = GGML_PAD(ggml_backend_buft_get_alloc_size(device_buft, r.x_all), r.alignment);
+            if (r.x_vram_buffer == nullptr || r.x_vram_bytes < need_x_bytes) {
+                ggml_backend_synchronize(compute_backend);
+                if (r.x_vram_buffer != nullptr) {
+                    ggml_backend_buffer_free(r.x_vram_buffer);
+                    r.x_vram_buffer = nullptr;
+                    r.x_vram_bytes = 0;
+                }
+                r.x_vram_buffer = ggml_backend_buft_alloc_buffer(device_buft, need_x_bytes);
+                if (r.x_vram_buffer == nullptr) {
+                    r.failed = true;
+                    return false;
+                }
+                r.x_vram_bytes = need_x_bytes;
+            }
+            if (ggml_backend_tensor_alloc(r.x_vram_buffer, r.x_all, ggml_backend_buffer_get_base(r.x_vram_buffer)) != GGML_STATUS_SUCCESS) {
+                r.failed = true;
+                return false;
+            }
+
+            if (r.unpack_threads.empty()) {
+                const uint32_t n_workers = std::min<uint32_t>(std::max<uint32_t>(this->convert_workers, 1), 2);
+                r.unpack_threads.reserve(n_workers);
+                for (uint32_t i = 0; i < n_workers; ++i) {
+                    r.unpack_threads.emplace_back([this]() { prefill_unpack_worker_main(); });
+                }
+            }
+        }
+
+        if (!r.dispatch_thread.joinable()) {
+            r.dispatch_thread = std::thread([this]() { prefill_dispatch_worker_main(); });
+        }
+
+        return true;
+    }
+
+    bool ensure_prefill_hits_graph_locked(const expert_cache_layer & layer, int64_t n_ids, int64_t max_chunk_tokens, bool cast_f16) {
+        auto & r = prefill_ring;
+        const bool has_gu = layer.cache_gate_up != nullptr;
+        const ggml_type gtype = has_gu ? layer.cache_gate_up->type : layer.cache_gate->type;
+        const ggml_type dtype = layer.cache_down->type;
+        if (r.hits_graph_alloc != nullptr && r.hits_graph_ctx != nullptr &&
+            r.hits_reserved_input_dim >= layer.input_dim &&
+            r.hits_reserved_ffn_dim >= layer.ffn_dim &&
+            r.hits_reserved_output_dim >= layer.output_dim &&
+            r.hits_reserved_n_ids >= n_ids &&
+            r.hits_reserved_chunk_tokens >= max_chunk_tokens &&
+            r.hits_reserved_has_gate_up == has_gu &&
+            r.hits_reserved_gate_type == gtype &&
+            r.hits_reserved_down_type == dtype &&
+            r.hits_reserved_f16 == cast_f16) {
+            return true;
+        }
+        if (r.hits_graph_ctx == nullptr) {
+            r.hits_graph_ctx = ggml_init({ 24 * ggml_tensor_overhead() + ggml_graph_overhead_custom(16, false) + 2048, nullptr, true });
+            if (r.hits_graph_ctx == nullptr) {
+                return false;
+            }
+        }
+        if (r.hits_graph_alloc == nullptr) {
+            r.hits_graph_alloc = ggml_gallocr_new(device_buft);
+            if (r.hits_graph_alloc == nullptr) {
+                return false;
+            }
+        }
+        ggml_backend_synchronize(compute_backend);
+        ggml_tensor * hits_x   = nullptr;
+        ggml_tensor * hits_ids = nullptr;
+        ggml_tensor * hits_out = nullptr;
+        ggml_cgraph * graph = build_prefill_hits_graph(
+                layer, r.hits_graph_ctx, n_ids, max_chunk_tokens, cast_f16, hits_x, hits_ids, hits_out);
+        for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
+            if (!ggml_backend_supports_op(compute_backend, ggml_graph_node(graph, i))) {
+                return false;
+            }
+        }
+        if (!ggml_gallocr_reserve(r.hits_graph_alloc, graph)) {
+            return false;
+        }
+        r.hits_reserved_input_dim    = std::max(r.hits_reserved_input_dim,    layer.input_dim);
+        r.hits_reserved_ffn_dim      = std::max(r.hits_reserved_ffn_dim,      layer.ffn_dim);
+        r.hits_reserved_output_dim   = std::max(r.hits_reserved_output_dim,   layer.output_dim);
+        r.hits_reserved_n_ids        = std::max(r.hits_reserved_n_ids,        n_ids);
+        r.hits_reserved_chunk_tokens = std::max(r.hits_reserved_chunk_tokens, max_chunk_tokens);
+        r.hits_reserved_has_gate_up  = has_gu;
+        r.hits_reserved_gate_type    = gtype;
+        r.hits_reserved_down_type    = dtype;
+        r.hits_reserved_f16          = cast_f16;
+        return true;
+    }
+
+    bool ensure_prefill_graph_locked(const expert_cache_layer & layer) {
+        auto & r = prefill_ring;
+        const bool has_gu = layer.gate_up != nullptr;
+        const ggml_type gtype = has_gu ? layer.gate_up->type : layer.gate->type;
+        const ggml_type dtype = layer.down->type;
+        if (r.graph_alloc != nullptr && r.graph_ctx != nullptr &&
+            r.reserved_input_dim >= layer.input_dim &&
+            r.reserved_ffn_dim >= layer.ffn_dim &&
+            r.reserved_output_dim >= layer.output_dim &&
+            r.reserved_has_gate_up == has_gu &&
+            r.reserved_gate_type == gtype &&
+            r.reserved_down_type == dtype) {
+            return true;
+        }
+        if (r.graph_ctx == nullptr) {
+            r.graph_ctx = ggml_init({ 24 * ggml_tensor_overhead() + ggml_graph_overhead_custom(16, false) + 2048, nullptr, true });
+            if (r.graph_ctx == nullptr) {
+                return false;
+            }
+        }
+        if (r.graph_alloc == nullptr) {
+            r.graph_alloc = ggml_gallocr_new(device_buft);
+            if (r.graph_alloc == nullptr) {
+                return false;
+            }
+        }
+        ggml_backend_synchronize(compute_backend);
+        ggml_tensor * tok_ids = nullptr;
+        ggml_tensor * out_res = nullptr;
+        ggml_cgraph * graph = build_prefill_expert_graph(
+                layer, r.graph_ctx, r.x_all, prefill_ring_state::MAX_CHUNK_K,
+                layer.cache_gate_up ? layer.cache_gate_up->data : nullptr, layer.cache_gate_up ? layer.cache_gate_up->buffer : nullptr,
+                layer.cache_gate    ? layer.cache_gate->data    : nullptr, layer.cache_gate    ? layer.cache_gate->buffer    : nullptr,
+                layer.cache_up      ? layer.cache_up->data      : nullptr, layer.cache_up      ? layer.cache_up->buffer      : nullptr,
+                layer.cache_down->data, layer.cache_down->buffer,
+                tok_ids, out_res);
+        for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
+            if (!ggml_backend_supports_op(compute_backend, ggml_graph_node(graph, i))) {
+                return false;
+            }
+        }
+        if (!ggml_gallocr_reserve(r.graph_alloc, graph)) {
+            return false;
+        }
+        r.reserved_input_dim   = std::max(r.reserved_input_dim,  layer.input_dim);
+        r.reserved_ffn_dim     = std::max(r.reserved_ffn_dim,    layer.ffn_dim);
+        r.reserved_output_dim  = std::max(r.reserved_output_dim, layer.output_dim);
+        r.reserved_has_gate_up = has_gu;
+        r.reserved_gate_type   = gtype;
+        r.reserved_down_type   = dtype;
+        return true;
+    }
+
+    bool run_prefill_stream_locked(expert_cache_layer & layer, const ggml_tensor * ids, ggml_tensor * op) {
+        if (layer.down == nullptr || (layer.gate_up == nullptr && (layer.gate == nullptr || layer.up == nullptr))) {
+            return false;
+        }
+        const int64_t n_tokens = ids->ne[1];
+        const int64_t n_ids    = ids->ne[0];
+        const int64_t n_expert = layer.n_expert;
+        if (n_tokens <= 0 || n_ids <= 0 || n_expert <= 0) {
+            return false;
+        }
+
+        const auto t_beg0 = prefill_profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        wait_prefill_dispatch();
+
+        const bool want_misses  = prefill_gpu_miss_pct > 0;
+        const bool cap_hits     = prefill_hit_pct < 100;
+        const bool need_counts  = want_misses || cap_hits;
+        std::vector<int32_t> counts;
+        if (need_counts) {
+            counts.assign((size_t) n_expert, 0);
+        }
+
+        const size_t total_routes = (size_t) n_tokens * (size_t) n_ids;
+        const size_t input_row_bytes  = (size_t) layer.input_dim * sizeof(float);
+        const size_t output_row_bytes = (size_t) layer.output_dim * sizeof(float);
+        const size_t x_total_bytes    = (size_t) n_tokens * input_row_bytes;
+
+        std::vector<uint8_t> allow_hit_slot;
+        if (cap_hits) {
+            allow_hit_slot.assign(slots, 0);
+            for (int64_t token = 0; token < n_tokens; ++token) {
+                const char * id_row = (const char *) ids->data + token * ids->nb[1];
+                for (int64_t id = 0; id < n_ids; ++id) {
+                    const int32_t expert = *(const int32_t *) (id_row + id * ids->nb[0]);
+                    if (expert >= 0 && expert < n_expert) {
+                        ++counts[(size_t) expert];
+                    }
+                }
+            }
+            if (prefill_hit_pct > 0) {
+                std::vector<std::pair<int32_t, int32_t>> ready_hits;
+                ready_hits.reserve(slots);
+                for (uint32_t s = 0; s < slots; ++s) {
+                    const int32_t e = layer.slot_to_expert[s];
+                    if (e >= 0 && layer.slot_ready[s] && counts[(size_t) e] > 0) {
+                        ready_hits.emplace_back(counts[(size_t) e], (int32_t) s);
+                    }
+                }
+                const size_t keep = std::min(ready_hits.size(),
+                        (ready_hits.size() * (size_t) prefill_hit_pct + 99) / 100);
+                if (keep > 0) {
+                    if (keep < ready_hits.size()) {
+                        std::nth_element(ready_hits.begin(), ready_hits.begin() + (ptrdiff_t) keep, ready_hits.end(),
+                                [](const auto & a, const auto & b) { return a.first > b.first; });
+                    }
+                    for (size_t i = 0; i < keep; ++i) {
+                        allow_hit_slot[(size_t) ready_hits[i].second] = 1;
+                    }
+                }
+            }
+        }
+
+        const bool hits_f16 = prefill_hits_f16;
+        int64_t chunk_tokens = prefill_hits_chunk_tokens(n_ids, hits_f16);
+        const size_t hit_ids_bytes = total_routes * sizeof(int32_t);
+        if (!ensure_routes(hit_ids_bytes)) {
+            return false;
+        }
+        auto * pinned_hit_slot_ids = (int32_t *) route_ptr;
+
+        layer.active_ready_masks.assign((size_t) n_tokens, 0);
+        layer.active_hit_masks.assign((size_t) n_tokens, 0);
+        size_t hit_routes = 0;
+
+        for (int64_t token = 0; token < n_tokens; ++token) {
+            uint64_t mask = 0;
+            const char * id_row = (const char *) ids->data + token * ids->nb[1];
+            int32_t * dst_ids = pinned_hit_slot_ids + (size_t) token * (size_t) n_ids;
+            for (int64_t id = 0; id < n_ids; ++id) {
+                const int32_t expert = *(const int32_t *) (id_row + id * ids->nb[0]);
+                const size_t route = (size_t) token * (size_t) n_ids + (size_t) id;
+                if (expert < 0 || expert >= n_expert) {
+                    dst_ids[id] = -1;
+                    continue;
+                }
+                const int32_t slot = layer.expert_to_slot[(size_t) expert];
+                if (slot >= 0) {
+                    layer.active_route_slots[route] = slot;
+                    if (layer.slot_ready[(size_t) slot] && (!cap_hits || allow_hit_slot[(size_t) slot])) {
+                        dst_ids[id] = slot;
+                        mask |= UINT64_C(1) << id;
+                        ++hit_routes;
+                    } else {
+                        dst_ids[id] = -1;
+                        if (want_misses && !cap_hits) {
+                            ++counts[(size_t) expert];
+                        }
+                    }
+                } else {
+                    dst_ids[id] = -1;
+                    if (want_misses && !cap_hits) {
+                        ++counts[(size_t) expert];
+                    }
+                }
+            }
+            layer.active_ready_masks[(size_t) token] = mask;
+            layer.active_hit_masks[(size_t) token]   = mask;
+        }
+
+        std::vector<int32_t> gpu_misses;
+        std::vector<uint8_t> is_gpu_miss;
+        std::vector<size_t>  miss_row_start;
+        size_t miss_routes = 0;
+        if (want_misses) {
+            std::vector<int32_t> all_misses;
+            all_misses.reserve((size_t) n_expert);
+            for (int32_t e = 0; e < (int32_t) n_expert; ++e) {
+                const int32_t slot = layer.expert_to_slot[(size_t) e];
+                const bool is_ready_hit = slot >= 0 && layer.slot_ready[(size_t) slot];
+                if (!is_ready_hit && counts[(size_t) e] > 0) {
+                    all_misses.push_back(e);
+                }
+            }
+            if (!all_misses.empty()) {
+                const size_t n_gpu_misses = std::min(all_misses.size(),
+                        (all_misses.size() * (size_t) prefill_gpu_miss_pct + 99) / 100);
+                if (n_gpu_misses > 0) {
+                    if (n_gpu_misses < all_misses.size()) {
+                        std::nth_element(all_misses.begin(), all_misses.begin() + (ptrdiff_t) n_gpu_misses, all_misses.end(),
+                                [&](int32_t a, int32_t b) { return counts[(size_t) a] > counts[(size_t) b]; });
+                    }
+                    gpu_misses.assign(all_misses.begin(), all_misses.begin() + (ptrdiff_t) n_gpu_misses);
+                    is_gpu_miss.assign((size_t) n_expert, 0);
+                    miss_row_start.assign((size_t) n_expert, 0);
+                    for (int32_t e : gpu_misses) {
+                        is_gpu_miss[(size_t) e] = 1;
+                        miss_row_start[(size_t) e] = miss_routes;
+                        miss_routes += (size_t) counts[(size_t) e];
+                    }
+                }
+            }
+        }
+
+        const bool has_hits = hit_routes > 0;
+        const bool need_miss_ring = miss_routes > 0;
+        if (!has_hits && !need_miss_ring) {
+            return false;
+        }
+
+        if (!ensure_prefill_ring_locked(layer, n_tokens, need_miss_ring)) {
+            return false;
+        }
+        if (has_hits) {
+            while (!ensure_prefill_hits_graph_locked(layer, n_ids, chunk_tokens, hits_f16)) {
+                if (chunk_tokens <= 256) {
+                    return false;
+                }
+                chunk_tokens = std::max<int64_t>(256, chunk_tokens / 2);
+            }
+        }
+        if (need_miss_ring && !ensure_prefill_graph_locked(layer)) {
+            return false;
+        }
+
+        const size_t miss_ids_offset = GGML_PAD(hit_ids_bytes, 64);
+        const size_t miss_ids_bytes  = miss_routes * sizeof(int32_t);
+        const size_t hit_row_bytes     = hits_f16 ? (size_t) layer.output_dim * sizeof(uint16_t) : output_row_bytes;
+        const size_t hit_out_bytes     = has_hits ? total_routes * hit_row_bytes : 0;
+        const size_t total_out_bytes   = hit_out_bytes + miss_routes * output_row_bytes;
+
+        if (!ensure_input(x_total_bytes) ||
+            !ensure_output(total_out_bytes) ||
+            (need_miss_ring && !ensure_routes(miss_ids_offset + miss_ids_bytes))) {
+            return false;
+        }
+        pinned_hit_slot_ids = (int32_t *) route_ptr;
+
+        layer.active_deferred = false;
+        layer.active_batches.clear();
+        layer.active_slots.clear();
+        layer.active_route_positions.assign(miss_routes, -1);
+        layer.active_hits = (int) (hit_routes + miss_routes);
+        layer.active_prefill_native_hits = has_hits;
+        layer.active_prefill_hits_f16 = hits_f16;
+        layer.active_prefill_n_tokens = n_tokens;
+        layer.active_prefill_n_ids = n_ids;
+
+        const bool src1_is_f32 = op->src[1]->type == GGML_TYPE_F32;
+        const uint8_t * src1_base = (const uint8_t *) op->src[1]->data;
+        const size_t src1_nb2 = op->src[1]->nb[2];
+        if (src1_is_f32 && src1_nb2 == input_row_bytes) {
+            memcpy(input_ptr, src1_base, x_total_bytes);
+        } else {
+            for (int64_t token = 0; token < n_tokens; ++token) {
+                const uint8_t * src_row = src1_base + (size_t) token * src1_nb2;
+                uint8_t * dst_row = (uint8_t *) input_ptr + (size_t) token * input_row_bytes;
+                if (src1_is_f32) {
+                    memcpy(dst_row, src_row, input_row_bytes);
+                } else {
+                    pack_input_f32(src_row, op->src[1]->type, dst_row, layer.input_dim);
+                }
+            }
+        }
+
+        int32_t * pinned_miss_tok_ids = nullptr;
+        if (need_miss_ring) {
+            pinned_miss_tok_ids = (int32_t *) ((uint8_t *) route_ptr + miss_ids_offset);
+            std::vector<size_t> miss_row_write = miss_row_start;
+            for (int64_t token = 0; token < n_tokens; ++token) {
+                uint64_t mask = layer.active_ready_masks[(size_t) token];
+                const char * id_row = (const char *) ids->data + token * ids->nb[1];
+                for (int64_t id = 0; id < n_ids; ++id) {
+                    const int32_t expert = *(const int32_t *) (id_row + id * ids->nb[0]);
+                    if (expert >= 0 && expert < n_expert && is_gpu_miss[(size_t) expert]) {
+                        const size_t pos = miss_row_write[(size_t) expert]++;
+                        layer.active_route_positions[pos] = (int32_t) ((size_t) token * (size_t) n_ids + (size_t) id);
+                        pinned_miss_tok_ids[pos] = (int32_t) token;
+                        mask |= UINT64_C(1) << id;
+                    }
+                }
+                layer.active_ready_masks[(size_t) token] = mask;
+            }
+        }
+
+        auto & r = prefill_ring;
+        auto & job = r.dispatch_job;
+        job.layer               = &layer;
+        job.has_hits            = has_hits;
+        job.hits_f16            = hits_f16;
+        job.n_tokens            = n_tokens;
+        job.n_ids               = n_ids;
+        job.hits_chunk_tokens   = chunk_tokens;
+        job.input_row_bytes     = input_row_bytes;
+        job.output_row_bytes    = output_row_bytes;
+        job.pinned_hit_slot_ids = pinned_hit_slot_ids;
+        job.miss_experts        = std::move(gpu_misses);
+        job.counts              = std::move(counts);
+        job.miss_row_start      = std::move(miss_row_start);
+        job.layer_slot_bytes    = need_miss_ring ? compute_layer_slot_layout(layer, r.alignment, job.part_offsets) : 0;
+        job.x_total_bytes       = x_total_bytes;
+        job.miss_out_byte_base  = hit_out_bytes;
+        job.pinned_miss_tok_ids = pinned_miss_tok_ids;
+        job.idx_gate_up = job.idx_gate = job.idx_up = job.idx_down = SIZE_MAX;
+        for (size_t i = 0; i < layer.parts.size(); ++i) {
+            if (layer.parts[i] == layer.gate_up) { job.idx_gate_up = i; }
+            if (layer.parts[i] == layer.gate)    { job.idx_gate    = i; }
+            if (layer.parts[i] == layer.up)      { job.idx_up      = i; }
+            if (layer.parts[i] == layer.down)    { job.idx_down    = i; }
+        }
+
+        if (prefill_profile) {
+            const auto t_beg1 = std::chrono::steady_clock::now();
+            ++prof_layers;
+            prof_begin_us     += (uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(t_beg1 - t_beg0).count();
+            prof_hit_routes   += hit_routes;
+            prof_total_routes += total_routes;
+            prof_n_ids        += (uint64_t) n_ids;
+            prof_miss_experts += job.miss_experts.size();
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(r.dispatch_mutex);
+            r.dispatch_busy = true;
+        }
+        r.dispatch_cv.notify_one();
+
+        layer.active_gpu_launched  = true;
+        layer.active_prefill_async = true;
+        gpu_hits.fetch_add(hit_routes + miss_routes, std::memory_order_relaxed);
+        return true;
+    }
+
 private:
+    int prefill_gpu_miss_pct = 0;
+    int prefill_hit_pct = 35;
+    bool prefill_hits_f16 = true;
+    bool prefill_profile = false;
+    bool decode_profile = false;
+    uint64_t dprof_layers = 0;
+    uint64_t dprof_begin_us = 0;
+    uint64_t dprof_end_us = 0;
+    uint64_t dprof_copy_us = 0;
+    uint64_t dprof_cpu_us = 0;
+    uint64_t dprof_hit_routes = 0;
+    uint64_t dprof_total_routes = 0;
+    uint64_t dprof_all_hit = 0;
+    uint64_t dprof_partial = 0;
+    uint64_t dprof_zero_hit = 0;
+    uint64_t dprof_admits = 0;
+    uint64_t dprof_cold_admits = 0;
+    uint64_t prof_layers = 0;
+    uint64_t prof_begin_us = 0;
+    uint64_t prof_gpu_us = 0;
+    uint64_t prof_wait_us = 0;
+    uint64_t prof_scatter_us = 0;
+    uint64_t prof_obs_us = 0;
+    uint64_t prof_hit_routes = 0;
+    uint64_t prof_total_routes = 0;
+    uint64_t prof_n_ids = 0;
+    uint64_t prof_miss_experts = 0;
     const uint32_t slots;
+    int prefill_stream_min = 32;
+    prefill_ring_state prefill_ring;
     const uint32_t admit_window;
     const uint32_t convert_workers;
     nvme_expert_cache * nvme_store = nullptr;
@@ -2803,6 +4471,10 @@ private:
     bool stop = false;
 
     std::vector<std::unique_ptr<expert_cache_staging>> staging;
+    std::mutex staging_free_mutex;
+    std::condition_variable staging_free_cv;
+    std::deque<uint32_t> free_staging;
+    bool staging_stop = false;
     std::vector<std::thread> convert_threads;
     std::mutex converted_mutex;
     std::condition_variable converted_cv;
@@ -3007,6 +4679,17 @@ extern "C" size_t ggml_backend_cpu_expert_cache_get_buffer_size(
 extern "C" const uint64_t * ggml_backend_cpu_expert_cache_begin(ggml_backend_cpu_expert_cache_t cache, ggml_tensor * op) {
     auto * entry = cache ? cache->find(op) : nullptr;
     return entry ? entry->begin(op) : nullptr;
+}
+
+extern "C" bool ggml_backend_cpu_expert_cache_wait(ggml_backend_cpu_expert_cache_t cache, ggml_tensor * op) {
+    auto * entry = cache ? cache->find(op) : nullptr;
+    return entry ? entry->wait_op(op) : false;
+}
+
+extern "C" void ggml_backend_cpu_expert_cache_scatter(ggml_backend_cpu_expert_cache_t cache, ggml_tensor * op, int ith, int nth) {
+    if (auto * entry = cache ? cache->find(op) : nullptr) {
+        entry->scatter_op(op, ith, nth);
+    }
 }
 
 extern "C" void ggml_backend_cpu_expert_cache_end(ggml_backend_cpu_expert_cache_t cache, ggml_tensor * op) {

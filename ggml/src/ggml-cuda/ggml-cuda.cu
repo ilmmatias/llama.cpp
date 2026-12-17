@@ -7883,7 +7883,8 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
 #ifdef GGML_HIP_RTC
     const bool rtc_enabled = ggml_cuda_rtc_fusion_enabled();
     if (rtc_enabled) {
-        if (cgraph->n_nodes > 0) {
+        const bool graph_compatible = cgraph->n_nodes > 0 && ggml_cuda_graph_check_compability(cgraph);
+        if (graph_compatible) {
             graph_key = ggml_cuda_graph_get_key(cgraph);
             const auto entry = cuda_ctx->cuda_graphs.find(graph_key);
             if (entry != cuda_ctx->cuda_graphs.end()) {
@@ -7905,8 +7906,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
                 cuda_graph_update_required = false;
             }
         } else {
-            const bool ready = ggml_cuda_rtc_fusion_prepare(*cuda_ctx, cgraph, rtc_graph,
-                                                           ggml_cuda_graph_check_compability(cgraph));
+            const bool ready = ggml_cuda_rtc_fusion_prepare(*cuda_ctx, cgraph, rtc_graph, graph_compatible);
             if (ready && !rtc_graph) {
                 rtc_graph = cuda_ctx->cuda_graph(graph_key);
                 ggml_cuda_rtc_fusion_record(*cuda_ctx, rtc_graph);

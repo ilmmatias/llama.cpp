@@ -701,11 +701,32 @@ static __device__ __forceinline__ int warp_reduce_any(int x) {
 
 template<int width = WARP_SIZE>
 static __device__ __forceinline__ float warp_reduce_max(float x) {
+#if defined(GGML_USE_HIP)
+    if constexpr (width <= 32 && width <= ggml_cuda_get_physical_warp_size()) {
+        static_assert(width >= 2 && width <= 32 && (width & (width - 1)) == 0, "width must be a power of two between 2 and 32");
+        x = fmaxf(x, ggml_hip_dpp_update<GGML_HIP_DPP_QUAD_PERM_1032>(x));
+        if constexpr (width >= 4) {
+            x = fmaxf(x, ggml_hip_dpp_update<GGML_HIP_DPP_QUAD_PERM_2301>(x));
+        }
+        if constexpr (width >= 8) {
+            x = fmaxf(x, ggml_hip_dpp_update<GGML_HIP_DPP_ROW_HALF_MIRROR>(x));
+        }
+        if constexpr (width >= 16) {
+            x = fmaxf(x, ggml_hip_dpp_update<GGML_HIP_DPP_ROW_ROR_8>(x));
+        }
+        if constexpr (width == 32) {
+            return fmaxf(x, ggml_hip_swizzle<GGML_HIP_SWIZZLE_SWAP16>(x));
+        }
+        return x;
+    } else
+#endif // defined(GGML_USE_HIP)
+    {
 #pragma unroll
-    for (int offset = width/2; offset > 0; offset >>= 1) {
-        x = fmaxf(x, ggml_cuda_shfl_xor_sync<width>(x, offset));
+        for (int offset = width/2; offset > 0; offset >>= 1) {
+            x = fmaxf(x, ggml_cuda_shfl_xor_sync<width>(x, offset));
+        }
+        return x;
     }
-    return x;
 }
 
 

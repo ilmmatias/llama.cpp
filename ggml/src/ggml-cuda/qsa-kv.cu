@@ -149,6 +149,20 @@ static __device__ __forceinline__ int cache_page_for_byte(const cache_state & st
     return state.page_shift ? int(byte >> state.page_shift) : int(byte / state.page_bytes);
 }
 
+template <typename T>
+static __device__ __forceinline__ bool same_page_as_prev(
+        const cache_state & state, const T * indices, int i, size_t offset, size_t row_bytes, int page) {
+    if (i <= 0) {
+        return false;
+    }
+    const int64_t prev_row = indices ? int64_t(indices[i - 1]) : int64_t(i - 1);
+    if (prev_row < 0) {
+        return false;
+    }
+    const size_t prev_byte = offset + size_t(prev_row) * row_bytes;
+    return prev_byte < state.bytes && cache_page_for_byte(state, prev_byte) == page;
+}
+
 static __global__ void release_pool_pair_kernel(pool_view pool) {
     for (int s = blockIdx.x * blockDim.x + threadIdx.x; s < pool.total_slots; s += blockDim.x * gridDim.x) {
         if (pool.owner_pair[s] == pool.pair_id) {
@@ -855,6 +869,9 @@ static __global__ void resolve_pages(
         }
 
         const int page = cache_page_for_byte(state, byte);
+        if (same_page_as_prev(state, indices, i, offset, row_bytes, page)) {
+            continue;
+        }
         const int prev = atomicExch(state.needed + page, epoch);
 
         if (prev != epoch) {
@@ -969,6 +986,9 @@ static __global__ void resolve_pages_shared(
         }
 
         const int page = cache_page_for_byte(state, byte);
+        if (same_page_as_prev(state, indices, i, offset, row_bytes, page)) {
+            continue;
+        }
         const int prev = atomicExch(state.needed + page, epoch);
 
         if (prev != epoch) {
@@ -1098,6 +1118,9 @@ static __global__ void resolve_mark_needed(
         }
 
         const int page = cache_page_for_byte(state, byte);
+        if (same_page_as_prev(state, indices, i, offset, row_bytes, page)) {
+            continue;
+        }
         const int prev = atomicExch(state.needed + page, epoch);
 
         if (prev != epoch) {
@@ -1187,6 +1210,9 @@ static __global__ void resolve_mark_needed_shared(
         }
 
         const int page = cache_page_for_byte(state, byte);
+        if (same_page_as_prev(state, indices, i, offset, row_bytes, page)) {
+            continue;
+        }
         const int prev = atomicExch(state.needed + page, epoch);
 
         if (prev != epoch) {
@@ -1335,6 +1361,9 @@ static __global__ void admit_written_pages(
             continue;
         }
         const int page = cache_page_for_byte(state, byte);
+        if (same_page_as_prev(state, indices, i, offset, row_bytes, page)) {
+            continue;
+        }
         const int prev = atomicExch(state.needed + page, epoch);
         if (prev != epoch) {
             const int slot = state.pages[page];
@@ -1762,7 +1791,8 @@ void ggml_cuda_qsa_kv_sync_rows(
                             *primary, pv, static_cast<const int32_t *>(indices->data), n, offset, tensor->nb[1]);
                 }
             }
-            copy_pages<<<dim3(32, 2), 256, 0, ctx.stream()>>>(*primary, *state, *primary, *primary);
+            const int copy_blocks = std::min(96, std::max(32, (n + 3) / 4));
+            copy_pages<<<dim3(copy_blocks, 2), 256, 0, ctx.stream()>>>(*primary, *state, *primary, *primary);
         }
     } else if (indices->type == GGML_TYPE_I64) {
         if (use_pool) {

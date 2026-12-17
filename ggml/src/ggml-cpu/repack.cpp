@@ -6503,8 +6503,10 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
             }
         }
 
+        const bool defer_decode_quant = use_expert_cache && ids->ne[1] == 1 && !use_znq_moe && src1->type == GGML_TYPE_F32;
+
         // ZNQ MoE routes activations before packing them into expert-grouped Q8_0 rows.
-        if (!use_znq_moe && src1->type == GGML_TYPE_F32) {
+        if (!use_znq_moe && src1->type == GGML_TYPE_F32 && !defer_decode_quant) {
             for (int64_t i12 = 0; i12 < ne12; ++i12) {
                 for (int64_t i11 = ith; i11 < ne11; i11 += nth) {
                     from_float((float *)((char *) src1->data + i12 * nb12 + i11 * nb11),
@@ -6517,45 +6519,88 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
 #define MMID_MATRIX_ROW(row_id, i1) matrix_rows[(row_id) * ne12 + (i1)]
 
         if (ith == 0) {
-            // initialize matrix_row_counts
-            memset(matrix_row_counts, 0, n_as * sizeof(int64_t));
-
-            // group rows by src0 matrix
-            for (int32_t iid1 = 0; iid1 < ids->ne[1]; ++iid1) {
+            int n_active = 0;
+            if (ids->ne[1] == 1 && !use_znq_moe) {
+                // Decode fast path: skip O(n_as) zeroing/scan for <= n_ids routed experts.
+                const uint64_t hit_mask = cached_route_masks != nullptr ? cached_route_masks[0] : 0;
                 for (int32_t id = 0; id < n_ids; ++id) {
-                    if (cached_route_masks != nullptr && (cached_route_masks[iid1] & (UINT64_C(1) << id))) {
+                    if (hit_mask & (UINT64_C(1) << id)) {
                         continue;
                     }
                     const int32_t i02 =
-                        *(const int32_t *) ((const char *) ids->data + iid1 * ids->nb[1] + id * ids->nb[0]);
+                        *(const int32_t *) ((const char *) ids->data + id * ids->nb[0]);
 
                     GGML_ASSERT(i02 == -1 || (i02 >= 0 && i02 < n_as));
 
                     if (i02 == -1) {
-                        memset((char *) dst->data + id*nb1 + iid1*nb2, 0, ne0*sizeof(float));
+                        memset((char *) dst->data + id*nb1, 0, ne0*sizeof(float));
                         continue;
                     }
 
-                    MMID_MATRIX_ROW(i02, matrix_row_counts[i02]) = { id, iid1 };
+                    int found = 0;
+                    for (int a = 0; a < n_active; ++a) {
+                        if (active_experts[a] == i02) {
+                            found = 1;
+                            break;
+                        }
+                    }
+                    if (!found) {
+                        matrix_row_counts[i02] = 0;
+                        active_experts[n_active++] = i02;
+                    }
+                    MMID_MATRIX_ROW(i02, matrix_row_counts[i02]) = { id, 0 };
                     matrix_row_counts[i02] += 1;
                 }
-            }
-
-            int n_active = 0;
-            int64_t row_offset = 0;
-            for (int cur_a = 0; cur_a < n_as; ++cur_a) {
-                const int64_t count = matrix_row_counts[cur_a];
-                if (count != 0) {
-                    active_experts[n_active++] = cur_a;
+                if (defer_decode_quant && n_active > 0) {
+                    if (ne11 == 1) {
+                        from_float((float *) src1->data, (void *) wdata, ne10);
+                    } else if (ne11 == n_ids && n_active == 1 && matrix_row_counts[active_experts[0]] == 1) {
+                        const int i11 = MMID_MATRIX_ROW(active_experts[0], 0).i1;
+                        from_float((float *)((char *) src1->data + i11 * nb11),
+                                   (void *)               (wdata + i11 * nbw1),
+                                   ne10);
+                    }
                 }
-                if (use_znq_moe) {
-                    // End offsets serve both activation packing and GEMM scheduling.
-                    row_offset += count;
-                    matrix_row_counts[cur_a] = row_offset;
+            } else {
+                // initialize matrix_row_counts
+                memset(matrix_row_counts, 0, n_as * sizeof(int64_t));
+
+                // group rows by src0 matrix
+                for (int32_t iid1 = 0; iid1 < ids->ne[1]; ++iid1) {
+                    for (int32_t id = 0; id < n_ids; ++id) {
+                        if (cached_route_masks != nullptr && (cached_route_masks[iid1] & (UINT64_C(1) << id))) {
+                            continue;
+                        }
+                        const int32_t i02 =
+                            *(const int32_t *) ((const char *) ids->data + iid1 * ids->nb[1] + id * ids->nb[0]);
+
+                        GGML_ASSERT(i02 == -1 || (i02 >= 0 && i02 < n_as));
+
+                        if (i02 == -1) {
+                            memset((char *) dst->data + id*nb1 + iid1*nb2, 0, ne0*sizeof(float));
+                            continue;
+                        }
+
+                        MMID_MATRIX_ROW(i02, matrix_row_counts[i02]) = { id, iid1 };
+                        matrix_row_counts[i02] += 1;
+                    }
+                }
+
+                int64_t row_offset = 0;
+                for (int cur_a = 0; cur_a < n_as; ++cur_a) {
+                    const int64_t count = matrix_row_counts[cur_a];
+                    if (count != 0) {
+                        active_experts[n_active++] = cur_a;
+                    }
+                    if (use_znq_moe) {
+                        // End offsets serve both activation packing and GEMM scheduling.
+                        row_offset += count;
+                        matrix_row_counts[cur_a] = row_offset;
+                    }
                 }
             }
             active_experts[n_as] = n_active;
-            *cached_mask_slot = ids->ne[1] > 1 ? cached_route_masks : nullptr;
+            *cached_mask_slot = (ids->ne[1] > 1 || defer_decode_quant) ? cached_route_masks : nullptr;
 
             if (use_znq_moe) {
                 // Seed one task per worker before publishing the route map.
@@ -6566,8 +6611,33 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
         ggml_barrier(params->threadpool);
         const int n_active = active_experts[n_as];
 
-        const uint64_t * shared_cached_masks = *cached_mask_slot;
-        if (shared_cached_masks != nullptr) {
+        if (defer_decode_quant) {
+            if (n_active == 0) {
+                if (ith == 0) {
+                    ggml_backend_cpu_expert_cache_end(params->expert_cache, op);
+                }
+                return;
+            }
+            const bool already_quantized = (ne11 == 1) ||
+                (ne11 == n_ids && n_active == 1 && matrix_row_counts[active_experts[0]] == 1);
+            if (!already_quantized) {
+                const uint64_t * decode_masks = *cached_mask_slot;
+                const uint64_t hit_mask = decode_masks != nullptr ? decode_masks[0] : 0;
+                for (int64_t i11 = ith; i11 < ne11; i11 += nth) {
+                    if (ne11 == n_ids && (hit_mask & (UINT64_C(1) << i11))) {
+                        continue;
+                    }
+                    from_float((float *)((char *) src1->data + i11 * nb11),
+                               (void *)               (wdata + i11 * nbw1),
+                               ne10);
+                }
+                ggml_barrier(params->threadpool);
+            }
+        }
+
+        const uint64_t * shared_cached_masks = ids->ne[1] > 1 ? *cached_mask_slot : nullptr;
+        const bool skip_down_zero = ne11 > 1 && ids->ne[1] > GGML_CPU_EXPERT_CACHE_MAX_TOKENS;
+        if (shared_cached_masks != nullptr && !skip_down_zero) {
             for (int64_t token = ith; token < ids->ne[1]; token += nth) {
                 const uint64_t mask = shared_cached_masks[token];
                 if (mask == 0) {
@@ -6823,6 +6893,14 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
 
             if (use_expert_cache) {
                 ggml_barrier(params->threadpool);
+                if (ids->ne[1] > GGML_CPU_EXPERT_CACHE_MAX_TOKENS) {
+                    if (ith == 0) {
+                        ggml_backend_cpu_expert_cache_wait(params->expert_cache, op);
+                    }
+                    ggml_barrier(params->threadpool);
+                    ggml_backend_cpu_expert_cache_scatter(params->expert_cache, op, ith, nth);
+                    ggml_barrier(params->threadpool);
+                }
                 if (ith == 0) {
                     ggml_backend_cpu_expert_cache_end(params->expert_cache, op);
                 }
@@ -6913,6 +6991,14 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
 
         if (use_expert_cache) {
             ggml_barrier(params->threadpool);
+            if (ids->ne[1] > GGML_CPU_EXPERT_CACHE_MAX_TOKENS) {
+                if (ith == 0) {
+                    ggml_backend_cpu_expert_cache_wait(params->expert_cache, op);
+                }
+                ggml_barrier(params->threadpool);
+                ggml_backend_cpu_expert_cache_scatter(params->expert_cache, op, ith, nth);
+                ggml_barrier(params->threadpool);
+            }
             if (ith == 0) {
                 ggml_backend_cpu_expert_cache_end(params->expert_cache, op);
             }

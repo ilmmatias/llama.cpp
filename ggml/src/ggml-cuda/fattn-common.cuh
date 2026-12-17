@@ -2345,11 +2345,19 @@ void launch_fattn(
                 return reinterpret_cast<const char *>(staging);
             }
 
-            for (int64_t s = 0; s < tensor->ne[3]; ++s) {
-                for (int64_t h = 0; h < tensor->ne[2]; ++h) {
-                    CUDA_CHECK(cudaMemcpy2DAsync((void *) (staging + s*stride + h*width), pitch,
-                            (const char *) tensor->data + s*tensor->nb[3] + h*tensor->nb[2] + start*tensor->nb[1],
-                            tensor->nb[1], width, rows, cudaMemcpyHostToDevice, main_stream));
+            if (tensor->nb[2] == width && tensor->nb[1] == pitch) {
+                for (int64_t s = 0; s < tensor->ne[3]; ++s) {
+                    CUDA_CHECK(cudaMemcpyAsync((void *) (staging + s*stride),
+                            (const char *) tensor->data + s*tensor->nb[3] + start*tensor->nb[1],
+                            (size_t) rows * pitch, cudaMemcpyHostToDevice, main_stream));
+                }
+            } else {
+                for (int64_t s = 0; s < tensor->ne[3]; ++s) {
+                    for (int64_t h = 0; h < tensor->ne[2]; ++h) {
+                        CUDA_CHECK(cudaMemcpy2DAsync((void *) (staging + s*stride + h*width), pitch,
+                                (const char *) tensor->data + s*tensor->nb[3] + h*tensor->nb[2] + start*tensor->nb[1],
+                                tensor->nb[1], width, rows, cudaMemcpyHostToDevice, main_stream));
+                    }
                 }
             }
 

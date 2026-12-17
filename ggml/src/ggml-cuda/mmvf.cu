@@ -13,6 +13,60 @@ static __device__ __forceinline__ float2 mmvf_load_fp8x2(const ggml_fp8_e4m3_t *
 #endif
 }
 
+#if defined(GGML_USE_HIP)
+template <int K_ITERS, typename T, typename T_y2, int block_size>
+static __device__ __forceinline__ void mmvf_unroll_f32_hip(const float2 * __restrict__ x2, const T_y2 * __restrict__ y2, const int tid, float & sumf) {
+    float2 xv[K_ITERS];
+    T_y2   yv[K_ITERS];
+#pragma unroll
+    for (int q = 0; q < K_ITERS; ++q) {
+        xv[q] = x2[tid + q * block_size];
+        yv[q] = y2[tid + q * block_size];
+    }
+#pragma unroll
+    for (int q = 0; q < K_ITERS; ++q) {
+        ggml_cuda_mad(sumf, xv[q].x, yv[q].x);
+        ggml_cuda_mad(sumf, xv[q].y, yv[q].y);
+    }
+}
+
+template <int K_ITERS, typename T_y2, int block_size>
+static __device__ __forceinline__ void mmvf_unroll_f16_hip(const half2 * __restrict__ x2, const T_y2 * __restrict__ y2, const int tid, float & sumf) {
+    half2  xv[K_ITERS];
+    T_y2   yv[K_ITERS];
+#pragma unroll
+    for (int q = 0; q < K_ITERS; ++q) {
+        xv[q] = x2[tid + q * block_size];
+        yv[q] = y2[tid + q * block_size];
+    }
+#pragma unroll
+    for (int q = 0; q < K_ITERS; ++q) {
+        const float2 tmpx = __half22float2(xv[q]);
+        ggml_cuda_mad(sumf, tmpx.x, yv[q].x);
+        ggml_cuda_mad(sumf, tmpx.y, yv[q].y);
+    }
+}
+
+template <int K_ITERS, typename T_y2, int block_size>
+static __device__ __forceinline__ void mmvf_unroll_bf16_hip(const int * __restrict__ x2, const T_y2 * __restrict__ y2, const int tid, float & sumf) {
+    int  xv[K_ITERS];
+    T_y2 yv[K_ITERS];
+#pragma unroll
+    for (int q = 0; q < K_ITERS; ++q) {
+        xv[q] = x2[tid + q * block_size];
+        yv[q] = y2[tid + q * block_size];
+    }
+#pragma unroll
+    for (int q = 0; q < K_ITERS; ++q) {
+        const float2 tmpy  = ggml_cuda_cast<float2>(yv[q]);
+        const float  tmpx0 = ggml_cuda_cast<float>(reinterpret_cast<const nv_bfloat16 *>(&xv[q])[0]);
+        const float  tmpx1 = ggml_cuda_cast<float>(reinterpret_cast<const nv_bfloat16 *>(&xv[q])[1]);
+        ggml_cuda_mad(sumf, tmpx0, tmpy.x);
+        ggml_cuda_mad(sumf, tmpx1, tmpy.y);
+    }
+}
+#endif
+
 template <typename T, typename type_acc, int ncols_dst, int block_size, bool has_fusion = false, bool is_multi_token_id = false,
     bool tokens_in_block = false, typename T_y = float>
 static __global__ void mul_mat_vec_f(
@@ -163,6 +217,27 @@ static __global__ void mul_mat_vec_f(
                 }
             }
 
+#if defined(GGML_USE_HIP)
+            if constexpr (ncols_dst == 1 && !has_fusion && block_size == 256) {
+                switch (ncols2) {
+                    case 2 * 256: mmvf_unroll_f32_hip<2, float, float2, block_size>(x2, y2, tid, sumf[0]); break;
+                    case 3 * 256: mmvf_unroll_f32_hip<3, float, float2, block_size>(x2, y2, tid, sumf[0]); break;
+                    case 4 * 256: mmvf_unroll_f32_hip<4, float, float2, block_size>(x2, y2, tid, sumf[0]); break;
+                    case 5 * 256: mmvf_unroll_f32_hip<5, float, float2, block_size>(x2, y2, tid, sumf[0]); break;
+                    case 6 * 256: mmvf_unroll_f32_hip<6, float, float2, block_size>(x2, y2, tid, sumf[0]); break;
+                    case 7 * 256: mmvf_unroll_f32_hip<7, float, float2, block_size>(x2, y2, tid, sumf[0]); break;
+                    case 8 * 256: mmvf_unroll_f32_hip<8, float, float2, block_size>(x2, y2, tid, sumf[0]); break;
+                    default:
+                        for (int col2 = tid; col2 < ncols2; col2 += block_size) {
+                            const float2 tmpx = x2[col2];
+                            const float2 tmpy = y2[col2];
+                            ggml_cuda_mad(sumf[0], tmpx.x, tmpy.x);
+                            ggml_cuda_mad(sumf[0], tmpx.y, tmpy.y);
+                        }
+                        break;
+                }
+            } else
+#endif
             for (int col2 = tid; col2 < ncols2; col2 += block_size) {
                 const float2 tmpx = x2[col2];
                 float2 tmpx_gate = make_float2(0.0f, 0.0f);
@@ -197,6 +272,27 @@ static __global__ void mul_mat_vec_f(
             }
 
             if (std::is_same_v<type_acc, float>) {
+#if defined(GGML_USE_HIP)
+                if constexpr (ncols_dst == 1 && !has_fusion && block_size == 256) {
+                    switch (ncols2) {
+                        case 2 * 256: mmvf_unroll_f16_hip<2, float2, block_size>(x2, y2, tid, sumf[0]); break;
+                        case 3 * 256: mmvf_unroll_f16_hip<3, float2, block_size>(x2, y2, tid, sumf[0]); break;
+                        case 4 * 256: mmvf_unroll_f16_hip<4, float2, block_size>(x2, y2, tid, sumf[0]); break;
+                        case 5 * 256: mmvf_unroll_f16_hip<5, float2, block_size>(x2, y2, tid, sumf[0]); break;
+                        case 6 * 256: mmvf_unroll_f16_hip<6, float2, block_size>(x2, y2, tid, sumf[0]); break;
+                        case 7 * 256: mmvf_unroll_f16_hip<7, float2, block_size>(x2, y2, tid, sumf[0]); break;
+                        case 8 * 256: mmvf_unroll_f16_hip<8, float2, block_size>(x2, y2, tid, sumf[0]); break;
+                        default:
+                            for (int col2 = tid; col2 < ncols2; col2 += block_size) {
+                                const float2 tmpx = __half22float2(x2[col2]);
+                                const float2 tmpy = y2[col2];
+                                ggml_cuda_mad(sumf[0], tmpx.x, tmpy.x);
+                                ggml_cuda_mad(sumf[0], tmpx.y, tmpy.y);
+                            }
+                            break;
+                    }
+                } else
+#endif
                 for (int col2 = tid; col2 < ncols2; col2 += block_size) {
                     const float2 tmpx = __half22float2(x2[col2]);
                     float2 tmpx_gate = make_float2(0.0f, 0.0f);
@@ -273,6 +369,27 @@ static __global__ void mul_mat_vec_f(
                     gate_x2 = (const int *) gate_x;
                 }
             }
+            if constexpr (ncols_dst == 1 && !has_fusion && block_size == 256) {
+                switch (ncols2) {
+                    case 2 * 256: mmvf_unroll_bf16_hip<2, T_y2, block_size>(x2, y2, tid, sumf[0]); break;
+                    case 3 * 256: mmvf_unroll_bf16_hip<3, T_y2, block_size>(x2, y2, tid, sumf[0]); break;
+                    case 4 * 256: mmvf_unroll_bf16_hip<4, T_y2, block_size>(x2, y2, tid, sumf[0]); break;
+                    case 5 * 256: mmvf_unroll_bf16_hip<5, T_y2, block_size>(x2, y2, tid, sumf[0]); break;
+                    case 6 * 256: mmvf_unroll_bf16_hip<6, T_y2, block_size>(x2, y2, tid, sumf[0]); break;
+                    case 7 * 256: mmvf_unroll_bf16_hip<7, T_y2, block_size>(x2, y2, tid, sumf[0]); break;
+                    case 8 * 256: mmvf_unroll_bf16_hip<8, T_y2, block_size>(x2, y2, tid, sumf[0]); break;
+                    default:
+                        for (int col2 = tid; col2 < ncols2; col2 += block_size) {
+                            const int tmpx = x2[col2];
+                            const float2 tmpy = ggml_cuda_cast<float2>(y2[col2]);
+                            const float tmpx0 = ggml_cuda_cast<float>(reinterpret_cast<const nv_bfloat16 *>(&tmpx)[0]);
+                            const float tmpx1 = ggml_cuda_cast<float>(reinterpret_cast<const nv_bfloat16 *>(&tmpx)[1]);
+                            ggml_cuda_mad(sumf[0], tmpx0, tmpy.x);
+                            ggml_cuda_mad(sumf[0], tmpx1, tmpy.y);
+                        }
+                        break;
+                }
+            } else
             for (int col2 = tid; col2 < ncols2; col2 += block_size) {
                 const int tmpx = x2[col2];
                 int tmpx_gate = 0;
