@@ -39,7 +39,6 @@ struct ggml_cuda_graph_instance {
 };
 #endif // USE_CUDA_GRAPH
 
-
 struct ggml_cuda_concurrent_event {
     std::vector<cudaEvent_t> join_events;
     cudaEvent_t              fork_event = nullptr;
@@ -289,6 +288,7 @@ struct ggml_cuda_graph {
         ggml_type node_src_types[GGML_MAX_SRC];
         int64_t   node_src_ne[GGML_MAX_SRC][GGML_MAX_DIMS];
         size_t    node_src_nb[GGML_MAX_SRC][GGML_MAX_DIMS];
+        ggml_type node_src_type[GGML_MAX_SRC];
     };
     std::vector<node_properties> node_props;
 
