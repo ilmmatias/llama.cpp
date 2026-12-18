@@ -1817,8 +1817,9 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
     // can launch them asynchronously on GPU while CPU executes the synchronous split.
     std::vector<bool> force_split_before((size_t) graph->n_nodes, false);
     std::vector<bool> mark_overlap_prefix((size_t) graph->n_nodes, false);
-    if (sched->n_copies == 1 && !sched->callback_eval && !sched->callback_copy && graph->n_nodes > 0) {
+    if (sched->n_copies == 1 && !sched->callback_eval && graph->n_nodes > 0) {
         std::vector<uint32_t> blocked_epoch(sched->hash_set.size, 0);
+        std::vector<int> seen_gpu_bid(sched->hash_set.size, -1);
         std::vector<struct ggml_tensor *> hoisted;
         std::vector<struct ggml_tensor *> unhoisted;
         uint32_t cur_epoch = 0;
@@ -1835,6 +1836,14 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
             }
             const int bid = tensor_backend_id(graph->nodes[i]);
             if (!is_sync_cpu(bid)) {
+                if (bid >= 0) {
+                    struct ggml_tensor * gnode = graph->nodes[i];
+                    for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                        if (gnode->src[s] != NULL && !ggml_backend_sched_is_host_weight(gnode->src[s])) {
+                            seen_gpu_bid[hash_id(gnode->src[s])] = bid;
+                        }
+                    }
+                }
                 ++i;
                 continue;
             }
@@ -1854,16 +1863,28 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                 continue;
             }
             const int gpu_start = i;
-            const int gpu_limit = std::min(graph->n_nodes, gpu_start + 64);
+            const int gpu_limit = std::min(graph->n_nodes, gpu_start + 256);
 
             ++cur_epoch;
             for (int p = cpu_start; p < gpu_start; ++p) {
                 blocked_epoch[hash_id(graph->nodes[p])] = cur_epoch;
             }
 
+            const auto is_side_effect_op = [](const struct ggml_tensor * t) {
+                return t->op == GGML_OP_CPY || t->op == GGML_OP_SET || t->op == GGML_OP_SET_ROWS ||
+                       (t->view_src != NULL && !ggml_is_view_op(t->op));
+            };
+            const auto base_tensor = [](const struct ggml_tensor * t) {
+                while (t != NULL && t->view_src != NULL) {
+                    t = t->view_src;
+                }
+                return t;
+            };
+
             hoisted.clear();
             unhoisted.clear();
             int n_compute_hoisted = 0;
+            bool unhoisted_has_side_effect = false;
             int scan_end = gpu_start;
             for (; scan_end < gpu_limit; ++scan_end) {
                 struct ggml_tensor * node = graph->nodes[scan_end];
@@ -1871,9 +1892,33 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                     break;
                 }
                 const size_t nid = hash_id(node);
-                if (node->op == GGML_OP_CPY || node->op == GGML_OP_SET || node->op == GGML_OP_SET_ROWS ||
-                        (node->view_src != NULL && !ggml_is_view_op(node->op))) {
+                const bool side_effect = is_side_effect_op(node);
+                if (side_effect && unhoisted_has_side_effect) {
                     break;
+                }
+                if (side_effect && !unhoisted.empty()) {
+                    const struct ggml_tensor * w_base = node->view_src != NULL ? base_tensor(node->view_src) :
+                        (node->op == GGML_OP_CPY ? base_tensor(node->src[1]) :
+                         (node->op == GGML_OP_SET ? base_tensor(node->src[0]) : base_tensor(node->src[2])));
+                    bool alias_conflict = false;
+                    for (const struct ggml_tensor * u : unhoisted) {
+                        if (base_tensor(u) == w_base) {
+                            alias_conflict = true;
+                            break;
+                        }
+                        for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                            if (u->src[s] != NULL && base_tensor(u->src[s]) == w_base) {
+                                alias_conflict = true;
+                                break;
+                            }
+                        }
+                        if (alias_conflict) {
+                            break;
+                        }
+                    }
+                    if (alias_conflict) {
+                        break;
+                    }
                 }
                 bool can_hoist = (node->op != GGML_OP_NONE) &&
                                  ((node->flags & GGML_TENSOR_FLAG_OUTPUT) == 0);
@@ -1901,7 +1946,8 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                             break;
                         }
                         const int src_bid = tensor_backend_id(src);
-                        if (src_bid != gpu_bid && !ggml_backend_sched_buffer_supported(sched, src, gpu_bid)) {
+                        if (src_bid != gpu_bid && !ggml_backend_sched_buffer_supported(sched, src, gpu_bid) &&
+                                !(seen_gpu_bid[hash_id(src)] == gpu_bid && !ggml_backend_sched_is_host_weight(src))) {
                             can_hoist = false;
                             break;
                         }
@@ -1916,6 +1962,9 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                     blocked_epoch[nid] = cur_epoch;
                     if (node->view_src != NULL) {
                         blocked_epoch[hash_id(node->view_src)] = cur_epoch;
+                    }
+                    if (side_effect) {
+                        unhoisted_has_side_effect = true;
                     }
                     unhoisted.push_back(node);
                 }
@@ -1940,6 +1989,16 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                 if (first_hoist_compute >= 0 && first_unhoist_compute >= 0) {
                     mark_overlap_prefix[first_hoist_compute] = true;
                     force_split_before[first_unhoist_compute] = true;
+                }
+            }
+            for (int k = gpu_start; k < scan_end; ++k) {
+                struct ggml_tensor * gnode = graph->nodes[k];
+                if (!ggml_is_view_op(gnode->op) && tensor_backend_id(gnode) == gpu_bid) {
+                    for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                        if (gnode->src[s] != NULL && !ggml_backend_sched_is_host_weight(gnode->src[s])) {
+                            seen_gpu_bid[hash_id(gnode->src[s])] = gpu_bid;
+                        }
+                    }
                 }
             }
             i = scan_end;
@@ -2087,13 +2146,23 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
         split->i_end = graph->n_nodes;
         sched->n_splits = i_split + 1;
 
+        int n_overlapped_splits = 0;
+        int n_overlapped_nodes = 0;
         for (int s = 0; s < sched->n_splits; ++s) {
             if (sched->splits[s].can_overlap_prev_cpu) {
                 const bool prev_is_sync_cpu = s > 0 && sched->backends[sched->splits[s - 1].backend_id]->iface.synchronize == NULL;
                 if (!prev_is_sync_cpu || sched->splits[s].n_inputs != 0) {
                     sched->splits[s].can_overlap_prev_cpu = false;
+                } else {
+                    ++n_overlapped_splits;
+                    n_overlapped_nodes += sched->splits[s].i_end - sched->splits[s].i_start;
                 }
             }
+        }
+        static const bool overlap_debug = getenv("GGML_SCHED_OVERLAP_DEBUG") != NULL && atoi(getenv("GGML_SCHED_OVERLAP_DEBUG")) != 0;
+        if (overlap_debug) {
+            fprintf(stderr, "ggml_backend_sched: n_splits=%d overlapped_splits=%d overlapped_nodes=%d\n",
+                sched->n_splits, n_overlapped_splits, n_overlapped_nodes);
         }
     }
 
@@ -2663,6 +2732,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         struct ggml_backend_sched_split * split = &splits[split_id];
         int split_backend_id = split->backend_id;
         ggml_backend_t split_backend = sched->backends[split_backend_id];
+
 
         if (split_backend->iface.synchronize == NULL && pending_upload != NULL &&
                 (prev_backend_id < 0 || sched->backends[prev_backend_id] != pending_upload ||
