@@ -589,6 +589,44 @@ static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_q8_0(
     return sum;
 }
 
+template <int D, int nthreads>
+static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_znq7_s(
+    const char * GGML_CUDA_RESTRICT K_c, const void * GGML_CUDA_RESTRICT Q_v, const int * GGML_CUDA_RESTRICT Q_q8, const void * GGML_CUDA_RESTRICT Q_ds_v) {
+
+    GGML_UNUSED(Q_v);
+    float sum = 0.0f;
+
+#pragma unroll
+    for (int k_KQ_0 = 0; k_KQ_0 < int(D/sizeof(int)); k_KQ_0 += nthreads) {
+        const int k_KQ = k_KQ_0 + (nthreads == WARP_SIZE ? threadIdx.x : threadIdx.x % nthreads);
+
+        const int ib  = k_KQ / (QK_ZNQ / 4);
+        const int sub = k_KQ % (QK_ZNQ / 4);
+
+        const uint8_t * bp = reinterpret_cast<const uint8_t *>(K_c) + size_t(ib) * sizeof(block_znq7_s);
+        uint32_t hdr;
+        ggml_cuda_memcpy_1<4, 4>(&hdr, bp);
+        const float d = znq_scale_cuda(hdr & 0xffu);
+        const int book = (hdr >> (8 + 3 * sub)) & 7;
+
+        const uint32_t * qs_u32 = reinterpret_cast<const uint32_t *>(bp + 4);
+        const int word_idx = (3 * sub) >> 2;
+        const int shift    = ((3 * sub) & 3) * 8;
+        uint32_t codes = qs_u32[word_idx] >> shift;
+        if (shift > 8) {
+            codes |= qs_u32[word_idx + 1] << (32 - shift);
+        }
+        const int q = znq6_pack4_codes_cuda<4, 3>(codes, book, nullptr);
+
+        const float2 * Q_ds = (const float2 *) Q_ds_v;
+        const float Q_d = Q_ds[k_KQ_0/nthreads].x;
+
+        sum += vec_dot_q8_0_q8_1_impl<float, 1>(&q, &Q_q8[k_KQ_0/nthreads], d, Q_d);
+    }
+
+    return sum;
+}
+
 template <typename Tds, int ni>
 static __device__ __forceinline__ void quantize_q8_1_to_shared(
     const float * GGML_CUDA_RESTRICT x, const float scale, int * GGML_CUDA_RESTRICT yq32, void * GGML_CUDA_RESTRICT yds) {
@@ -901,6 +939,51 @@ static __device__ __forceinline__ void dequantize_V_q8_0(const void * GGML_CUDA_
     }
 }
 
+template <typename T, int ne>
+static __device__ __forceinline__ void dequantize_V_znq7_s(const void * GGML_CUDA_RESTRICT vx, void * GGML_CUDA_RESTRICT dst, const int64_t i0) {
+    static_assert(ne % 4 == 0, "bad ne");
+
+#pragma unroll
+    for (int l0 = 0; l0 < ne; l0 += 4) {
+        const int64_t col = i0 + l0;
+        const int64_t ib  = col / QK_ZNQ;
+        const int     sub = (col % QK_ZNQ) >> 2;
+
+        const uint8_t * bp = reinterpret_cast<const uint8_t *>(vx) + size_t(ib) * sizeof(block_znq7_s);
+        uint32_t hdr;
+        ggml_cuda_memcpy_1<4, 4>(&hdr, bp);
+        const float d = znq_scale_cuda(hdr & 0xffu);
+        const int book = (hdr >> (8 + 3 * sub)) & 7;
+
+        const uint32_t * qs_u32 = reinterpret_cast<const uint32_t *>(bp + 4);
+        const int word_idx = (3 * sub) >> 2;
+        const int shift    = ((3 * sub) & 3) * 8;
+        uint32_t codes = qs_u32[word_idx] >> shift;
+        if (shift > 8) {
+            codes |= qs_u32[word_idx + 1] << (32 - shift);
+        }
+        const int q = znq6_pack4_codes_cuda<4, 3>(codes, book, nullptr);
+        const int8_t * qs = reinterpret_cast<const int8_t *>(&q);
+
+        if constexpr (std::is_same<T, half>::value) {
+#ifdef FP16_AVAILABLE
+            const half2 dh2 = __half2half2(__float2half_rn(d));
+            ((half2 *) dst)[l0/2 + 0] = dh2 * make_half2(qs[0], qs[1]);
+            ((half2 *) dst)[l0/2 + 1] = dh2 * make_half2(qs[2], qs[3]);
+#else
+            NO_DEVICE_CODE;
+#endif // FP16_AVAILABLE
+        } else if constexpr (std::is_same<T, float>::value) {
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                ((float *) dst)[l0 + k] = d * qs[k];
+            }
+        } else {
+            static_assert(std::is_same_v<T, void>, "unsupported type");
+        }
+    }
+}
+
 template <int warp_size, int nwarps, int I, int J, int stride_tile,
               bool use_cp_async, bool oob_check, bool use_sparse, bool KV_indirection, bool use_swizzle,
               typename T_src, typename T_dst>
@@ -1166,6 +1249,8 @@ constexpr __device__ vec_dot_KQ_t get_vec_dot_KQ() {
         return vec_dot_fattn_vec_KQ_bf16<D, nthreads>;
     } else if constexpr (type_K == GGML_TYPE_F8_E4M3) {
         return vec_dot_fattn_vec_KQ_f8_e4m3<D, nthreads>;
+    } else if constexpr (type_K == GGML_TYPE_ZNQ7_S) {
+        return vec_dot_fattn_vec_KQ_znq7_s<D, nthreads>;
     } else {
         static_assert(type_K == -1, "bad type");
         return nullptr;
@@ -1190,6 +1275,8 @@ constexpr __device__ dequantize_V_t get_dequantize_V() {
         return dequantize_V_bf16<float, ne>;
     } else if constexpr (type_V == GGML_TYPE_F8_E4M3) {
         return dequantize_V_f8_e4m3<T, ne>;
+    } else if constexpr (type_V == GGML_TYPE_ZNQ7_S) {
+        return dequantize_V_znq7_s<T, ne>;
     } else {
         static_assert(type_V == -1, "bad type");
         return nullptr;
