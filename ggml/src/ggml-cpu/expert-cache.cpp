@@ -124,6 +124,7 @@ struct expert_cache_merge {
     void * saved_ids_data = nullptr;
     ggml_gallocr_t allocator = nullptr;
     ggml_backend_event_t copied = nullptr;
+    ggml_backend_event_t dst_ready = nullptr;
     int64_t output_capacity = 0;
     int64_t expert_capacity = 0;
     int64_t token_capacity = 1;
@@ -152,6 +153,7 @@ struct expert_cache_merge {
     }
 
     ~expert_cache_merge() {
+        ggml_backend_event_free(dst_ready);
         ggml_backend_event_free(copied);
         ggml_gallocr_free(allocator);
         ggml_free(ctx);
@@ -215,6 +217,8 @@ struct expert_cache_layer {
     int64_t ffn_dim = 0;
     int64_t output_dim = 0;
     enum ggml_glu_op glu_op = GGML_GLU_OP_COUNT;
+    bool is_relu_sqr = false;
+    float relu_clamp = 0.0f;
     std::array<uint8_t, GGML_MAX_OP_PARAMS> glu_params = {};
     std::array<uint8_t, GGML_MAX_OP_PARAMS> gate_params = {};
     std::array<uint8_t, GGML_MAX_OP_PARAMS> gate_up_params = {};
@@ -930,13 +934,26 @@ public:
             const int v = std::atoi(env);
             prefill_stream_min = v > 0 ? v : 0;
         }
+        bool manual_prefill_pct = false;
         if (const char * env = std::getenv("LLAMA_EXPERT_CACHE_PREFILL_GPU_PCT")) {
             const int v = std::atoi(env);
             prefill_gpu_miss_pct = std::max(0, std::min(100, v));
+            manual_prefill_pct = true;
         }
         if (const char * env = std::getenv("LLAMA_EXPERT_CACHE_PREFILL_HIT_PCT")) {
             const int v = std::atoi(env);
             prefill_hit_pct = std::max(0, std::min(100, v));
+            manual_prefill_pct = true;
+        }
+        if (const char * env = std::getenv("LLAMA_EXPERT_CACHE_PREFILL_AUTO")) {
+            prefill_auto_tune = std::atoi(env) != 0;
+        } else {
+            prefill_auto_tune = !manual_prefill_pct;
+        }
+        if (prefill_auto_tune) {
+            prefill_auto_load = 50.0;
+            prefill_hit_pct = 50;
+            prefill_gpu_miss_pct = 0;
         }
         if (const char * env = std::getenv("LLAMA_EXPERT_CACHE_PREFILL_F16")) {
             prefill_hits_f16 = std::atoi(env) != 0;
@@ -1012,7 +1029,7 @@ public:
         }
         if (prefill_profile && prof_layers > 0) {
             fprintf(stderr,
-                    "expert_cache prefill profile (%llu layers): begin=%.1fms gpu=%.1fms wait=%.1fms scatter=%.1fms obs=%.1fms (avg hit_routes=%.1f/%.1f n_ids=%.0f miss_exp=%.1f)\n",
+                    "expert_cache prefill profile (%llu layers): begin=%.1fms gpu=%.1fms wait=%.1fms scatter=%.1fms obs=%.1fms (avg hit_routes=%.1f/%.1f n_ids=%.0f miss_exp=%.1f hit_pct=%d gpu_pct=%d%s)\n",
                     (unsigned long long) prof_layers,
                     (double) prof_begin_us / 1000.0,
                     (double) prof_gpu_us / 1000.0,
@@ -1022,7 +1039,10 @@ public:
                     (double) prof_hit_routes / (double) prof_layers,
                     (double) prof_total_routes / (double) prof_layers,
                     (double) prof_n_ids / (double) prof_layers,
-                    (double) prof_miss_experts / (double) prof_layers);
+                    (double) prof_miss_experts / (double) prof_layers,
+                    prefill_hit_pct,
+                    prefill_gpu_miss_pct,
+                    prefill_auto_tune ? " [auto]" : "");
         }
         if (compute_backend != nullptr) {
             ggml_backend_synchronize(compute_backend);
@@ -1280,6 +1300,10 @@ public:
 
         GGML_ASSERT(merge != nullptr);
         auto & m = *merge;
+        if (backend != compute_backend && m.dst_ready != nullptr) {
+            ggml_backend_event_record(m.dst_ready, backend);
+            ggml_backend_event_wait(compute_backend, m.dst_ready);
+        }
         if (m.direct_output != nullptr && ggml_nbytes(m.direct_output) == ggml_nbytes(dst) && ggml_is_contiguous(dst)) {
             ggml_backend_tensor_copy_async(compute_backend, compute_backend, m.direct_output, dst);
         } else {
@@ -1459,11 +1483,41 @@ public:
             need_wait = !layer.active_prefill_waited;
         }
         if (need_wait) {
-            const auto t0 = prefill_profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+            const bool measure = prefill_profile || prefill_auto_tune;
+            const auto t0 = measure ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             wait_prefill_dispatch();
             if (prefill_profile) {
                 const auto t1 = std::chrono::steady_clock::now();
                 prof_wait_us += (uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count();
+            }
+            if (prefill_auto_tune) {
+                auto & r = prefill_ring;
+                if (r.last_has_hits && !r.last_alloc_spike && r.last_n_tokens >= 64) {
+                    const double cpu_us = (double) std::chrono::duration_cast<std::chrono::microseconds>(t0 - r.last_dispatch_start).count();
+                    const double gpu_us = (double) std::chrono::duration_cast<std::chrono::microseconds>(r.last_gpu_done - r.last_dispatch_start).count();
+                    const double max_us = std::max(cpu_us, gpu_us);
+                    if (max_us >= 200.0) {
+                        const double err = (cpu_us - gpu_us) / max_us;
+                        if (std::fabs(err) >= 0.05) {
+                            std::lock_guard<std::mutex> lock(state_mutex);
+                            ++prefill_auto_steps;
+                            const double gain = prefill_auto_steps <= 28 ? 35.0 : 12.0;
+                            const double max_step = prefill_auto_steps <= 28 ? 20.0 : 5.0;
+                            double step = std::max(-max_step, std::min(max_step, err * gain));
+                            if (prefill_auto_load > 100.0 || (prefill_auto_load >= 100.0 && step > 0.0)) {
+                                step *= 0.5;
+                            }
+                            prefill_auto_load = std::max(10.0, std::min(160.0, prefill_auto_load + step));
+                            if (prefill_auto_load <= 100.0) {
+                                prefill_hit_pct = (int) std::lround(prefill_auto_load);
+                                prefill_gpu_miss_pct = 0;
+                            } else {
+                                prefill_hit_pct = 100;
+                                prefill_gpu_miss_pct = (int) std::lround(prefill_auto_load - 100.0);
+                            }
+                        }
+                    }
+                }
             }
             layer_ptr->active_prefill_waited = true;
         }
@@ -1890,6 +1944,8 @@ private:
         const bool checked = layer.checked;
         const bool projection = layer.projection_only;
         const auto dimensions = std::array<int64_t, 4>{ layer.n_expert_used, layer.input_dim, layer.ffn_dim, layer.output_dim };
+        const bool was_relu_sqr = layer.is_relu_sqr;
+        const float was_relu_clamp = layer.relu_clamp;
         const auto glu_params = layer.glu_params;
         const auto gate_params = layer.gate_params;
         const auto up_params = layer.up_params;
@@ -1906,6 +1962,7 @@ private:
         }
         const auto new_dimensions = std::array<int64_t, 4>{ layer.n_expert_used, layer.input_dim, layer.ffn_dim, layer.output_dim };
         if (!checked || projection != layer.projection_only || dimensions != new_dimensions ||
+            was_relu_sqr != layer.is_relu_sqr || was_relu_clamp != layer.relu_clamp ||
             glu_params != layer.glu_params || gate_params != layer.gate_params || up_params != layer.up_params ||
             gate_up_params != layer.gate_up_params || down_params != layer.down_params) {
             for (auto & t : layer.templates) {
@@ -1932,9 +1989,18 @@ private:
         }
     }
 
+    static ggml_tensor * apply_relu_sqr(ggml_context * ctx, ggml_tensor * x, float limit) {
+        if (limit > 0.0f) {
+            x = ggml_scale(ctx, ggml_tanh(ctx, ggml_scale(ctx, x, 1.0f / limit)), limit);
+        }
+        return ggml_sqr(ctx, ggml_relu(ctx, x));
+    }
+
     void detect_locked(expert_cache_layer & layer, const ggml_tensor * down_op) {
         layer.checked = true;
         layer.compatible = false;
+        layer.is_relu_sqr = false;
+        layer.relu_clamp = 0.0f;
 
         if (layer.down == nullptr) {
             return;
@@ -1944,6 +2010,63 @@ private:
         }
 
         const ggml_tensor * act = down_op->src[1];
+        if (act->op == GGML_OP_SQR &&
+            layer.gate_up == nullptr && layer.gate == nullptr && layer.up != nullptr) {
+            const ggml_tensor * relu_op = act->src[0];
+            if (relu_op == nullptr || relu_op->op != GGML_OP_UNARY || ggml_get_unary_op(relu_op) != GGML_UNARY_OP_RELU) {
+                return;
+            }
+            const ggml_tensor * up_op = relu_op->src[0];
+            float clamp_limit = 0.0f;
+            if (up_op != nullptr && up_op->op == GGML_OP_SCALE) {
+                float limit = 0.0f;
+                memcpy(&limit, up_op->op_params, sizeof(limit));
+                const ggml_tensor * tanh_op = up_op->src[0];
+                if (limit <= 0.0f || tanh_op == nullptr || tanh_op->op != GGML_OP_UNARY ||
+                    ggml_get_unary_op(tanh_op) != GGML_UNARY_OP_TANH) {
+                    return;
+                }
+                const ggml_tensor * scale_in = tanh_op->src[0];
+                if (scale_in == nullptr || scale_in->op != GGML_OP_SCALE) {
+                    return;
+                }
+                float inv_limit = 0.0f;
+                memcpy(&inv_limit, scale_in->op_params, sizeof(inv_limit));
+                const float prod = inv_limit * limit;
+                if (prod < 0.9999f || prod > 1.0001f) {
+                    return;
+                }
+                clamp_limit = limit;
+                up_op = scale_in->src[0];
+            }
+            if (up_op == nullptr || up_op->op != GGML_OP_MUL_MAT_ID ||
+                up_op->src[0] != layer.up || up_op->src[1] == nullptr ||
+                up_op->src[2] != down_op->src[2] ||
+                !supports_input(up_op) || !ggml_is_contiguous(up_op->src[1])) {
+                return;
+            }
+            const ggml_tensor * input = up_op->src[1];
+            if (input->ne[1] != 1 || input->ne[2] != down_op->src[2]->ne[1] || input->ne[3] != 1 ||
+                up_op->ne[2] != input->ne[2] || down_op->ne[2] != input->ne[2] ||
+                act->ne[0] != up_op->ne[0] || act->ne[1] != up_op->ne[1] ||
+                down_op->ne[1] != down_op->src[2]->ne[0]) {
+                return;
+            }
+            layer.n_expert_used = down_op->src[2]->ne[0];
+            if (layer.n_expert_used <= 0 || layer.n_expert_used > 64) {
+                return;
+            }
+            layer.input_dim = input->ne[0];
+            layer.ffn_dim = act->ne[0];
+            layer.output_dim = down_op->ne[0];
+            layer.is_relu_sqr = true;
+            layer.relu_clamp = clamp_limit;
+            memcpy(layer.up_params.data(), up_op->op_params, GGML_MAX_OP_PARAMS);
+            memcpy(layer.down_params.data(), down_op->op_params, GGML_MAX_OP_PARAMS);
+            layer.compatible = true;
+            return;
+        }
+
         if (act->op != GGML_OP_GLU || act->src[0] == nullptr || act->src[1] == nullptr) {
             return;
         }
@@ -2113,6 +2236,7 @@ private:
                 return ggml_backend_supports_op(compute_backend, probe);
             };
             t->input_q8 = layer.cache_gate_up ? supports_q8(layer.cache_gate_up, layer.gate_up_params) :
+                layer.is_relu_sqr ? supports_q8(layer.cache_up, layer.up_params) :
                 supports_q8(layer.cache_gate, layer.gate_params) && supports_q8(layer.cache_up, layer.up_params);
             if (!t->input_q8) {
                 t->input = ggml_new_tensor_3d(t->ctx, GGML_TYPE_F32, layer.input_dim, 1, batch_size);
@@ -2157,6 +2281,10 @@ private:
                     n_ff * gate_up->nb[0]);
 
             act = ggml_glu_split(t->ctx, gate, up, layer.glu_op);
+        } else if (layer.is_relu_sqr) {
+            auto * up = ggml_mul_mat_id(t->ctx, layer.cache_up, t->input, t->ids);
+            memcpy(up->op_params, layer.up_params.data(), GGML_MAX_OP_PARAMS);
+            act = apply_relu_sqr(t->ctx, up, layer.relu_clamp);
         } else {
             auto * gate = ggml_mul_mat_id(t->ctx, layer.cache_gate, t->input, t->ids);
             auto * up   = ggml_mul_mat_id(t->ctx, layer.cache_up,   t->input, t->ids);
@@ -2166,7 +2294,9 @@ private:
             act = ggml_glu_split(t->ctx, gate, up, layer.glu_op);
         }
 
-        memcpy(act->op_params, layer.glu_params.data(), GGML_MAX_OP_PARAMS);
+        if (!layer.is_relu_sqr) {
+            memcpy(act->op_params, layer.glu_params.data(), GGML_MAX_OP_PARAMS);
+        }
 
         t->output = ggml_mul_mat_id(t->ctx, layer.cache_down, act, t->ids);
         memcpy(t->output->op_params, layer.down_params.data(), GGML_MAX_OP_PARAMS);
@@ -2254,7 +2384,8 @@ private:
             m->ctx = ggml_init(params);
             m->allocator = ggml_gallocr_new(device_buft);
             m->copied = ggml_backend_event_new(ggml_backend_get_device(compute_backend));
-            if (m->ctx == nullptr || m->allocator == nullptr || m->copied == nullptr) {
+            m->dst_ready = ggml_backend_event_new(ggml_backend_get_device(compute_backend));
+            if (m->ctx == nullptr || m->allocator == nullptr || m->copied == nullptr || m->dst_ready == nullptr) {
                 return false;
             }
             merge = std::move(m);
@@ -3321,6 +3452,7 @@ private:
         ggml_type reserved_gate_type = GGML_TYPE_COUNT;
         ggml_type reserved_down_type = GGML_TYPE_COUNT;
         bool reserved_has_gate_up = false;
+        bool reserved_is_relu_sqr = false;
 
         ggml_gallocr_t hits_graph_alloc = nullptr;
         ggml_context * hits_graph_ctx = nullptr;
@@ -3332,6 +3464,7 @@ private:
         ggml_type hits_reserved_gate_type = GGML_TYPE_COUNT;
         ggml_type hits_reserved_down_type = GGML_TYPE_COUNT;
         bool hits_reserved_has_gate_up = false;
+        bool hits_reserved_is_relu_sqr = false;
         bool hits_reserved_f16 = false;
 
         std::thread dispatch_thread;
@@ -3341,6 +3474,11 @@ private:
         bool dispatch_stop = false;
         bool dispatch_busy = false;
         prefill_dispatch_job dispatch_job;
+        std::chrono::steady_clock::time_point last_dispatch_start{};
+        std::chrono::steady_clock::time_point last_gpu_done{};
+        int64_t last_n_tokens = 0;
+        bool last_has_hits = false;
+        bool last_alloc_spike = false;
 
         std::vector<std::thread> unpack_threads;
         std::mutex unpack_mutex;
@@ -3564,6 +3702,10 @@ private:
             ggml_tensor * up   = ggml_view_3d(ctx, gate_up, n_ff, gate_up->ne[1], gate_up->ne[2],
                     gate_up->nb[1], gate_up->nb[2], n_ff * gate_up->nb[0]);
             act = ggml_glu_split(ctx, gate, up, layer.glu_op);
+        } else if (layer.is_relu_sqr) {
+            ggml_tensor * up = ggml_mul_mat_id(ctx, layer.cache_up, out_input, out_ids);
+            memcpy(up->op_params, layer.up_params.data(), GGML_MAX_OP_PARAMS);
+            act = apply_relu_sqr(ctx, up, layer.relu_clamp);
         } else {
             ggml_tensor * gate = ggml_mul_mat_id(ctx, layer.cache_gate, out_input, out_ids);
             ggml_tensor * up   = ggml_mul_mat_id(ctx, layer.cache_up,   out_input, out_ids);
@@ -3571,13 +3713,15 @@ private:
             memcpy(up->op_params,   layer.up_params.data(),   GGML_MAX_OP_PARAMS);
             act = ggml_glu_split(ctx, gate, up, layer.glu_op);
         }
-        memcpy(act->op_params, layer.glu_params.data(), GGML_MAX_OP_PARAMS);
+        if (!layer.is_relu_sqr) {
+            memcpy(act->op_params, layer.glu_params.data(), GGML_MAX_OP_PARAMS);
+        }
 
         ggml_tensor * down_out = ggml_mul_mat_id(ctx, layer.cache_down, act, out_ids);
         memcpy(down_out->op_params, layer.down_params.data(), GGML_MAX_OP_PARAMS);
         out_result = cast_f16 ? ggml_cast(ctx, down_out, GGML_TYPE_F16) : down_out;
 
-        ggml_cgraph * graph = ggml_new_graph_custom(ctx, 16, false);
+        ggml_cgraph * graph = ggml_new_graph_custom(ctx, 24, false);
         ggml_build_forward_expand(graph, out_result);
         return graph;
     }
@@ -3608,6 +3752,13 @@ private:
             ggml_tensor * gate = ggml_view_2d(ctx, gate_up, n_ff, k_tokens, gate_up->nb[1], 0);
             ggml_tensor * up   = ggml_view_2d(ctx, gate_up, n_ff, k_tokens, gate_up->nb[1], n_ff * gate_up->nb[0]);
             act = ggml_glu_split(ctx, gate, up, layer.glu_op);
+        } else if (layer.is_relu_sqr) {
+            ggml_tensor * w_u = ggml_new_tensor_2d(ctx, layer.up->type, layer.up->ne[0], layer.up->ne[1]);
+            w_u->data   = w_up_data;
+            w_u->buffer = w_up_buf;
+            ggml_tensor * up = ggml_mul_mat(ctx, w_u, x);
+            memcpy(up->op_params, layer.up_params.data(), GGML_MAX_OP_PARAMS);
+            act = apply_relu_sqr(ctx, up, layer.relu_clamp);
         } else {
             ggml_tensor * w_g = ggml_new_tensor_2d(ctx, layer.gate->type, layer.gate->ne[0], layer.gate->ne[1]);
             w_g->data   = w_gate_data;
@@ -3621,7 +3772,9 @@ private:
             memcpy(up->op_params,   layer.up_params.data(),   GGML_MAX_OP_PARAMS);
             act = ggml_glu_split(ctx, gate, up, layer.glu_op);
         }
-        memcpy(act->op_params, layer.glu_params.data(), GGML_MAX_OP_PARAMS);
+        if (!layer.is_relu_sqr) {
+            memcpy(act->op_params, layer.glu_params.data(), GGML_MAX_OP_PARAMS);
+        }
 
         ggml_tensor * w_d = ggml_new_tensor_2d(ctx, layer.down->type, layer.down->ne[0], layer.down->ne[1]);
         w_d->data   = w_down_data;
@@ -3629,7 +3782,7 @@ private:
         out_result = ggml_mul_mat(ctx, w_d, act);
         memcpy(out_result->op_params, layer.down_params.data(), GGML_MAX_OP_PARAMS);
 
-        ggml_cgraph * graph = ggml_new_graph_custom(ctx, 16, false);
+        ggml_cgraph * graph = ggml_new_graph_custom(ctx, 24, false);
         ggml_build_forward_expand(graph, out_result);
         return graph;
     }
@@ -3859,9 +4012,12 @@ private:
             }
 
             ggml_backend_synchronize(compute_backend);
-            if (prefill_profile) {
+            if (prefill_profile || prefill_auto_tune) {
                 const auto t_gpu1 = std::chrono::steady_clock::now();
-                prof_gpu_us += (uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(t_gpu1 - t_gpu0).count();
+                r.last_gpu_done = t_gpu1;
+                if (prefill_profile) {
+                    prof_gpu_us += (uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(t_gpu1 - t_gpu0).count();
+                }
             }
 
             {
@@ -4035,7 +4191,7 @@ private:
     bool ensure_prefill_hits_graph_locked(const expert_cache_layer & layer, int64_t n_ids, int64_t max_chunk_tokens, bool cast_f16) {
         auto & r = prefill_ring;
         const bool has_gu = layer.cache_gate_up != nullptr;
-        const ggml_type gtype = has_gu ? layer.cache_gate_up->type : layer.cache_gate->type;
+        const ggml_type gtype = has_gu ? layer.cache_gate_up->type : (layer.cache_gate ? layer.cache_gate->type : layer.cache_up->type);
         const ggml_type dtype = layer.cache_down->type;
         if (r.hits_graph_alloc != nullptr && r.hits_graph_ctx != nullptr &&
             r.hits_reserved_input_dim >= layer.input_dim &&
@@ -4044,13 +4200,14 @@ private:
             r.hits_reserved_n_ids >= n_ids &&
             r.hits_reserved_chunk_tokens >= max_chunk_tokens &&
             r.hits_reserved_has_gate_up == has_gu &&
+            r.hits_reserved_is_relu_sqr == layer.is_relu_sqr &&
             r.hits_reserved_gate_type == gtype &&
             r.hits_reserved_down_type == dtype &&
             r.hits_reserved_f16 == cast_f16) {
             return true;
         }
         if (r.hits_graph_ctx == nullptr) {
-            r.hits_graph_ctx = ggml_init({ 24 * ggml_tensor_overhead() + ggml_graph_overhead_custom(16, false) + 2048, nullptr, true });
+            r.hits_graph_ctx = ggml_init({ 32 * ggml_tensor_overhead() + ggml_graph_overhead_custom(24, false) + 2048, nullptr, true });
             if (r.hits_graph_ctx == nullptr) {
                 return false;
             }
@@ -4081,6 +4238,7 @@ private:
         r.hits_reserved_n_ids        = std::max(r.hits_reserved_n_ids,        n_ids);
         r.hits_reserved_chunk_tokens = std::max(r.hits_reserved_chunk_tokens, max_chunk_tokens);
         r.hits_reserved_has_gate_up  = has_gu;
+        r.hits_reserved_is_relu_sqr  = layer.is_relu_sqr;
         r.hits_reserved_gate_type    = gtype;
         r.hits_reserved_down_type    = dtype;
         r.hits_reserved_f16          = cast_f16;
@@ -4090,19 +4248,20 @@ private:
     bool ensure_prefill_graph_locked(const expert_cache_layer & layer) {
         auto & r = prefill_ring;
         const bool has_gu = layer.gate_up != nullptr;
-        const ggml_type gtype = has_gu ? layer.gate_up->type : layer.gate->type;
+        const ggml_type gtype = has_gu ? layer.gate_up->type : (layer.gate ? layer.gate->type : layer.up->type);
         const ggml_type dtype = layer.down->type;
         if (r.graph_alloc != nullptr && r.graph_ctx != nullptr &&
             r.reserved_input_dim >= layer.input_dim &&
             r.reserved_ffn_dim >= layer.ffn_dim &&
             r.reserved_output_dim >= layer.output_dim &&
             r.reserved_has_gate_up == has_gu &&
+            r.reserved_is_relu_sqr == layer.is_relu_sqr &&
             r.reserved_gate_type == gtype &&
             r.reserved_down_type == dtype) {
             return true;
         }
         if (r.graph_ctx == nullptr) {
-            r.graph_ctx = ggml_init({ 24 * ggml_tensor_overhead() + ggml_graph_overhead_custom(16, false) + 2048, nullptr, true });
+            r.graph_ctx = ggml_init({ 32 * ggml_tensor_overhead() + ggml_graph_overhead_custom(24, false) + 2048, nullptr, true });
             if (r.graph_ctx == nullptr) {
                 return false;
             }
@@ -4135,13 +4294,14 @@ private:
         r.reserved_ffn_dim     = std::max(r.reserved_ffn_dim,    layer.ffn_dim);
         r.reserved_output_dim  = std::max(r.reserved_output_dim, layer.output_dim);
         r.reserved_has_gate_up = has_gu;
+        r.reserved_is_relu_sqr = layer.is_relu_sqr;
         r.reserved_gate_type   = gtype;
         r.reserved_down_type   = dtype;
         return true;
     }
 
     bool run_prefill_stream_locked(expert_cache_layer & layer, const ggml_tensor * ids, ggml_tensor * op) {
-        if (layer.down == nullptr || (layer.gate_up == nullptr && (layer.gate == nullptr || layer.up == nullptr))) {
+        if (layer.down == nullptr || (layer.gate_up == nullptr && (layer.up == nullptr || (!layer.is_relu_sqr && layer.gate == nullptr)))) {
             return false;
         }
         const int64_t n_tokens = ids->ne[1];
@@ -4289,6 +4449,8 @@ private:
             return false;
         }
 
+        const bool had_miss_ring  = prefill_ring.vram_buffer != nullptr;
+        const bool had_hits_alloc = prefill_ring.hits_graph_alloc != nullptr;
         if (!ensure_prefill_ring_locked(layer, n_tokens, need_miss_ring)) {
             return false;
         }
@@ -4400,6 +4562,12 @@ private:
             prof_miss_experts += job.miss_experts.size();
         }
 
+        if (prefill_auto_tune) {
+            r.last_dispatch_start = std::chrono::steady_clock::now();
+            r.last_n_tokens       = n_tokens;
+            r.last_has_hits       = has_hits;
+            r.last_alloc_spike    = (need_miss_ring && !had_miss_ring) || (has_hits && !had_hits_alloc);
+        }
         {
             std::lock_guard<std::mutex> lock(r.dispatch_mutex);
             r.dispatch_busy = true;
@@ -4415,6 +4583,9 @@ private:
 private:
     int prefill_gpu_miss_pct = 0;
     int prefill_hit_pct = 35;
+    bool prefill_auto_tune = true;
+    double prefill_auto_load = 50.0;
+    uint64_t prefill_auto_steps = 0;
     bool prefill_hits_f16 = true;
     bool prefill_profile = false;
     bool decode_profile = false;

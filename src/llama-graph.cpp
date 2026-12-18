@@ -2038,6 +2038,12 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
     // after the NVFP4 default, so that the policy can request a higher precision
     prec_policy.apply(res, w);
 
+    if (slots == nullptr && sched != nullptr && moe_cache != nullptr && backend_cpu != nullptr && moe_cache->device(res) != nullptr) {
+        // Keep CPU expert-cache MUL_MAT_ID ops on backend_cpu so scheduler op_offload
+        // does not bypass expert_cache for non-repacked host formats (e.g. MXFP4).
+        ggml_backend_sched_set_tensor_backend(sched, res, backend_cpu);
+    }
+
     for (const auto & lora : *loras) {
         llama_adapter_lora_weight * lw = lora.first->get_weight(w);
         if (lw == nullptr) {
@@ -2584,7 +2590,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     // select experts
     ggml_tensor * selected_experts = selected_experts_in;
     if (selected_experts == nullptr) {
-        if (arch == LLM_ARCH_QWEN4EXP) {
+        if (arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_NEMOCHONK) {
             selected_experts = ggml_top_k(ctx0, selection_probs, n_expert_used); // [n_expert_used, n_tokens]
         } else {
             selected_experts = ggml_argsort_top_k(ctx0, selection_probs, n_expert_used); // [n_expert_used, n_tokens]
