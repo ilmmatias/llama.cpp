@@ -1,7 +1,7 @@
 #include "common.cuh"
 #include "convert.cuh"
 #include "fwht.cuh"
-#include "qsa-kv.cuh"
+#include "sparse-kv.cuh"
 #include "rope.cuh"
 #include "znq.cuh"
 
@@ -244,7 +244,7 @@ bool ggml_cuda_op_fwht(ggml_backend_cuda_context & ctx, const ggml_tensor * src,
     }
 }
 
-void * ggml_cuda_qsa_host_device_ptr(const ggml_tensor * tensor);
+void * ggml_cuda_sparse_host_device_ptr(const ggml_tensor * tensor);
 
 struct fwht_rope_params {
     const int32_t * pos;
@@ -637,7 +637,7 @@ void ggml_cuda_op_fwht_set_rows_fused(ggml_backend_cuda_context & ctx, const ggm
     const int64_t rows           = ggml_nrows(src);
     const int64_t fwhts_per_tok  = set_rows->ne[0] / n;
     const float   scale          = 1.0f / sqrtf(float(n));
-    char *        dst_d          = reinterpret_cast<char *>(ggml_cuda_qsa_host_device_ptr(set_rows));
+    char *        dst_d          = reinterpret_cast<char *>(ggml_cuda_sparse_host_device_ptr(set_rows));
     cudaStream_t  stream         = ctx.stream();
     const fwht_rope_params rp{};
 
@@ -660,7 +660,7 @@ void ggml_cuda_op_fwht_set_rows_fused(ggml_backend_cuda_context & ctx, const ggm
         }
     }
 
-    ggml_cuda_qsa_kv_sync_rows(ctx, set_rows, idxs);
+    ggml_cuda_sparse_kv_sync_rows(ctx, set_rows, idxs);
 }
 
 bool ggml_cuda_op_rope_fwht_supported(const ggml_tensor * rope, const ggml_tensor * fwht) {
@@ -752,7 +752,7 @@ void ggml_cuda_op_rope_fwht_set_rows_fused(
     const int64_t rows           = ggml_nrows(src);
     const int64_t fwhts_per_tok  = set_rows->ne[0] / n;
     const float   scale          = 1.0f / sqrtf(float(n));
-    char *        dst_d          = reinterpret_cast<char *>(ggml_cuda_qsa_host_device_ptr(set_rows));
+    char *        dst_d          = reinterpret_cast<char *>(ggml_cuda_sparse_host_device_ptr(set_rows));
     const fwht_rope_params rp    = make_fwht_rope_params(rope);
     cudaStream_t  stream         = ctx.stream();
 
@@ -774,5 +774,5 @@ void ggml_cuda_op_rope_fwht_set_rows_fused(
         }
     }
 
-    ggml_cuda_qsa_kv_sync_rows(ctx, set_rows, idxs);
+    ggml_cuda_sparse_kv_sync_rows(ctx, set_rows, idxs);
 }

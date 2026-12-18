@@ -40,7 +40,9 @@ public:
                      bool   unified,
                             /* layer filters */
     const layer_filter_cb & filter_attn = nullptr,
-    const layer_filter_cb & filter_recr = nullptr);
+    const layer_filter_cb & filter_recr = nullptr,
+                 uint32_t   sparse_kv_resident  = 0,
+                  int32_t   sparse_indexer_host = -1);
 
     ~llama_memory_hybrid() = default;
 

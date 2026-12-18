@@ -2,7 +2,7 @@
 #include "ggml-cuda/common.cuh"
 #include "ggml.h"
 #include "rope.cuh"
-#include "qsa-kv.cuh"
+#include "sparse-kv.cuh"
 
 template <typename D>
 static __device__ __forceinline__ void rope_store_pair(D * dst, float x0, float x1) {
@@ -558,11 +558,11 @@ void ggml_cuda_op_rope_impl(ggml_backend_cuda_context & ctx,
     const ggml_tensor * src1 = dst->src[1];
     const ggml_tensor * src2 = dst->src[2];
 
-    const float * src0_d = (const float *) (ggml_cuda_qsa_kv_is_paged(src0) ?
-            ggml_cuda_qsa_kv_device_ptr(src0) : src0->data);
+    const float * src0_d = (const float *) (ggml_cuda_sparse_kv_is_paged(src0) ?
+            ggml_cuda_sparse_kv_device_ptr(src0) : src0->data);
     const float * src1_d = (const float *)src1->data;
 
-    void *          dst_d           = ggml_cuda_qsa_kv_is_paged(dst) ? ggml_cuda_qsa_kv_device_ptr(dst) : dst->data;
+    void *          dst_d           = ggml_cuda_sparse_kv_is_paged(dst) ? ggml_cuda_sparse_kv_device_ptr(dst) : dst->data;
     const int64_t * row_indices     = nullptr;
     ggml_type       dst_type        = dst->type;
     int             set_rows_stride = 0;
@@ -570,13 +570,13 @@ void ggml_cuda_op_rope_impl(ggml_backend_cuda_context & ctx,
     if (set_rows != nullptr) {
         GGML_ASSERT(forward);
 
-        dst_d           = ggml_cuda_qsa_kv_is_paged(set_rows) ?
-                ggml_cuda_qsa_kv_device_ptr(set_rows) : set_rows->data;
+        dst_d           = ggml_cuda_sparse_kv_is_paged(set_rows) ?
+                ggml_cuda_sparse_kv_device_ptr(set_rows) : set_rows->data;
         row_indices     = (const int64_t *) set_rows->src[1]->data;
         dst_type        = set_rows->type;
         set_rows_stride = set_rows->nb[1] / ggml_type_size(set_rows->type);
     } else {
-        ggml_cuda_qsa_kv_invalidate(ctx, dst);
+        ggml_cuda_sparse_kv_invalidate(ctx, dst);
     }
 
     cudaStream_t stream = ctx.stream();
@@ -757,7 +757,7 @@ void ggml_cuda_op_rope_impl(ggml_backend_cuda_context & ctx,
     }
 
     if (set_rows != nullptr) {
-        ggml_cuda_qsa_kv_sync_rows(ctx, set_rows, set_rows->src[1]);
+        ggml_cuda_sparse_kv_sync_rows(ctx, set_rows, set_rows->src[1]);
     }
 }
 
@@ -957,8 +957,8 @@ void ggml_cuda_op_rms_norm_mul_rope_fused(ggml_backend_cuda_context & ctx,
     int             set_rows_stride = 0;
 
     if (set_rows != nullptr) {
-        dst_d           = ggml_cuda_qsa_kv_is_paged(set_rows) ?
-                ggml_cuda_qsa_kv_device_ptr(set_rows) : set_rows->data;
+        dst_d           = ggml_cuda_sparse_kv_is_paged(set_rows) ?
+                ggml_cuda_sparse_kv_device_ptr(set_rows) : set_rows->data;
         dst_type        = set_rows->type;
         row_indices     = (const int64_t *) set_rows->src[1]->data;
         set_rows_stride = set_rows->nb[1] / ggml_type_size(set_rows->type);
@@ -1033,6 +1033,6 @@ void ggml_cuda_op_rms_norm_mul_rope_fused(ggml_backend_cuda_context & ctx,
     }
 
     if (set_rows != nullptr) {
-        ggml_cuda_qsa_kv_sync_rows(ctx, set_rows, set_rows->src[1]);
+        ggml_cuda_sparse_kv_sync_rows(ctx, set_rows, set_rows->src[1]);
     }
 }

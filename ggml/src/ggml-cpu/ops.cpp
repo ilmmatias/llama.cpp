@@ -13416,10 +13416,11 @@ void ggml_compute_forward_lightning_indexer(
     const ggml_tensor * w = dst->src[2]; // weights
     const ggml_tensor * m = dst->src[3]; // mask
 
+    const bool compact_mask = (m->type == GGML_TYPE_I32);
     GGML_ASSERT(dst->type  == GGML_TYPE_F32);
     GGML_ASSERT(   q->type == GGML_TYPE_F32);
     GGML_ASSERT(   w->type == GGML_TYPE_F32);
-    GGML_ASSERT(   m->type == GGML_TYPE_F16);
+    GGML_ASSERT(   m->type == GGML_TYPE_F16 || compact_mask);
 
     GGML_TENSOR_LOCALS(int64_t, neq,  q, ne)
     GGML_TENSOR_LOCALS(size_t,  nbq,  q, nb)
@@ -13443,6 +13444,7 @@ void ggml_compute_forward_lightning_indexer(
     const int n_tokens  = q->ne[2];
     const int n_stream  = q->ne[3];
     const int n_kv      = k->ne[2];
+    const int q_offset  = ggml_get_op_params_i32(dst, 0);
 
     ggml_to_float_t const k_to_float = ggml_get_type_traits(k->type)->to_float;
     GGML_ASSERT((k->type == GGML_TYPE_F32 || k_to_float) && "lightning indexer: unsupported K-type");
@@ -13464,7 +13466,7 @@ void ggml_compute_forward_lightning_indexer(
     for (int s = 0; s < n_stream; ++s) {
         for (int t = 0; t < n_tokens; ++t) {
             const float       *   w_row =       (float *) ((char *)   w->data + t*nbw1 +        s*nbw3);
-            const ggml_fp16_t *   m_row = (ggml_fp16_t *) ((char *)   m->data + t*nbm1 + (s%nem3)*nbm3);
+            const ggml_fp16_t *   m_row = compact_mask ? nullptr : (ggml_fp16_t *) ((char *) m->data + t*nbm1 + (s%nem3)*nbm3);
             float             * dst_row =       (float *) ((char *) dst->data + t*nb1  +        s*nb3 );
             for (int ik = ir0; ik < ir1; ++ik) {
                 char * k_row = (char *) k->data + ik*nbk2 + s*nbk3;
@@ -13483,7 +13485,10 @@ void ggml_compute_forward_lightning_indexer(
                     score += MAX(qk, 0.0f) * w_row[h];
                 }
                 // apply mask
-                dst_row[ik] = score + GGML_CPU_FP16_TO_FP32(m_row[ik]);
+                const float mask_val = compact_mask
+                    ? (ggml_qsa_is_visible((const int32_t *) m->data, n_kv, ik, q_offset + t) ? 0.0f : -INFINITY)
+                    : GGML_CPU_FP16_TO_FP32(m_row[ik]);
+                dst_row[ik] = score + mask_val;
             }
         }
     }

@@ -1,8 +1,8 @@
 #include "set-rows.cuh"
 #include "cpy-utils.cuh"
-#include "qsa-kv.cuh"
+#include "sparse-kv.cuh"
 
-void * ggml_cuda_qsa_host_device_ptr(const ggml_tensor * tensor);
+void * ggml_cuda_sparse_host_device_ptr(const ggml_tensor * tensor);
 
 typedef void (*set_rows_kernel_t)(const char * src, char * dst);
 
@@ -670,7 +670,7 @@ void ggml_cuda_op_set_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     // metadata intact but hand the kernel the GPU-visible alias of mapped host
     // storage when this is the QSA raw-indexer cache.
     ggml_tensor dst_mapped = *dst;
-    dst_mapped.data = ggml_cuda_qsa_host_device_ptr(dst);
+    dst_mapped.data = ggml_cuda_sparse_host_device_ptr(dst);
 
     if (src0->type == GGML_TYPE_F32) {
         if (src1->type == GGML_TYPE_I64) {
@@ -706,5 +706,5 @@ void ggml_cuda_op_set_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         GGML_ABORT("unsupported type %s", ggml_type_name(src0->type));
     }
 
-    ggml_cuda_qsa_kv_sync_rows(ctx, dst, src1);
+    ggml_cuda_sparse_kv_sync_rows(ctx, dst, src1);
 }

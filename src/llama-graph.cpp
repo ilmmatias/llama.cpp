@@ -43,7 +43,7 @@ static ggml_tensor * build_attn_inp_kq_mask(
     // flash attention and the lightning indexer require an f16 mask
     const auto type = (cparams.flash_attn || force_f16) ? GGML_TYPE_F16 : GGML_TYPE_F32;
 
-    const bool compact = cparams.qsa_compact_mask && cparams.flash_attn &&
+    const bool compact = cparams.sparse_compact_mask && cparams.flash_attn &&
         n_stream == 1 && ubatch.n_seqs_unq == 1;
 
     ggml_tensor * res = compact ?
@@ -770,7 +770,7 @@ bool llm_graph_input_attn_kv::can_reuse_attn_mask_impl(const llm_graph_params & 
 
     if (kq_mask_vals || kq_mask_idxs) {
         const uint32_t n_stream = params.cparams.kv_unified ? 1 : params.ubatch.n_seqs_unq;
-        if (!params.cparams.qsa_compact_mask || !params.cparams.flash_attn ||
+        if (!params.cparams.sparse_compact_mask || !params.cparams.flash_attn ||
             n_stream != 1 || params.ubatch.n_seqs_unq != 1 ||
             kq_mask_n_kv != (int64_t) mctx_cur->get_n_kv() ||
             self_attn_mask.raw->ne[1] != kq_mask_n_kv + params.ubatch.n_tokens) {
@@ -3611,7 +3611,7 @@ static std::unique_ptr<llm_graph_input_attn_kv> build_attn_inp_kv_impl(
         int64_t kq_mask_cap = 0;
         const int64_t n_kv = mctx_cur->get_n_kv();
 
-        if (n_kv_rows == 0 && cparams.qsa_compact_mask && cparams.flash_attn &&
+        if (n_kv_rows == 0 && cparams.sparse_compact_mask && cparams.flash_attn &&
             n_stream == 1 && ubatch.n_seqs_unq == 1) {
             d_kq_mask = mctx_cur->get_kq_mask_dev();
             if (d_kq_mask) {

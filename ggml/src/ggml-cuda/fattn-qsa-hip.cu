@@ -73,7 +73,7 @@ static __device__ __forceinline__ float qsa_warp_max_32(float val) {
 static __device__ __forceinline__ void qsa_resolve_kv_row_ptrs(
         const char * K_data, const char * V_data, int row, int ne11,
         int64_t nb11, int64_t nb21,
-        const ggml_cuda_qsa_kv_view & K_cache, const ggml_cuda_qsa_kv_view & V_cache,
+        const ggml_cuda_sparse_kv_view & K_cache, const ggml_cuda_sparse_kv_view & V_cache,
         bool use_sparse, bool use_paged, const char * & K_row_out, const char * & V_row_out) {
     if (row < 0 || (!use_sparse && row >= ne11)) {
         K_row_out = nullptr;
@@ -107,8 +107,8 @@ static __device__ __forceinline__ void qsa_resolve_kv_row_ptrs(
         return;
     }
 
-    K_row_out = ggml_cuda_qsa_kv_address(k_addr, K_cache);
-    V_row_out = ggml_cuda_qsa_kv_address(v_addr, V_cache);
+    K_row_out = ggml_cuda_sparse_kv_address(k_addr, K_cache);
+    V_row_out = ggml_cuda_sparse_kv_address(v_addr, V_cache);
 }
 
 static __device__ __forceinline__ float qsa_eval_mask_logit(
@@ -346,7 +346,7 @@ static __global__ void flash_attn_qsa_hip_prefill(
         const int32_t ne31, const int32_t ne32, const int32_t ne33,
         const int32_t s31,  const int64_t s32,  const int64_t s33,
         const fattn_bias_indexed bias,
-        ggml_cuda_qsa_kv_view K_cache, ggml_cuda_qsa_kv_view V_cache,
+        ggml_cuda_sparse_kv_view K_cache, ggml_cuda_sparse_kv_view V_cache,
         ggml_cuda_fattn_visibility visibility) {
     GGML_UNUSED_VARS(KV_rows_ptr, max_bias, m0, m1, n_head_log2, logit_softcap, ne00, ne03, ne10, ne13, ne31, bias);
     const char * Q_ptr     = (const char *) Q_ptr_f2;
@@ -850,7 +850,7 @@ static __global__ void flash_attn_qsa_hip_decode(
         const int32_t ne31, const int32_t ne32, const int32_t ne33,
         const int32_t s31,  const int64_t s32,  const int64_t s33,
         const fattn_bias_indexed bias,
-        ggml_cuda_qsa_kv_view K_cache, ggml_cuda_qsa_kv_view V_cache,
+        ggml_cuda_sparse_kv_view K_cache, ggml_cuda_sparse_kv_view V_cache,
         ggml_cuda_fattn_visibility visibility) {
     GGML_UNUSED_VARS(KV_rows_ptr, max_bias, m0, m1, n_head_log2, logit_softcap, ne00, ne03, ne10, ne13, ne31, bias);
     const char * Q_ptr     = (const char *) Q_ptr_f2;
@@ -1376,7 +1376,7 @@ bool ggml_cuda_flash_attn_ext_qsa_hip_supported(const ggml_tensor * dst) {
     }
 
     const bool use_paged = ggml_cuda_fattn_use_paged(dst);
-    const bool staged    = ggml_cuda_qsa_kv_is_paged(K) && !use_paged;
+    const bool staged    = ggml_cuda_sparse_kv_is_paged(K) && !use_paged;
     const bool dense_m   = ggml_cuda_fattn_dense_mask(dst);
 
     if (use_paged) {

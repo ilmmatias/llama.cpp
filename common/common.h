@@ -511,7 +511,11 @@ struct common_params {
     int32_t expert_cache_slots        = 0;
     bool    expert_cache_slots_auto   = false; // the slot count is determined by --fit (see fit_prefer_cache)
     int32_t expert_cache_admit_window = 0;
-    int32_t expert_cache_workers      = 1;
+    int32_t   expert_cache_workers    = 1;
+
+    int32_t   sparse_kv_resident      = 0;
+    int32_t   sparse_indexer_host     = -1; // -1 = auto, 0 = off, 1 = on
+    ggml_type sparse_indexer_type     = GGML_TYPE_COUNT; // GGML_TYPE_COUNT = auto
     size_t  expert_ram_cache_size     = 0; // RAM budget in bytes for L2 NVMe-streamed MoE expert cache (0 = disabled)
     bool    expert_cache_moe_placement_explicit = false;
 

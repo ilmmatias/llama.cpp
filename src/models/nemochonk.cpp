@@ -421,10 +421,44 @@ ggml_tensor * llama_model_nemochonk::graph::build_indexer_top_k(llm_graph_input_
     weights = ggml_reshape_4d(ctx0, weights, heads, tokens, 1, streams);
 
     auto * mask = attn->self_attn_mask.raw;
-    auto * scores = ggml_lightning_indexer(ctx0, q, keys, weights,
-            mask->type == GGML_TYPE_F16 ? mask : ggml_cast(ctx0, mask, GGML_TYPE_F16));
-    cb(scores, "indexer_score", il);
-    auto * indices = ggml_top_k(ctx0, scores, n_top_k);
+    const bool compact_mask = (mask->type == GGML_TYPE_I32);
+    if (!compact_mask && mask->type != GGML_TYPE_F16) {
+        mask = ggml_cast(ctx0, mask, GGML_TYPE_F16);
+    }
+
+    // Cap peak F32 indexer score buffer (~32 MiB) by chunking prefill queries
+    // in multiples of LIGHTNING_INDEXER_TILE_TOKENS (8) so long contexts stay flat in VRAM.
+    constexpr int64_t score_budget_bytes = 32LL * 1024 * 1024;
+    const int64_t row_bytes = n_kv * (int64_t) sizeof(float) * streams;
+    int64_t chunk = row_bytes > 0 ? (score_budget_bytes / row_bytes) : tokens;
+    chunk = std::max<int64_t>(8, (chunk / 8) * 8);
+
+    if (tokens <= chunk) {
+        auto * scores = ggml_lightning_indexer(ctx0, q, keys, weights, mask);
+        cb(scores, "indexer_score", il);
+        auto * indices = ggml_top_k(ctx0, scores, n_top_k);
+        cb(indices, "indexer_top_k", il);
+        return indices;
+    }
+
+    ggml_tensor * indices = nullptr;
+    for (int64_t t0 = 0; t0 < tokens; t0 += chunk) {
+        const int64_t tc = std::min<int64_t>(chunk, tokens - t0);
+        auto * q_c = ggml_view_4d(ctx0, q, dim, heads, tc, streams,
+                q->nb[1], q->nb[2], q->nb[3], t0 * q->nb[2]);
+        auto * w_c = ggml_view_4d(ctx0, weights, heads, tc, 1, streams,
+                weights->nb[1], weights->nb[2], weights->nb[3], t0 * weights->nb[1]);
+        auto * m_c = compact_mask ? mask :
+                ggml_view_4d(ctx0, mask, mask->ne[0], tc, 1, mask->ne[3],
+                        mask->nb[1], mask->nb[2], mask->nb[3], t0 * mask->nb[1]);
+        auto * scores_c = ggml_lightning_indexer(ctx0, q_c, keys, w_c, m_c);
+        if (compact_mask) {
+            scores_c->op_params[0] = (int32_t) t0;
+        }
+        auto * idx_c = ggml_top_k(ctx0, scores_c, n_top_k);
+        ggml_build_forward_expand(gf, idx_c);
+        indices = indices ? ggml_concat(ctx0, indices, idx_c, 1) : idx_c;
+    }
     cb(indices, "indexer_top_k", il);
     return indices;
 }

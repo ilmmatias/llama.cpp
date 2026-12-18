@@ -40,7 +40,7 @@ struct llama_cparams {
     bool offload_kqv;
     bool flash_attn;
     bool auto_fa;
-    bool qsa_compact_mask = false;
+    bool sparse_compact_mask = false;
     bool mtp_qsa = false;
     bool fused_lid;          // use fused lightning indexer
     bool auto_flid;

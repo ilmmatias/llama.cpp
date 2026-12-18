@@ -443,6 +443,10 @@ extern "C" {
         uint32_t expert_cache_admit_window; // repeat-admission window in evaluated tokens, 0 = admit every miss [EXPERIMENTAL]
         uint32_t expert_cache_workers;      // asynchronous admission workers per device [EXPERIMENTAL]
 
+        uint32_t       sparse_kv_resident;  // paged sparse-FA KV resident token budget per layer, 0 = disabled [EXPERIMENTAL]
+        int32_t        sparse_indexer_host; // mapped host storage for sparse-FA indexer K cache: -1 = auto, 0 = off, 1 = on [EXPERIMENTAL]
+        enum ggml_type sparse_indexer_type; // data type for sparse-FA indexer K cache, GGML_TYPE_COUNT = auto [EXPERIMENTAL]
+
         // Abort callback
         // if it returns true, execution of llama_decode() will be aborted
         // currently works only with CPU execution

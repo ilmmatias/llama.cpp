@@ -2145,6 +2145,9 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.expert_cache_slots        = params.expert_cache_slots;
     cparams.expert_cache_admit_window = params.expert_cache_admit_window;
     cparams.expert_cache_workers      = params.expert_cache_workers;
+    cparams.sparse_kv_resident        = (uint32_t) std::max<int32_t>(0, params.sparse_kv_resident);
+    cparams.sparse_indexer_host       = params.sparse_indexer_host;
+    cparams.sparse_indexer_type       = params.sparse_indexer_type;
 
     return cparams;
 }

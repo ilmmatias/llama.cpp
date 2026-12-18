@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cctype>
 #include <cstdlib>
 #include <iterator>
 #include <limits>
@@ -57,14 +58,18 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
                             /* layer filters */
     const layer_filter_cb & filter_attn,
     const layer_filter_cb & filter_recr,
-    const layer_filter_cb & filter_idx) :
+    const layer_filter_cb & filter_idx,
+                 uint32_t   sparse_kv_resident,
+                  int32_t   sparse_indexer_host,
+                ggml_type   sparse_indexer_type) :
     llama_memory_hybrid(
         model,
         no_alloc,
         type_k, type_v, v_trans, kv_size, n_swa, swa_type,
         type_r, type_s, rs_size,
         n_seq_max, n_rs_seq, rs_replay, offload, unified,
-        filter_attn, filter_recr),
+        filter_attn, filter_recr,
+        sparse_kv_resident, sparse_indexer_host),
     hparams_idx(model.hparams),
     qsa_block_capacity(filter_idx == nullptr || model.arch != LLM_ARCH_QWEN4EXP ? 0 : [&] {
         uint32_t min_ratio = std::numeric_limits<uint32_t>::max();
@@ -107,15 +112,49 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
         hparams_idx.n_embd_head_k_mla_impl = hparams_idx.n_embd_head_k_full;
         hparams_idx.n_embd_head_v_mla_impl = hparams_idx.n_embd_head_k_full;
 
-        const char * env_idx_f16 = std::getenv("LLAMA_QSA_INDEXER_F16");
-        const bool use_idx_f16 = (type_k == GGML_TYPE_ZNQ7_S) && env_idx_f16 != nullptr && env_idx_f16[0] == '1';
-        const ggml_type type_k_idx = use_idx_f16 ? GGML_TYPE_F16 : type_k;
+        ggml_type type_k_idx = type_k;
+        bool idx_type_overridden = false;
+        if (sparse_indexer_type != GGML_TYPE_COUNT) {
+            type_k_idx = sparse_indexer_type;
+            idx_type_overridden = true;
+        }
+        const char * env_idx_type = idx_type_overridden ? nullptr : std::getenv("LLAMA_SPARSE_INDEXER_TYPE");
+        if (env_idx_type != nullptr && env_idx_type[0] != '\0') {
+            auto ieq = [](const char * a, const char * b) {
+                while (*a && *b) {
+                    if (std::tolower((unsigned char) *a++) != std::tolower((unsigned char) *b++)) {
+                        return false;
+                    }
+                }
+                return *a == '\0' && *b == '\0';
+            };
+            for (int t = 0; t < GGML_TYPE_COUNT; ++t) {
+                const char * tname = ggml_type_name((ggml_type) t);
+                if (tname != nullptr && tname[0] != '\0' && ieq(env_idx_type, tname)) {
+                    type_k_idx = (ggml_type) t;
+                    idx_type_overridden = true;
+                    break;
+                }
+            }
+            if (!idx_type_overridden) {
+                LLAMA_LOG_WARN("%s: unknown LLAMA_SPARSE_INDEXER_TYPE='%s', ignoring\n", __func__, env_idx_type);
+            }
+        }
+        if (!idx_type_overridden) {
+            const char * env_idx_f16 = std::getenv("LLAMA_SPARSE_INDEXER_F16");
+            const bool use_idx_f16 = (type_k == GGML_TYPE_ZNQ7_S) && env_idx_f16 != nullptr && env_idx_f16[0] == '1';
+            // lightning_indexer does not implement ZNQ7_S on GPU; fall back to Q8_0 on nemochonk unless F16 is requested.
+            const bool use_idx_q8  = (model.arch == LLM_ARCH_NEMOCHONK) && (type_k == GGML_TYPE_ZNQ7_S) &&
+                                     !use_idx_f16 && (env_idx_f16 == nullptr || env_idx_f16[0] != '0');
+            type_k_idx = use_idx_f16 ? GGML_TYPE_F16 : (use_idx_q8 ? GGML_TYPE_Q8_0 : type_k);
+        }
         LLAMA_LOG_INFO("%s: creating indexer K cache (type = %s), size = %u cells\n", __func__, ggml_type_name(type_k_idx), kv_size);
 
         return new llama_kv_cache(
             model, no_alloc, hparams_idx, type_k_idx, type_v, false, offload, unified,
             kv_size, n_seq_max, n_swa, swa_type,
-            nullptr, filter_idx, nullptr, nullptr, "idx_");
+            nullptr, filter_idx, nullptr, nullptr, "idx_", false,
+            sparse_kv_resident, sparse_indexer_host);
     }()),
     mem_qsa_blocks(filter_idx == nullptr || qsa_block_capacity == 0 ? nullptr : [&] {
         LLAMA_LOG_INFO("%s: creating compact QSA block cache, size = %u blocks\n", __func__, qsa_block_capacity);

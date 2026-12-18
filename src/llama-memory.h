@@ -20,6 +20,11 @@ struct llama_memory_params {
     ggml_type type_k;
     ggml_type type_v;
 
+    // sparse-FA KV streaming & indexer options
+    uint32_t  sparse_kv_resident  = 0;
+    int32_t   sparse_indexer_host = -1;
+    ggml_type sparse_indexer_type = GGML_TYPE_COUNT;
+
     // use full-size SWA cache
     bool swa_full;
 

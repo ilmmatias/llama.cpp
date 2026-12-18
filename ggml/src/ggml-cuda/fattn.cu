@@ -1251,7 +1251,7 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     }
 
     const int cc = ggml_cuda_info().devices[device].cc;
-    if (kv_rows && (ggml_cuda_qsa_kv_is_paged(K) || ggml_cuda_qsa_kv_is_paged(V))) {
+    if (kv_rows && (ggml_cuda_sparse_kv_is_paged(K) || ggml_cuda_sparse_kv_is_paged(V))) {
         return BEST_FATTN_KERNEL_NONE;
     }
     if (dst->src[8] || dst->src[9]) {
@@ -1274,7 +1274,7 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     }
 
     if (K->ne[0] == 256 && V->ne[0] == 256 &&
-            (ggml_cuda_qsa_kv_is_paged(K) || ggml_cuda_qsa_kv_is_paged(V))) {
+            (ggml_cuda_sparse_kv_is_paged(K) || ggml_cuda_sparse_kv_is_paged(V))) {
         return BEST_FATTN_KERNEL_TILE;
     }
 

@@ -3305,9 +3305,12 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                     /* rs_replay         */ cparams.rs_replay,
                     /* offload           */ cparams.offload_kqv,
                     /* unified           */ cparams.kv_unified,
-                    /* filter_attn       */ std::move(filter_attn),
-                    /* filter_recr       */ std::move(filter_recr),
-                    /* filter_idx        */ std::move(filter_idx));
+                    /* filter_attn         */ std::move(filter_attn),
+                    /* filter_recr         */ std::move(filter_recr),
+                    /* filter_idx          */ std::move(filter_idx),
+                    /* sparse_kv_resident  */ params.sparse_kv_resident,
+                    /* sparse_indexer_host */ params.sparse_indexer_host,
+                    /* sparse_indexer_type */ params.sparse_indexer_type);
             } break;
         case LLM_ARCH_MOSHI:
             {
@@ -3613,9 +3616,12 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             /* rs_replay         */ cparams.rs_replay,
                             /* offload           */ cparams.offload_kqv,
                             /* unified           */ cparams.kv_unified,
-                            /* filter_attn       */ std::move(filter_attn),
-                            /* filter_recr       */ std::move(filter_recr),
-                            /* filter_idx        */ std::move(filter_idx));
+                            /* filter_attn         */ std::move(filter_attn),
+                            /* filter_recr         */ std::move(filter_recr),
+                            /* filter_idx          */ std::move(filter_idx),
+                            /* sparse_kv_resident  */ params.sparse_kv_resident,
+                            /* sparse_indexer_host */ params.sparse_indexer_host,
+                            /* sparse_indexer_type */ params.sparse_indexer_type);
                     } else {
                         res = new llama_memory_hybrid(
                             /* model             */ *this,

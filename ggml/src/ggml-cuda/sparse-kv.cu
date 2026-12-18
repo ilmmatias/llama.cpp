@@ -1,9 +1,10 @@
 #include "ggml-backend-impl.h"
-#include "qsa-kv.cuh"
+#include "sparse-kv.cuh"
 
 #include <climits>
 #include <cstdlib>
 #include <map>
+#include <tuple>
 
 namespace {
 
@@ -78,6 +79,7 @@ struct buffer_context {
     void *   device_host = nullptr;
     int      device;
     uint32_t resident_tokens;
+    uint32_t page_tokens;
 
     std::vector<std::unique_ptr<cache_state>> tensors;
     shared_pool pool;
@@ -87,19 +89,20 @@ struct type_context {
     std::string name;
     int         device;
     uint32_t    resident_tokens;
+    uint32_t    page_tokens;
 };
 
-static bool qsa_kv_shared_pool_enabled() {
+static bool sparse_kv_shared_pool_enabled() {
     static const bool enabled = [] {
-        const char * env = getenv("LLAMA_QSA_KV_SHARED_POOL");
+        const char * env = getenv("LLAMA_SPARSE_KV_SHARED_POOL");
         return env ? atoi(env) != 0 : true;
     }();
     return enabled;
 }
 
-static bool qsa_kv_prefill_admit_enabled() {
+static bool sparse_kv_prefill_admit_enabled() {
     static const bool enabled = [] {
-        const char * env = getenv("LLAMA_QSA_KV_PREFILL_ADMIT");
+        const char * env = getenv("LLAMA_SPARSE_KV_PREFILL_ADMIT");
         return env ? atoi(env) != 0 : true;
     }();
     return enabled;
@@ -124,7 +127,7 @@ static buffer_context & context(ggml_backend_buffer_t buffer) {
 }
 
 static cache_state * find_cache(const ggml_tensor * tensor) {
-    if (!ggml_cuda_qsa_kv_is_paged(tensor)) {
+    if (!ggml_cuda_sparse_kv_is_paged(tensor)) {
         return nullptr;
     }
 
@@ -225,7 +228,7 @@ static void unpair_state_async(cache_state * state, cudaStream_t stream) {
 }
 
 static void try_activate_shared_pool(buffer_context & ctx, cudaStream_t stream) {
-    if (ctx.pool.attempted || !qsa_kv_shared_pool_enabled()) {
+    if (ctx.pool.attempted || !sparse_kv_shared_pool_enabled()) {
         return;
     }
     if (stream_is_capturing(stream)) {
@@ -418,9 +421,9 @@ static void before_host_write(ggml_backend_buffer_t buffer, const ggml_tensor * 
     CUDA_CHECK(cudaDeviceSynchronize());
 }
 
-static int qsa_kv_stats_level() {
+static int sparse_kv_stats_level() {
     static const int level = [] {
-        const char * env = getenv("LLAMA_QSA_KV_STATS");
+        const char * env = getenv("LLAMA_SPARSE_KV_STATS");
         return env ? atoi(env) : 0;
     }();
     return level;
@@ -430,7 +433,7 @@ static void free_buffer(ggml_backend_buffer_t buffer) {
     auto & ctx = context(buffer);
     ggml_cuda_set_device(ctx.device);
 
-    if (qsa_kv_stats_level() > 0 && !ctx.tensors.empty()) {
+    if (sparse_kv_stats_level() > 0 && !ctx.tensors.empty()) {
         CUDA_CHECK(cudaDeviceSynchronize());
         std::vector<int> owned_counts;
         if (ctx.pool.active) {
@@ -452,7 +455,7 @@ static void free_buffer(ggml_backend_buffer_t buffer) {
                 const double  hit_pct   = total_req > 0 ? 100.0 * double(ctrl[10]) / double(total_req) : 0.0;
                 const double  coh       = ctrl[14] > 0 ? 100.0 * double(ctrl[13]) / double(ctrl[14]) : 0.0;
                 const int     owned     = (ctx.pool.active && state->pool_pair_id >= 0) ? owned_counts[state->pool_pair_id] : state->n_slots;
-                fprintf(stderr, "qsa_kv[%02d] pages=%d slots=%d%s | epochs=%d | last(hit=%d miss=%d evict=%d uniq=%d coh=%.1f%% miss_prev=%d miss_seen=%d) | tot(hits=%d misses=%d evict=%d hit=%.2f%% coh=%.2f%% [%d/%d] miss_prev=%d)\n",
+                fprintf(stderr, "sparse_kv[%02d] pages=%d slots=%d%s | epochs=%d | last(hit=%d miss=%d evict=%d uniq=%d coh=%.1f%% miss_prev=%d miss_seen=%d) | tot(hits=%d misses=%d evict=%d hit=%.2f%% coh=%.2f%% [%d/%d] miss_prev=%d)\n",
                     idx, state->n_pages, owned, ctx.pool.active ? "(shared)" : "", ctrl[2],
                     ctrl[3], ctrl[4], ctrl[5], ctrl[7],
                     ctrl[7] > 0 ? 100.0 * double(ctrl[6]) / double(ctrl[7]) : 0.0,
@@ -497,16 +500,17 @@ static ggml_status init_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tenso
     auto & ctx = context(buffer);
     ggml_cuda_set_device(ctx.device);
 
-    GGML_ASSERT(ggml_backend_cuda_qsa_kv_type_supported(tensor->type) && ggml_is_contiguous(tensor));
-    GGML_ASSERT(tensor->ne[2] == 1 && tensor->ne[3] == 1 && (4 * tensor->nb[1]) % 16 == 0);
+    const uint32_t page_tokens = ctx.page_tokens;
+    GGML_ASSERT(ggml_backend_cuda_sparse_kv_type_supported(tensor->type) && ggml_is_contiguous(tensor));
+    GGML_ASSERT(tensor->ne[2] == 1 && tensor->ne[3] == 1 && page_tokens >= 1 && (size_t(page_tokens) * tensor->nb[1]) % 16 == 0);
 
     auto state         = std::make_unique<cache_state>();
     state->host        = static_cast<char *>(tensor->data);
     state->device_host = static_cast<char *>(ctx.device_host) + (state->host - static_cast<char *>(ctx.host));
     state->bytes       = ggml_nbytes(tensor);
-    state->page_bytes  = 4 * tensor->nb[1];
-    state->n_pages     = (tensor->ne[1] + 3) / 4;
-    state->n_slots     = std::min<int>(state->n_pages, ctx.resident_tokens / 4);
+    state->page_bytes  = size_t(page_tokens) * tensor->nb[1];
+    state->n_pages     = int((tensor->ne[1] + page_tokens - 1) / page_tokens);
+    state->n_slots     = std::min<int>(state->n_pages, int(ctx.resident_tokens / page_tokens));
 
     GGML_ASSERT(state->n_slots > 0);
 
@@ -579,6 +583,7 @@ static ggml_backend_buffer_t alloc_buffer(ggml_backend_buffer_type_t buft, size_
     auto         ctx     = std::make_unique<buffer_context>();
     ctx->device          = type.device;
     ctx->resident_tokens = type.resident_tokens;
+    ctx->page_tokens     = type.page_tokens;
 
     ggml_cuda_set_device(ctx->device);
     if (size) {
@@ -1509,18 +1514,18 @@ static __global__ void invalidate_rows(
 
 }  // namespace
 
-bool ggml_backend_buft_is_cuda_qsa_kv(ggml_backend_buffer_type_t buft) {
+bool ggml_backend_buft_is_cuda_sparse_kv(ggml_backend_buffer_type_t buft) {
     return buft && buft->iface.get_name == type_name;
 }
 
-bool ggml_cuda_qsa_kv_is_paged(const ggml_tensor * tensor) {
+bool ggml_cuda_sparse_kv_is_paged(const ggml_tensor * tensor) {
     while (tensor && !tensor->buffer && tensor->view_src) {
         tensor = tensor->view_src;
     }
-    return tensor && tensor->buffer && ggml_backend_buft_is_cuda_qsa_kv(ggml_backend_buffer_get_type(tensor->buffer));
+    return tensor && tensor->buffer && ggml_backend_buft_is_cuda_sparse_kv(ggml_backend_buffer_get_type(tensor->buffer));
 }
 
-bool ggml_cuda_qsa_kv_fits(const ggml_tensor * tensor) {
+bool ggml_cuda_sparse_kv_fits(const ggml_tensor * tensor) {
     const ggml_tensor * storage = tensor;
     size_t offset = 0;
     while (storage->view_src) {
@@ -1530,23 +1535,25 @@ bool ggml_cuda_qsa_kv_fits(const ggml_tensor * tensor) {
 
     const ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(storage->buffer);
     const auto & type = *static_cast<type_context *>(buft->context);
-    const size_t page_bytes = 4 * storage->nb[1];
-    const size_t n_pages = (storage->ne[1] + 3) / 4;
-    const size_t n_slots = std::min<size_t>(n_pages, type.resident_tokens / 4);
+    const uint32_t page_tokens = type.page_tokens;
+    const size_t page_bytes = size_t(page_tokens) * storage->nb[1];
+    const size_t n_pages = (storage->ne[1] + page_tokens - 1) / page_tokens;
+    const size_t n_slots = std::min<size_t>(n_pages, type.resident_tokens / page_tokens);
     const size_t first_page = offset / page_bytes;
     const size_t last_page = (offset + ggml_nbytes(tensor) - 1) / page_bytes;
 
     return last_page - first_page + 1 <= n_slots;
 }
 
-ggml_backend_buffer_type_t ggml_backend_cuda_qsa_kv_buffer_type(ggml_backend_dev_t dev, uint32_t resident_tokens) {
-    GGML_ASSERT(resident_tokens >= 4);
+ggml_backend_buffer_type_t ggml_backend_cuda_sparse_kv_buffer_type(
+        ggml_backend_dev_t dev, uint32_t resident_tokens, uint32_t page_tokens) {
+    GGML_ASSERT(page_tokens >= 1 && resident_tokens >= page_tokens);
 
     static std::mutex mutex;
-    static std::map<std::pair<ggml_backend_dev_t, uint32_t>, std::unique_ptr<ggml_backend_buffer_type>> types;
+    static std::map<std::tuple<ggml_backend_dev_t, uint32_t, uint32_t>, std::unique_ptr<ggml_backend_buffer_type>> types;
 
     std::lock_guard<std::mutex> lock(mutex);
-    auto & buft = types[{ dev, resident_tokens }];
+    auto & buft = types[{ dev, resident_tokens, page_tokens }];
 
     if (!buft) {
         auto reg    = ggml_backend_dev_backend_reg(dev);
@@ -1562,24 +1569,25 @@ ggml_backend_buffer_type_t ggml_backend_cuda_qsa_kv_buffer_type(ggml_backend_dev
         buft->iface.alloc_buffer = alloc_buffer;
         buft->device             = dev;
         buft->context =
-            new type_context{ std::string(ggml_backend_dev_name(dev)) + "_QSA_KV", device, resident_tokens };
+            new type_context{ std::string(ggml_backend_dev_name(dev)) + "_SPARSE_KV", device, resident_tokens, page_tokens };
     }
 
     return buft.get();
 }
 
-size_t ggml_backend_cuda_qsa_kv_tensor_device_size(ggml_backend_buffer_type_t buft, const ggml_tensor * tensor) {
-    if (!ggml_backend_buft_is_cuda_qsa_kv(buft) || tensor->view_src) {
+size_t ggml_backend_cuda_sparse_kv_tensor_device_size(ggml_backend_buffer_type_t buft, const ggml_tensor * tensor) {
+    if (!ggml_backend_buft_is_cuda_sparse_kv(buft) || tensor->view_src) {
         return 0;
     }
 
     const auto & type = *static_cast<type_context *>(buft->context);
-    const size_t n_pages = (tensor->ne[1] + 3) / 4;
-    const size_t n_slots = std::min<size_t>(n_pages, type.resident_tokens / 4);
-    return n_slots * 4 * tensor->nb[1] + cache_metadata_size(n_pages, n_slots);
+    const uint32_t page_tokens = type.page_tokens;
+    const size_t n_pages = (tensor->ne[1] + page_tokens - 1) / page_tokens;
+    const size_t n_slots = std::min<size_t>(n_pages, type.resident_tokens / page_tokens);
+    return n_slots * size_t(page_tokens) * tensor->nb[1] + cache_metadata_size(n_pages, n_slots);
 }
 
-bool ggml_backend_cuda_qsa_kv_q8_supported() {
+bool ggml_backend_cuda_sparse_kv_q8_supported() {
 #ifdef GGML_USE_HIP
     return true;
 #else
@@ -1587,7 +1595,7 @@ bool ggml_backend_cuda_qsa_kv_q8_supported() {
 #endif
 }
 
-bool ggml_backend_cuda_qsa_kv_type_supported(ggml_type type) {
+bool ggml_backend_cuda_sparse_kv_type_supported(ggml_type type) {
 #ifdef GGML_USE_HIP
     return type == GGML_TYPE_F16 || type == GGML_TYPE_Q8_0 || type == GGML_TYPE_ZNQ7_S;
 #else
@@ -1595,13 +1603,13 @@ bool ggml_backend_cuda_qsa_kv_type_supported(ggml_type type) {
 #endif
 }
 
-void * ggml_cuda_qsa_kv_device_ptr(const ggml_tensor * tensor) {
+void * ggml_cuda_sparse_kv_device_ptr(const ggml_tensor * tensor) {
     auto & ctx = context(tensor->buffer);
     return static_cast<char *>(ctx.device_host) +
            (static_cast<const char *>(tensor->data) - static_cast<const char *>(ctx.host));
 }
 
-bool ggml_cuda_qsa_kv_get_view(const ggml_tensor * tensor, ggml_cuda_qsa_kv_view & view) {
+bool ggml_cuda_sparse_kv_get_view(const ggml_tensor * tensor, ggml_cuda_sparse_kv_view & view) {
     cache_state * state = find_cache(tensor);
     if (!state || !state->cache) {
         return false;
@@ -1612,7 +1620,7 @@ bool ggml_cuda_qsa_kv_get_view(const ggml_tensor * tensor, ggml_cuda_qsa_kv_view
     return true;
 }
 
-void ggml_cuda_qsa_kv_ensure_paired(
+void ggml_cuda_sparse_kv_ensure_paired(
         ggml_backend_cuda_context & ctx, const ggml_tensor * K, const ggml_tensor * V) {
     cache_state * state_k = find_cache(K);
     cache_state * state_v = find_cache(V);
@@ -1660,9 +1668,9 @@ static void launch_resolve_pages_shared(
     }
 }
 
-void ggml_cuda_qsa_kv_prepare(
+void ggml_cuda_sparse_kv_prepare(
         ggml_backend_cuda_context & ctx, const ggml_tensor * K, const ggml_tensor * V,
-        const int32_t * indices, int n_indices, ggml_cuda_qsa_kv_view & K_cache, ggml_cuda_qsa_kv_view & V_cache) {
+        const int32_t * indices, int n_indices, ggml_cuda_sparse_kv_view & K_cache, ggml_cuda_sparse_kv_view & V_cache) {
     cache_state * state_k = find_cache(K);
     cache_state * state_v = find_cache(V);
     GGML_ASSERT(state_k && state_v);
@@ -1691,7 +1699,7 @@ void ggml_cuda_qsa_kv_prepare(
         K_cache = { state_k->device_host, state_k->cache, primary->pages, state_k->page_bytes, state_k->page_shift };
         V_cache = { state_v->device_host, state_v->cache, primary->pages, state_v->page_bytes, state_v->page_shift };
     } else {
-        GGML_ASSERT(!buf_ctx.pool.active && "unpaired/aliased QSA KV views not supported after shared pool activation");
+        GGML_ASSERT(!buf_ctx.pool.active && "unpaired/aliased sparse KV views not supported after shared pool activation");
         unpair_state_async(state_k, ctx.stream());
         if (state_v != state_k) {
             unpair_state_async(state_v, ctx.stream());
@@ -1712,17 +1720,17 @@ void ggml_cuda_qsa_kv_prepare(
 
     CUDA_CHECK(cudaGetLastError());
 
-    if (qsa_kv_stats_level() >= 2 && !stream_is_capturing(ctx.stream())) {
+    if (sparse_kv_stats_level() >= 2 && !stream_is_capturing(ctx.stream())) {
         CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
         int ctrl[control_ints] = {};
         CUDA_CHECK(cudaMemcpy(ctrl, stats_state->control, control_ints * sizeof(int), cudaMemcpyDeviceToHost));
-        fprintf(stderr, "qsa_step K=%p epoch=%d n_idx=%d | hit=%d miss=%d placed=%d evict=%d uniq=%d coh=%.1f%% (%d/%d) miss_prev=%d miss_seen=%d\n",
+        fprintf(stderr, "sparse_kv_step K=%p epoch=%d n_idx=%d | hit=%d miss=%d placed=%d evict=%d uniq=%d coh=%.1f%% (%d/%d) miss_prev=%d miss_seen=%d\n",
             (const void *) stats_state, ctrl[2], n_indices, ctrl[3], ctrl[4], ctrl[1], ctrl[5], ctrl[7],
             ctrl[7] > 0 ? 100.0 * double(ctrl[6]) / double(ctrl[7]) : 0.0, ctrl[6], ctrl[7], ctrl[8], ctrl[9]);
     }
 }
 
-void ggml_cuda_qsa_kv_sync_rows(
+void ggml_cuda_sparse_kv_sync_rows(
         ggml_backend_cuda_context & ctx, const ggml_tensor * tensor, const ggml_tensor * indices) {
     cache_state * state = find_cache(tensor);
 
@@ -1766,7 +1774,7 @@ void ggml_cuda_qsa_kv_sync_rows(
 
     if (n <= 64) {
         launch_sync(n);
-    } else if (qsa_kv_prefill_admit_enabled() && state->paired_peer != nullptr) {
+    } else if (sparse_kv_prefill_admit_enabled() && state->paired_peer != nullptr) {
         // Keep already-mapped pages fresh on prefill writes, and when V (the second half
         // of the K/V pair) finishes writing, admit newly written pages into VRAM so both
         // prefill staging and decode token 0 get immediate VRAM hits.
@@ -1816,7 +1824,7 @@ void ggml_cuda_qsa_kv_sync_rows(
     CUDA_CHECK(cudaGetLastError());
 }
 
-void ggml_cuda_qsa_kv_invalidate(ggml_backend_cuda_context & ctx, const ggml_tensor * tensor) {
+void ggml_cuda_sparse_kv_invalidate(ggml_backend_cuda_context & ctx, const ggml_tensor * tensor) {
     cache_state * state = find_cache(tensor);
 
     if (!state) {

@@ -2457,6 +2457,48 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CACHE_TYPE_K"));
     add_opt(common_arg(
+        {"-skr", "--sparse-kv-resident"}, "N",
+        string_format("paged sparse-FA KV resident token budget per layer; 0 disables paging (default: %d)",
+            params.sparse_kv_resident),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("--sparse-kv-resident must be non-negative");
+            }
+            params.sparse_kv_resident = value;
+        }
+    ).set_env("LLAMA_SPARSE_KV_RESIDENT"));
+    add_opt(common_arg(
+        {"-sih", "--sparse-indexer-host"}, "{auto|on|off}",
+        "store sparse-FA indexer K cache in mapped pinned host memory: 'auto' enables on Qwen4Exp when paged KV is active, off on NemoChonk (default: auto)",
+        [](common_params & params, const std::string & value) {
+            if (value == "auto") {
+                params.sparse_indexer_host = -1;
+            } else if (value == "on" || value == "1" || value == "true") {
+                params.sparse_indexer_host = 1;
+            } else if (value == "off" || value == "0" || value == "false") {
+                params.sparse_indexer_host = 0;
+            } else {
+                throw std::invalid_argument(string_format("invalid value for --sparse-indexer-host: '%s' (expected auto, on, or off)", value.c_str()));
+            }
+        }
+    ).set_env("LLAMA_SPARSE_INDEXER_HOST"));
+    add_opt(common_arg(
+        {"-sit", "--sparse-indexer-type"}, "TYPE",
+        string_format(
+            "data type for sparse-FA indexer K cache ('auto' matches -ctk / arch default)\n"
+            "allowed values: auto, %s\n"
+            "(default: auto)",
+            get_all_kv_cache_types().c_str()
+        ),
+        [](common_params & params, const std::string & value) {
+            if (value == "auto") {
+                params.sparse_indexer_type = GGML_TYPE_COUNT;
+            } else {
+                params.sparse_indexer_type = kv_cache_type_from_str(value);
+            }
+        }
+    ).set_env("LLAMA_SPARSE_INDEXER_TYPE"));
+    add_opt(common_arg(
         {"-ctv", "--cache-type-v"}, "TYPE",
         string_format(
             "KV cache data type for V\n"

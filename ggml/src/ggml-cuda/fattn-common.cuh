@@ -5,7 +5,7 @@
 #include "cp-async.cuh"
 #include "mma.cuh"
 #include "vecdotq.cuh"
-#include "qsa-kv.cuh"
+#include "sparse-kv.cuh"
 
 #include <cstdint>
 
@@ -62,7 +62,7 @@ static inline bool ggml_cuda_fattn_dense_mask(const ggml_tensor * dst, const ggm
     };
     if (is_native_hip_kv(K->type) && is_native_hip_kv(dst->src[2]->type) &&
             (K->type != GGML_TYPE_F16 || dst->src[2]->type != GGML_TYPE_F16) &&
-            ((ggml_cuda_qsa_kv_is_paged(K) && ggml_cuda_qsa_kv_is_paged(dst->src[2])) ||
+            ((ggml_cuda_sparse_kv_is_paged(K) && ggml_cuda_sparse_kv_is_paged(dst->src[2])) ||
              (!selected && (K->ne[0] == 128 || K->ne[0] == 256)))) {
         return false;
     }
@@ -99,7 +99,7 @@ static inline bool ggml_cuda_fattn_use_paged(const ggml_tensor * dst) {
 
     if (Q->ne[3] != 1 || K->ne[0] != 256 || V->ne[0] != 256 ||
             (mask && mask->ne[3] != 1) ||
-            !ggml_cuda_qsa_kv_is_paged(K) || !ggml_cuda_qsa_kv_is_paged(V) ||
+            !ggml_cuda_sparse_kv_is_paged(K) || !ggml_cuda_sparse_kv_is_paged(V) ||
             ggml_cuda_fattn_dense_mask(dst)) {
         return false;
     }
@@ -112,7 +112,7 @@ static inline bool ggml_cuda_fattn_use_paged(const ggml_tensor * dst) {
         return false;
     }
 
-    return ggml_cuda_qsa_kv_fits(K) && ggml_cuda_qsa_kv_fits(V);
+    return ggml_cuda_sparse_kv_fits(K) && ggml_cuda_sparse_kv_fits(V);
 }
 
 static inline size_t ggml_cuda_fattn_row_bytes(const ggml_tensor * tensor) {
@@ -173,7 +173,7 @@ using fattn_kernel_t = void (*)(
                             const int32_t ne31, const int32_t ne32, const int32_t ne33,
                             const int32_t s31,  const int64_t s32,  const int64_t s33,
         const fattn_bias_indexed bias,
-        ggml_cuda_qsa_kv_view K_cache, ggml_cuda_qsa_kv_view V_cache,
+        ggml_cuda_sparse_kv_view K_cache, ggml_cuda_sparse_kv_view V_cache,
         ggml_cuda_fattn_visibility visibility);
 
 typedef float (*vec_dot_KQ_t)(
@@ -249,14 +249,14 @@ static inline ggml_cuda_flash_attn_ext_extra_data ggml_cuda_flash_attn_ext_get_e
     if (!use_paged) {
         const int64_t staging_rows = ggml_cuda_qsa_staging_rows(K, V);
 
-        if (ggml_cuda_qsa_kv_is_paged(K)) {
+        if (ggml_cuda_sparse_kv_is_paged(K)) {
             data.end = GGML_PAD(data.end, 128);
             data.K_staging = data.end;
             data.end += staging_rows*
                 ggml_cuda_fattn_row_bytes(K)*K->ne[2]*K->ne[3];
         }
 
-        if (ggml_cuda_qsa_kv_is_paged(V)) {
+        if (ggml_cuda_sparse_kv_is_paged(V)) {
             data.end = GGML_PAD(data.end, 128);
             data.V_staging = data.end;
             data.end += staging_rows*
@@ -1808,7 +1808,7 @@ static __global__ void flash_attn_stage_selected_rows(
         const int32_t * slot_to_row, int64_t start,
         size_t src_nb1, size_t src_nb2, size_t src_nb3, size_t width,
         size_t dst_pitch, size_t dst_stride, int n_heads, int n_streams,
-        ggml_cuda_qsa_kv_view cache) {
+        ggml_cuda_sparse_kv_view cache) {
     const int n_active = int(active_count[0]);
     if constexpr (fold_heads) {
         const int s = blockIdx.y;
@@ -1826,7 +1826,7 @@ static __global__ void flash_attn_stage_selected_rows(
             const int row = slot_to_row[slot];
             const char * in = base_src + (start + row) * src_nb1;
             if (cache.pages) {
-                in = ggml_cuda_qsa_kv_address(in, cache);
+                in = ggml_cuda_sparse_kv_address(in, cache);
             }
             char * out = base_dst + size_t(slot) * dst_pitch;
             if (((reinterpret_cast<uintptr_t>(in) | reinterpret_cast<uintptr_t>(out)) & 15u) == 0) {
@@ -1860,7 +1860,7 @@ static __global__ void flash_attn_stage_selected_rows(
         const int row = slot_to_row[slot];
         const char * in = base_src + (start + row) * src_nb1;
         if (cache.pages) {
-            in = ggml_cuda_qsa_kv_address(in, cache);
+            in = ggml_cuda_sparse_kv_address(in, cache);
         }
         char * out = base_dst + size_t(slot) * dst_pitch;
         if (((reinterpret_cast<uintptr_t>(in) | reinterpret_cast<uintptr_t>(out)) & 15u) == 0) {
@@ -1953,8 +1953,8 @@ void launch_fattn(
     ggml_cuda_pool_alloc<float>   dst_tmp(pool);
     ggml_cuda_pool_alloc<float2>  dst_tmp_meta(pool);
 
-    ggml_cuda_qsa_kv_view K_cache;
-    ggml_cuda_qsa_kv_view V_cache;
+    ggml_cuda_sparse_kv_view K_cache;
+    ggml_cuda_sparse_kv_view V_cache;
 
     const char * K_data = (const char *) K->data;
     size_t nb11 = K->nb[1];
@@ -1966,8 +1966,8 @@ void launch_fattn(
     size_t nb22 = V->nb[2];
     size_t nb23 = V->nb[3];
 
-    if (ggml_cuda_qsa_kv_is_paged(K)) {
-        K_data = static_cast<const char *>(ggml_cuda_qsa_kv_device_ptr(K));
+    if (ggml_cuda_sparse_kv_is_paged(K)) {
+        K_data = static_cast<const char *>(ggml_cuda_sparse_kv_device_ptr(K));
 
         if (!use_paged) {
             GGML_ASSERT(extra.K_staging != 0);
@@ -1979,8 +1979,8 @@ void launch_fattn(
         }
     }
 
-    if (ggml_cuda_qsa_kv_is_paged(V)) {
-        V_data = static_cast<const char *>(ggml_cuda_qsa_kv_device_ptr(V));
+    if (ggml_cuda_sparse_kv_is_paged(V)) {
+        V_data = static_cast<const char *>(ggml_cuda_sparse_kv_device_ptr(V));
 
         if (!use_paged) {
             GGML_ASSERT(extra.V_staging != 0);
@@ -2186,7 +2186,7 @@ void launch_fattn(
         const int n_indices = use_sparse ? n_kv_max*ntiles_x : K->ne[1];
         const int32_t * indices = use_sparse ? KV_max.ptr : nullptr;
 
-        ggml_cuda_qsa_kv_prepare(ctx, K, V, indices, n_indices, K_cache, V_cache);
+        ggml_cuda_sparse_kv_prepare(ctx, K, V, indices, n_indices, K_cache, V_cache);
     }
 
     const bool use_kv_bounds = !bias_indexed && !use_sparse && ((mask && mask->ne[2] == 1) || (!mask && KQV->src[9])) &&
@@ -2336,8 +2336,8 @@ void launch_fattn(
     GGML_ASSERT(block_dim.x % warp_size == 0);
 
     const int64_t step = staged ? staging_rows : n_kv_cols;
-    if (staged && ggml_cuda_qsa_kv_is_paged(K) && ggml_cuda_qsa_kv_is_paged(V)) {
-        ggml_cuda_qsa_kv_ensure_paired(ctx, K, V);
+    if (staged && ggml_cuda_sparse_kv_is_paged(K) && ggml_cuda_sparse_kv_is_paged(V)) {
+        ggml_cuda_sparse_kv_ensure_paired(ctx, K, V);
     }
     for (int64_t start = 0; start < n_kv_cols; start += step) {
         const int64_t rows = staged ? std::min(step, K->ne[1] - start) : n_kv;
@@ -2407,13 +2407,13 @@ void launch_fattn(
             const size_t stride = step*pitch;
 
             if (split_staging && use_sparse) {
-                ggml_cuda_qsa_kv_view cache;
-                ggml_cuda_qsa_kv_get_view(tensor, cache);
+                ggml_cuda_sparse_kv_view cache;
+                ggml_cuda_sparse_kv_get_view(tensor, cache);
                 if (warp_size == 32 && tensor->nb[2] == width && pitch == width * size_t(tensor->ne[2])) {
                     const ggml_cuda_kernel_launch_params stage_params(
                             dim3(std::min<int64_t>((rows + 1) / 2, 2048), tensor->ne[3], 1), dim3(64, 1, 1), 0, main_stream);
                     ggml_cuda_kernel_launch(flash_attn_stage_selected_rows<true>, stage_params,
-                            (const char *) ggml_cuda_qsa_kv_device_ptr(tensor), (char *) staging,
+                            (const char *) ggml_cuda_sparse_kv_device_ptr(tensor), (char *) staging,
                             (const uint32_t *) extra.staging_needed, (const int32_t *) extra.staging_slot_to_row,
                             start, tensor->nb[1], tensor->nb[2], tensor->nb[3],
                             width, pitch, stride, tensor->ne[2], tensor->ne[3], cache);
@@ -2422,7 +2422,7 @@ void launch_fattn(
                             dim3(std::min<int64_t>(rows, 1024), tensor->ne[2]*tensor->ne[3], 1),
                             dim3(warp_size == 32 ? 32 : 64, 1, 1), 0, main_stream);
                     ggml_cuda_kernel_launch(flash_attn_stage_selected_rows<false>, stage_params,
-                            (const char *) ggml_cuda_qsa_kv_device_ptr(tensor), (char *) staging,
+                            (const char *) ggml_cuda_sparse_kv_device_ptr(tensor), (char *) staging,
                             (const uint32_t *) extra.staging_needed, (const int32_t *) extra.staging_slot_to_row,
                             start, tensor->nb[1], tensor->nb[2], tensor->nb[3],
                             width, pitch, stride, tensor->ne[2], tensor->ne[3], cache);

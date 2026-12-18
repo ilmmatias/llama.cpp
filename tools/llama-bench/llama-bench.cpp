@@ -360,6 +360,9 @@ struct cmd_params {
     std::vector<int>                 expert_cache_admit_window;
     std::vector<int>                 expert_cache_workers;
     std::vector<int>                 expert_ram_cache;
+    std::vector<int>                 sparse_kv_resident;
+    std::vector<int>                 sparse_indexer_host;
+    std::vector<ggml_type>           sparse_indexer_type;
     std::vector<llama_split_mode>    split_mode;
     std::vector<llama_load_mode>     load_mode;
     std::vector<llama_lazy_mode>     lazy_mode;
@@ -412,6 +415,9 @@ static const cmd_params cmd_params_defaults = {
     /* expert_cache_admit_window */ { 0 },
     /* expert_cache_workers */ { 1 },
     /* expert_ram_cache     */ { 0 },
+    /* sparse_kv_resident   */ { 0 },
+    /* sparse_indexer_host  */ { -1 },
+    /* sparse_indexer_type  */ { GGML_TYPE_COUNT },
     /* split_mode           */ { LLAMA_SPLIT_MODE_LAYER },
     /* load_mode            */ { LLAMA_LOAD_MODE_AUTO },
     /* lazy_mode            */ { LLAMA_LAZY_MODE_AUTO },
@@ -493,6 +499,9 @@ static void print_usage(int /* argc */, char ** argv) {
     printf("  -eca, --expert-cache-admit-window <n>             (default: %s)\n", join(cmd_params_defaults.expert_cache_admit_window, ",").c_str());
     printf("  -ecw, --expert-cache-workers <n>                  (default: %s)\n", join(cmd_params_defaults.expert_cache_workers, ",").c_str());
     printf("  -erc, --expert-ram-cache <mib>                    (default: %s)\n", join(cmd_params_defaults.expert_ram_cache, ",").c_str());
+    printf("  -skr, --sparse-kv-resident <n>                    (default: %s)\n", join(cmd_params_defaults.sparse_kv_resident, ",").c_str());
+    printf("  -sih, --sparse-indexer-host <auto|on|off>         (default: auto)\n");
+    printf("  -sit, --sparse-indexer-type <t>                   (default: auto)\n");
     printf("  -sm, --split-mode <none|layer|row|tensor>         (default: %s)\n", join(transform_to_str(cmd_params_defaults.split_mode, split_mode_str), ",").c_str());
     printf("  -mg, --main-gpu <i>                               (default: %s)\n", join(cmd_params_defaults.main_gpu, ",").c_str());
     printf("  -nkvo, --no-kv-offload <0|1>                      (default: %s)\n", join(cmd_params_defaults.no_kv_offload, ",").c_str());
@@ -769,6 +778,55 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
                 }
                 auto p = parse_int_range(argv[i]);
                 params.expert_ram_cache.insert(params.expert_ram_cache.end(), p.begin(), p.end());
+            } else if (arg == "-skr" || arg == "--sparse-kv-resident") {
+                if (++i >= argc) {
+                    invalid_param = true;
+                    break;
+                }
+                auto p = parse_int_range(argv[i]);
+                params.sparse_kv_resident.insert(params.sparse_kv_resident.end(), p.begin(), p.end());
+            } else if (arg == "-sih" || arg == "--sparse-indexer-host") {
+                if (++i >= argc) {
+                    invalid_param = true;
+                    break;
+                }
+                auto p = string_split<std::string>(argv[i], split_delim);
+                for (const auto & v : p) {
+                    if (v == "auto" || v == "-1") {
+                        params.sparse_indexer_host.push_back(-1);
+                    } else if (v == "on" || v == "1" || v == "true") {
+                        params.sparse_indexer_host.push_back(1);
+                    } else if (v == "off" || v == "0" || v == "false") {
+                        params.sparse_indexer_host.push_back(0);
+                    } else {
+                        invalid_param = true;
+                        break;
+                    }
+                }
+                if (invalid_param) {
+                    break;
+                }
+            } else if (arg == "-sit" || arg == "--sparse-indexer-type") {
+                if (++i >= argc) {
+                    invalid_param = true;
+                    break;
+                }
+                auto p = string_split<std::string>(argv[i], split_delim);
+                for (const auto & t : p) {
+                    if (t == "auto") {
+                        params.sparse_indexer_type.push_back(GGML_TYPE_COUNT);
+                    } else {
+                        ggml_type gt = common_parse_kv_cache_type(t);
+                        if (gt == GGML_TYPE_COUNT) {
+                            invalid_param = true;
+                            break;
+                        }
+                        params.sparse_indexer_type.push_back(gt);
+                    }
+                }
+                if (invalid_param) {
+                    break;
+                }
             } else if (llama_supports_rpc() && (arg == "-rpc" || arg == "--rpc")) {
                 if (++i >= argc) {
                     invalid_param = true;
@@ -1193,6 +1251,15 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
     if (params.expert_ram_cache.empty()) {
         params.expert_ram_cache = cmd_params_defaults.expert_ram_cache;
     }
+    if (params.sparse_kv_resident.empty()) {
+        params.sparse_kv_resident = cmd_params_defaults.sparse_kv_resident;
+    }
+    if (params.sparse_indexer_host.empty()) {
+        params.sparse_indexer_host = cmd_params_defaults.sparse_indexer_host;
+    }
+    if (params.sparse_indexer_type.empty()) {
+        params.sparse_indexer_type = cmd_params_defaults.sparse_indexer_type;
+    }
     if (params.split_mode.empty()) {
         params.split_mode = cmd_params_defaults.split_mode;
     }
@@ -1278,6 +1345,9 @@ struct cmd_params_instance {
     int                expert_cache_admit_window;
     int                expert_cache_workers;
     int                expert_ram_cache;
+    int                sparse_kv_resident;
+    int                sparse_indexer_host;
+    ggml_type          sparse_indexer_type;
     llama_split_mode   split_mode;
     llama_load_mode    load_mode;
     llama_lazy_mode    lazy_mode;
@@ -1392,6 +1462,9 @@ struct cmd_params_instance {
         cparams.expert_cache_slots        = expert_cache_slots;
         cparams.expert_cache_admit_window = expert_cache_admit_window;
         cparams.expert_cache_workers      = expert_cache_workers;
+        cparams.sparse_kv_resident        = (uint32_t) std::max(0, sparse_kv_resident);
+        cparams.sparse_indexer_host       = sparse_indexer_host;
+        cparams.sparse_indexer_type       = sparse_indexer_type;
 
         return cparams;
     }
@@ -1433,6 +1506,9 @@ static std::vector<cmd_params_instance> get_cmd_params_instances(const cmd_param
     for (const auto & nd : params.n_depth)
     for (const auto & pl : params.poll)
     for (const auto & eca : params.expert_cache_admit_window)
+    for (const auto & skr : params.sparse_kv_resident)
+    for (const auto & sih : params.sparse_indexer_host)
+    for (const auto & sit : params.sparse_indexer_type)
     for (const auto & ecw : params.expert_cache_workers) {
         for (const auto & n_prompt : params.n_prompt) {
             if (n_prompt == 0) {
@@ -1459,6 +1535,9 @@ static std::vector<cmd_params_instance> get_cmd_params_instances(const cmd_param
                 /* .expert_cache_admit_window = */ eca,
                 /* .expert_cache_workers      = */ ecw,
                 /* .expert_ram_cache          = */ erc,
+                /* .sparse_kv_resident        = */ skr,
+                /* .sparse_indexer_host       = */ sih,
+                /* .sparse_indexer_type       = */ sit,
                 /* .split_mode            = */ sm,
                 /* .load_mode             = */ lm,
                 /* .lazy_mode             = */ lzm,
@@ -1503,6 +1582,9 @@ static std::vector<cmd_params_instance> get_cmd_params_instances(const cmd_param
                 /* .expert_cache_admit_window = */ eca,
                 /* .expert_cache_workers      = */ ecw,
                 /* .expert_ram_cache          = */ erc,
+                /* .sparse_kv_resident        = */ skr,
+                /* .sparse_indexer_host       = */ sih,
+                /* .sparse_indexer_type       = */ sit,
                 /* .split_mode            = */ sm,
                 /* .load_mode             = */ lm,
                 /* .lazy_mode             = */ lzm,
@@ -1547,6 +1629,9 @@ static std::vector<cmd_params_instance> get_cmd_params_instances(const cmd_param
                 /* .expert_cache_admit_window = */ eca,
                 /* .expert_cache_workers      = */ ecw,
                 /* .expert_ram_cache          = */ erc,
+                /* .sparse_kv_resident        = */ skr,
+                /* .sparse_indexer_host       = */ sih,
+                /* .sparse_indexer_type       = */ sit,
                 /* .split_mode            = */ sm,
                 /* .load_mode             = */ lm,
                 /* .lazy_mode             = */ lzm,
@@ -1595,6 +1680,9 @@ struct test {
     int                      expert_cache_admit_window;
     int                      expert_cache_workers;
     int                      expert_ram_cache;
+    int                      sparse_kv_resident;
+    int                      sparse_indexer_host;
+    ggml_type                sparse_indexer_type;
     llama_split_mode         split_mode;
     llama_load_mode          load_mode;
     llama_lazy_mode          lazy_mode;
@@ -1641,6 +1729,9 @@ struct test {
         expert_cache_admit_window = inst.expert_cache_admit_window;
         expert_cache_workers      = inst.expert_cache_workers;
         expert_ram_cache          = inst.expert_ram_cache;
+        sparse_kv_resident        = inst.sparse_kv_resident;
+        sparse_indexer_host       = inst.sparse_indexer_host;
+        sparse_indexer_type       = inst.sparse_indexer_type;
         split_mode     = inst.split_mode;
         load_mode      = inst.load_mode;
         lazy_mode      = inst.lazy_mode;
@@ -1712,6 +1803,7 @@ struct test {
             "n_ubatch",       "n_threads",      "n_threads_batch", "cpu_mask",      "cpu_strict",     "poll",
             "type_k",         "type_v",         "n_gpu_layers",  "n_cpu_moe",
             "expert_cache_slots", "expert_cache_admit_window", "expert_cache_workers", "expert_ram_cache",
+            "sparse_kv_resident", "sparse_indexer_host", "sparse_indexer_type",
             "split_mode",
             "main_gpu",       "no_kv_offload",  "flash_attn",    "devices",        "tensor_split",
             "tensor_buft_overrides",            "load_mode",     "lazy_mode",
@@ -1731,7 +1823,7 @@ struct test {
             field == "main_gpu" || field == "n_prompt" || field == "n_gen" || field == "n_depth" || field == "avg_ns" ||
             field == "stddev_ns" || field == "no_op_offload" || field == "n_cpu_moe" ||
             field == "expert_cache_slots" || field == "expert_cache_admit_window" || field == "expert_cache_workers" ||
-            field == "expert_ram_cache" ||
+            field == "expert_ram_cache" || field == "sparse_kv_resident" ||
             field == "fit_target" || field == "fit_min_ctx" || field == "flash_attn") {
             return INT;
         }
@@ -1809,6 +1901,9 @@ struct test {
                                             std::to_string(expert_cache_admit_window),
                                             std::to_string(expert_cache_workers),
                                             std::to_string(expert_ram_cache),
+                                            std::to_string(sparse_kv_resident),
+                                            sparse_indexer_host < 0 ? "auto" : (sparse_indexer_host > 0 ? "on" : "off"),
+                                            sparse_indexer_type == GGML_TYPE_COUNT ? "auto" : ggml_type_name(sparse_indexer_type),
                                             split_mode_str(split_mode),
                                             std::to_string(main_gpu),
                                             std::to_string(no_kv_offload),
@@ -2027,6 +2122,15 @@ struct markdown_printer : public printer {
         if (field == "expert_ram_cache") {
             return 6;
         }
+        if (field == "sparse_kv_resident") {
+            return 6;
+        }
+        if (field == "sparse_indexer_host") {
+            return 4;
+        }
+        if (field == "sparse_indexer_type") {
+            return 7;
+        }
         if (field == "repack") {
             return 3;
         }
@@ -2097,6 +2201,15 @@ struct markdown_printer : public printer {
         if (field == "expert_ram_cache") {
             return "erc";
         }
+        if (field == "sparse_kv_resident") {
+            return "skr";
+        }
+        if (field == "sparse_indexer_host") {
+            return "sih";
+        }
+        if (field == "sparse_indexer_type") {
+            return "sit";
+        }
         return field;
     }
 
@@ -2126,6 +2239,15 @@ struct markdown_printer : public printer {
         }
         if (params.expert_ram_cache.size() > 1 || params.expert_ram_cache != cmd_params_defaults.expert_ram_cache) {
             fields.emplace_back("expert_ram_cache");
+        }
+        if (params.sparse_kv_resident.size() > 1 || params.sparse_kv_resident != cmd_params_defaults.sparse_kv_resident) {
+            fields.emplace_back("sparse_kv_resident");
+        }
+        if (params.sparse_indexer_host.size() > 1 || params.sparse_indexer_host != cmd_params_defaults.sparse_indexer_host) {
+            fields.emplace_back("sparse_indexer_host");
+        }
+        if (params.sparse_indexer_type.size() > 1 || params.sparse_indexer_type != cmd_params_defaults.sparse_indexer_type) {
+            fields.emplace_back("sparse_indexer_type");
         }
         if (params.n_threads.size() > 1 || params.n_threads != cmd_params_defaults.n_threads || is_cpu_backend) {
             fields.emplace_back("n_threads");

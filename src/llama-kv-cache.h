@@ -116,7 +116,9 @@ public:
         // a model can hold more than one cache, so the tensor names have to stay unique
                  const char *   name_tag = "",
         // lightning indexer keys are rotated with the indexer RoPE parameters
-                       bool   is_indexer = false);
+                       bool   is_indexer = false,
+                   uint32_t   sparse_kv_resident_param  = 0,
+                    int32_t   sparse_indexer_host_param = -1);
 
     ~llama_kv_cache() = default;
 

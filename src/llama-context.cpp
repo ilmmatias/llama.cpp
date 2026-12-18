@@ -218,7 +218,8 @@ llama_context::llama_context(
     cparams.rope_scaling_type = params.rope_scaling_type;
     cparams.pooling_type      = params.pooling_type;
 
-    cparams.qsa_compact_mask = model.arch == LLM_ARCH_QWEN4EXP && hparams.swa_type == LLAMA_SWA_TYPE_NONE &&
+    cparams.sparse_compact_mask = (model.arch == LLM_ARCH_QWEN4EXP || model.arch == LLM_ARCH_NEMOCHONK) &&
+        hparams.swa_type == LLAMA_SWA_TYPE_NONE &&
         !hparams.use_alibi && hparams.f_max_alibi_bias == 0.0f &&
         hparams.n_embd_head_k() == 256 && hparams.n_embd_head_v() == 256;
 
@@ -559,9 +560,12 @@ llama_context::llama_context(
     // init the memory module
     if (!hparams.vocab_only) {
         llama_memory_params params_mem = {
-            /*.type_k    =*/ params.type_k,
-            /*.type_v    =*/ params.type_v,
-            /*.swa_full  =*/ params.swa_full,
+            /*.type_k              =*/ params.type_k,
+            /*.type_v              =*/ params.type_v,
+            /*.sparse_kv_resident  =*/ params.sparse_kv_resident,
+            /*.sparse_indexer_host =*/ params.sparse_indexer_host,
+            /*.sparse_indexer_type =*/ params.sparse_indexer_type,
+            /*.swa_full            =*/ params.swa_full,
             /*.ctx_type  =*/ cparams.ctx_type,
             /*.mem_other =*/ llama_get_memory(cparams.ctx_other),
             /*.no_alloc  =*/ model.no_alloc(),
@@ -4596,6 +4600,9 @@ llama_context_params llama_context_default_params() {
         /*.expert_cache_slots          =*/ 0,
         /*.expert_cache_admit_window   =*/ 0,
         /*.expert_cache_workers        =*/ 1,
+        /*.sparse_kv_resident          =*/ 0,
+        /*.sparse_indexer_host         =*/ -1,
+        /*.sparse_indexer_type         =*/ GGML_TYPE_COUNT,
         /*.abort_callback              =*/ nullptr,
         /*.abort_callback_data         =*/ nullptr,
         /*.embeddings                  =*/ false,

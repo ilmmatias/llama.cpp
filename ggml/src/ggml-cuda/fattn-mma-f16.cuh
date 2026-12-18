@@ -1867,7 +1867,7 @@ static __global__ void flash_attn_ext_f16(
                             const int32_t ne31, const int32_t ne32, const int32_t ne33,
                             const int32_t s31,  const int64_t s32,  const int64_t s33,
         const fattn_bias_indexed bias,
-        ggml_cuda_qsa_kv_view K_cache, ggml_cuda_qsa_kv_view V_cache,
+        ggml_cuda_sparse_kv_view K_cache, ggml_cuda_sparse_kv_view V_cache,
         ggml_cuda_fattn_visibility visibility) {
     GGML_UNUSED_VARS(bias, K_cache, V_cache, visibility);
     ggml_cuda_pdl_sync(); // TODO optimize placement

@@ -88,7 +88,9 @@ llama_kv_cache::llama_kv_cache(
     const  layer_reuse_cb & reuse,
     const  layer_share_cb & share,
                const char * name_tag,
-                     bool   is_indexer) :
+                     bool   is_indexer,
+                 uint32_t   sparse_kv_resident_param,
+                  int32_t   sparse_indexer_host_param) :
     model(model), hparams(hparams), v_trans(v_trans),
     n_seq_max(n_seq_max), n_stream(unified ? 1 : n_seq_max), n_swa(n_swa), is_indexer(is_indexer),
     attn_rot_bufs(no_alloc), swa_type(swa_type), ctxs_bufs(no_alloc),
@@ -177,25 +179,58 @@ llama_kv_cache::llama_kv_cache(
 
     const bool is_mla = hparams.is_mla();
 
-    // The compact QSA block-key cache remains on device.  The raw per-token
-    // indexer K history is only needed to form/rebuild those block keys, so it
-    // is a good low-traffic place to prototype mapped host cache storage.
-    const char * qsa_indexer_host_env = getenv("LLAMA_QSA_INDEXER_HOST");
-    const bool qsa_indexer_host =
+    const bool sparse_fa_arch =
+        model.arch == LLM_ARCH_QWEN4EXP ||
+        model.arch == LLM_ARCH_NEMOCHONK;
+
+    const uint32_t sparse_kv_page_tokens = (model.arch == LLM_ARCH_NEMOCHONK) ? 1u : 4u;
+
+    uint32_t sparse_kv_resident = sparse_kv_resident_param;
+    if (sparse_kv_resident == 0) {
+        const char * sparse_kv_env = getenv("LLAMA_SPARSE_KV_RESIDENT");
+        if (sparse_kv_env != nullptr && sparse_kv_env[0] != '\0') {
+            const int v = atoi(sparse_kv_env);
+            if (v > 0) {
+                sparse_kv_resident = (uint32_t) v;
+            }
+        }
+    }
+
+    int32_t sparse_indexer_host_mode = sparse_indexer_host_param;
+    if (sparse_indexer_host_mode < 0) {
+        const char * sparse_indexer_host_env = getenv("LLAMA_SPARSE_INDEXER_HOST");
+        if (sparse_indexer_host_env != nullptr && sparse_indexer_host_env[0] != '\0') {
+            if (strcmp(sparse_indexer_host_env, "auto") == 0) {
+                sparse_indexer_host_mode = -1;
+            } else if (strcmp(sparse_indexer_host_env, "on") == 0 || strcmp(sparse_indexer_host_env, "true") == 0) {
+                sparse_indexer_host_mode = 1;
+            } else if (strcmp(sparse_indexer_host_env, "off") == 0 || strcmp(sparse_indexer_host_env, "false") == 0) {
+                sparse_indexer_host_mode = 0;
+            } else {
+                sparse_indexer_host_mode = atoi(sparse_indexer_host_env) != 0 ? 1 : 0;
+            }
+        }
+    }
+
+    // Optional mapped pinned host storage for the sparse-FA indexer K cache.
+    // Auto (-1) enables it on qwen4exp when paged KV is active (compact block keys stay on device
+    // while raw keys are only read on block rebuilds) and keeps it on device for nemochonk
+    // (where lightning_indexer scans idx_ every decode token).
+    const bool sparse_indexer_host_auto =
+        (model.arch == LLM_ARCH_QWEN4EXP) && (sparse_kv_resident >= sparse_kv_page_tokens);
+    const bool sparse_indexer_host =
         offload && is_mla &&
-        model.arch == LLM_ARCH_QWEN4EXP &&
+        sparse_fa_arch &&
         name_tag != nullptr && strcmp(name_tag, "idx_") == 0 &&
-        qsa_indexer_host_env != nullptr && atoi(qsa_indexer_host_env) != 0;
+        (sparse_indexer_host_mode > 0 || (sparse_indexer_host_mode < 0 && sparse_indexer_host_auto));
 
-    bool qsa_indexer_host_logged = false;
+    bool sparse_indexer_host_logged = false;
 
-    const char * qsa_kv_env = getenv("LLAMA_QSA_KV_RESIDENT");
-    const int qsa_kv_resident = qsa_kv_env ? atoi(qsa_kv_env) : 0;
-    const bool qsa_kv_paged =
+    const bool sparse_kv_paged =
         offload && !is_mla && !v_trans && n_stream == 1 &&
-        model.arch == LLM_ARCH_QWEN4EXP &&
-        qsa_kv_resident >= 4 && uint32_t(qsa_kv_resident) < kv_size;
-    bool qsa_kv_logged = false;
+        sparse_fa_arch &&
+        sparse_kv_resident >= sparse_kv_page_tokens && sparse_kv_resident < kv_size;
+    bool sparse_kv_logged = false;
 
     for (uint32_t il = 0; il < n_layer; il++) {
         if (!hparams.has_kv(il)) {
@@ -253,15 +288,15 @@ llama_kv_cache::llama_kv_cache(
             buft = ggml_backend_dev_buffer_type(dev);
             dev_name = ggml_backend_dev_name(dev);
 
-            if (qsa_indexer_host) {
-                using qsa_host_buft_fn_t = ggml_backend_buffer_type_t (*)(ggml_backend_dev_t);
+            if (sparse_indexer_host) {
+                using sparse_host_buft_fn_t = ggml_backend_buffer_type_t (*)(ggml_backend_dev_t);
 
                 auto * reg = ggml_backend_dev_backend_reg(dev);
-                auto * fn = reinterpret_cast<qsa_host_buft_fn_t>(
-                        reg ? ggml_backend_reg_get_proc_address(reg, "ggml_backend_qsa_host_buffer_type") : nullptr);
+                auto * fn = reinterpret_cast<sparse_host_buft_fn_t>(
+                        reg ? ggml_backend_reg_get_proc_address(reg, "ggml_backend_sparse_host_buffer_type") : nullptr);
 
                 // Fit probes temporarily move layers to CPU/system-memory backends.
-                // Those backends do not export the mapped-host QSA buffer hook; in
+                // Those backends do not export the mapped-host buffer hook; in
                 // that case use the layer's normal buffer type instead of failing
                 // the entire fit pass.  The final ROCm/CUDA layout still takes the
                 // mapped path for every layer that remains on that accelerator.
@@ -270,56 +305,59 @@ llama_kv_cache::llama_kv_cache(
                         buft = qsa_buft;
                         dev_name = ggml_backend_buft_name(buft);
 
-                        if (!qsa_indexer_host_logged) {
-                            LLAMA_LOG_INFO("%s: using mapped pinned host memory for the raw QSA indexer K cache\n",
+                        if (!sparse_indexer_host_logged) {
+                            LLAMA_LOG_INFO("%s: using mapped pinned host memory for the sparse-FA indexer K cache\n",
                                     __func__);
-                            qsa_indexer_host_logged = true;
+                            sparse_indexer_host_logged = true;
                         }
                     }
                 }
             }
 
-            const bool qsa_kv_shape =
+            const bool sparse_kv_shape =
                 hparams.n_embd_head_k(il) == 256 && hparams.n_embd_head_v(il) == 256 &&
                 n_embd_k_gqa > 0 && (n_embd_k_gqa & (n_embd_k_gqa - 1)) == 0 &&
                 n_embd_v_gqa > 0 && (n_embd_v_gqa & (n_embd_v_gqa - 1)) == 0;
 
-            bool qsa_kv_type_supported =
+            const bool sparse_kv_layer =
+                hparams.dsv4_compress_ratios[il] > 0 ||
+                (model.arch == LLM_ARCH_NEMOCHONK && hparams.indexer_top_k > 0);
+
+            bool sparse_kv_type_supported =
                 type_k == GGML_TYPE_F16 && type_v == GGML_TYPE_F16;
 
-            if ((type_k != GGML_TYPE_F16 || type_v != GGML_TYPE_F16) &&
-                hparams.dsv4_compress_ratios[il] > 0) {
-                using qsa_kv_type_supported_fn_t = bool (*)(ggml_type);
-                using qsa_kv_q8_supported_fn_t   = bool (*)();
+            if ((type_k != GGML_TYPE_F16 || type_v != GGML_TYPE_F16) && sparse_kv_layer) {
+                using sparse_kv_type_supported_fn_t = bool (*)(ggml_type);
+                using sparse_kv_q8_supported_fn_t   = bool (*)();
 
                 auto * reg    = ggml_backend_dev_backend_reg(dev);
-                auto * fn_typ = reinterpret_cast<qsa_kv_type_supported_fn_t>(
-                    reg ? ggml_backend_reg_get_proc_address(reg, "ggml_backend_qsa_kv_type_supported") : nullptr);
+                auto * fn_typ = reinterpret_cast<sparse_kv_type_supported_fn_t>(
+                    reg ? ggml_backend_reg_get_proc_address(reg, "ggml_backend_sparse_kv_type_supported") : nullptr);
 
                 if (fn_typ) {
-                    qsa_kv_type_supported = fn_typ(type_k) && fn_typ(type_v);
+                    sparse_kv_type_supported = fn_typ(type_k) && fn_typ(type_v);
                 } else if (type_k == GGML_TYPE_Q8_0 && type_v == GGML_TYPE_Q8_0) {
-                    auto * fn_q8 = reinterpret_cast<qsa_kv_q8_supported_fn_t>(
-                        reg ? ggml_backend_reg_get_proc_address(reg, "ggml_backend_qsa_kv_q8_supported") : nullptr);
-                    qsa_kv_type_supported = fn_q8 && fn_q8();
+                    auto * fn_q8 = reinterpret_cast<sparse_kv_q8_supported_fn_t>(
+                        reg ? ggml_backend_reg_get_proc_address(reg, "ggml_backend_sparse_kv_q8_supported") : nullptr);
+                    sparse_kv_type_supported = fn_q8 && fn_q8();
                 }
             }
 
-            if (qsa_kv_paged && qsa_kv_shape && qsa_kv_type_supported) {
-                using qsa_kv_buft_fn_t = ggml_backend_buffer_type_t (*)(ggml_backend_dev_t, uint32_t);
+            if (sparse_kv_paged && sparse_kv_shape && sparse_kv_type_supported) {
+                using sparse_kv_buft_fn_t = ggml_backend_buffer_type_t (*)(ggml_backend_dev_t, uint32_t, uint32_t);
 
                 auto * reg = ggml_backend_dev_backend_reg(dev);
-                auto * fn = reinterpret_cast<qsa_kv_buft_fn_t>(
-                        reg ? ggml_backend_reg_get_proc_address(reg, "ggml_backend_qsa_kv_buffer_type") : nullptr);
+                auto * fn = reinterpret_cast<sparse_kv_buft_fn_t>(
+                        reg ? ggml_backend_reg_get_proc_address(reg, "ggml_backend_sparse_kv_buffer_type") : nullptr);
 
                 if (fn) {
-                    buft = fn(dev, qsa_kv_resident);
+                    buft = fn(dev, sparse_kv_resident, sparse_kv_page_tokens);
                     dev_name = ggml_backend_buft_name(buft);
 
-                    if (!qsa_kv_logged) {
-                        LLAMA_LOG_INFO("%s: QSA KV in pinned RAM with %d resident tokens per layer\n",
-                                __func__, 4*(qsa_kv_resident/4));
-                        qsa_kv_logged = true;
+                    if (!sparse_kv_logged) {
+                        LLAMA_LOG_INFO("%s: sparse-FA KV in pinned RAM with %u resident tokens per layer (page_tokens = %u)\n",
+                                __func__, sparse_kv_page_tokens * (sparse_kv_resident / sparse_kv_page_tokens), sparse_kv_page_tokens);
+                        sparse_kv_logged = true;
                     }
                 }
             }
@@ -378,7 +416,7 @@ llama_kv_cache::llama_kv_cache(
         }
     }
 
-    if (!other && offload && model.arch == LLM_ARCH_QWEN4EXP && swa_type == LLAMA_SWA_TYPE_NONE &&
+    if (!other && offload && sparse_fa_arch && swa_type == LLAMA_SWA_TYPE_NONE &&
         !is_indexer && !layers.empty() && n_stream == 1) {
         auto * dev = model.dev_layer(layers[0].il);
         if (dev && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU) {
@@ -875,7 +913,7 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache::memory_breakdown() 
         if (auto * dev = ggml_backend_buft_get_device(buft)) {
             using device_size_fn = size_t (*)(ggml_backend_buffer_type_t, const ggml_tensor *);
             auto fn = reinterpret_cast<device_size_fn>(ggml_backend_reg_get_proc_address(
-                    ggml_backend_dev_backend_reg(dev), "ggml_backend_qsa_kv_tensor_device_size"));
+                    ggml_backend_dev_backend_reg(dev), "ggml_backend_sparse_kv_tensor_device_size"));
             if (fn) {
                 for (auto * t = ggml_get_first_tensor(ctx.get()); t != nullptr; t = ggml_get_next_tensor(ctx.get(), t)) {
                     ret[ggml_backend_dev_buffer_type(dev)] += fn(buft, t);
