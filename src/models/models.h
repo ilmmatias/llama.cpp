@@ -95,7 +95,8 @@ struct llm_build_delta_net_base : public llm_graph_context {
             int64_t              channels,
             int                  il,
             ggml_tensor *        hist_rows = nullptr,
-            int64_t              blk       = 0);
+            int64_t              blk       = 0,
+            bool                 channels_major = false);
 
     ggml_tensor * build_recurrent_attn_replay(
             llm_graph_input_rs * inp,
