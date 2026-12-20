@@ -1867,7 +1867,15 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
 
             ++cur_epoch;
             for (int p = cpu_start; p < gpu_start; ++p) {
-                blocked_epoch[hash_id(graph->nodes[p])] = cur_epoch;
+                struct ggml_tensor * n = graph->nodes[p];
+                // View ops trailing a CPU split (e.g. reshape/view of a GPU state cache
+                // right before the first GPU compute node) are skipped by the cpu_start..gpu_start
+                // scan above; only mark them blocked if their source is actually CPU-blocked.
+                if (!ggml_is_view_op(n->op) ||
+                        (n->view_src != NULL && blocked_epoch[hash_id(n->view_src)] == cur_epoch) ||
+                        (n->src[0]   != NULL && blocked_epoch[hash_id(n->src[0])]   == cur_epoch)) {
+                    blocked_epoch[hash_id(n)] = cur_epoch;
+                }
             }
 
             const auto is_side_effect_op = [](const struct ggml_tensor * t) {

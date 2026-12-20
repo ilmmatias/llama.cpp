@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import re
-from typing import Callable
+from typing import Callable, Iterable
+import logging
 
 import torch
 from torch import Tensor
 
 from .base import TextModel, gguf
+
+logger = logging.getLogger("hf-to-gguf")
 
 T = gguf.MODEL_TENSOR
 
@@ -16,8 +19,14 @@ class NemoChonkModel(TextModel):
     is_mistral_format = True
     supports_mtp_export = True
 
+    _GDP_SHARED_INPUT_MERGES = (
+        (T.ATTN_QKV_GATE,      (T.ATTN_QKV, T.ATTN_GATE)),
+        (T.SSM_BETA_ALPHA_CAT, (T.SSM_BETA, T.SSM_ALPHA)),
+    )
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        self._merge_parts: dict[tuple[int, gguf.MODEL_TENSOR], dict[int, Tensor]] = {}
         pattern = self.hparams["hybrid_layer_pattern"]
         if len(pattern) != self.block_count:
             raise ValueError("NemoChonk layer pattern length does not match n_layers")
@@ -134,6 +143,8 @@ class NemoChonkModel(TextModel):
                 self.gguf_writer.add_tensor(self.format_tensor_name(kind, bid), self._mxfp4_expert_tensor(loaders),
                                             raw_dtype=gguf.GGMLQuantizationType.MXFP4)
         super().prepare_tensors()
+        if self._merge_parts:
+            raise ValueError(f"merged weights missing a half: {sorted((bid, t.name) for bid, t in self._merge_parts)}")
 
     def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None):
         if name.startswith("mtp_"):
@@ -158,7 +169,44 @@ class NemoChonkModel(TextModel):
             data_torch = -torch.exp(data_torch)
         elif bid is not None and "M" in self.blocks[bid] and name.endswith((".attention.wk.weight", ".attention.wv.weight", ".attention.w_beta.weight")):
             data_torch = self._reorder_updates(data_torch)
-        yield self.map_tensor_name(name), data_torch
+        for new_name, tensor in super().modify_tensors(data_torch, name, bid):
+            yield from self._merge_gdp_shared_input(new_name, tensor, bid)
+
+    def _merge_gdp_shared_input(self, new_name: str, data: Tensor, bid: int | None) -> Iterable[tuple[str, Tensor]]:
+        if (
+            not self.fuse_qkv
+            or bid is None
+            or "M" not in self.blocks[bid]
+            or self._fp8_e4m3_preserved
+            or self.hadamard_folded_names()
+            or hasattr(data, "get_lora_A_B")
+            or data.dtype == torch.float8_e4m3fn
+        ):
+            yield new_name, data
+            return
+
+        match = next(
+            (
+                (merged, parts.index(part))
+                for merged, parts in self._GDP_SHARED_INPUT_MERGES
+                if merged != T.ATTN_QKV_GATE or bid in self._fusable_qkv_weight_layers
+                for part in parts
+                if self.match_model_tensor_name(new_name, part, bid)
+            ),
+            None,
+        )
+        if match is None:
+            yield new_name, data
+            return
+
+        merged, idx = match
+        halves = self._merge_parts.setdefault((bid, merged), {})
+        halves[idx] = data
+        if len(halves) == 2:
+            del self._merge_parts[(bid, merged)]
+            fused_name = self.format_tensor_name(merged, bid)
+            logger.info(f"Fused {merged.name} weight for layer {bid}")
+            yield fused_name, torch.cat([halves[0], halves[1]], dim=0)
 
     def tensor_force_quant(self, name: str, new_name: str, bid: int | None, n_dims: int) -> gguf.GGMLQuantizationType | bool:
         if name.endswith(".retention_logit.weight"):

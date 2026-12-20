@@ -3,11 +3,12 @@
 #include "common.cuh"
 
 // Vectorized float4 TN SGEMM (64x64x16 with deterministic Split-K) for RDNA2
-// where rocBLAS selects scalar MT64x64x8 GLVWA1 on small-tile / tall-K shapes.
-template <int SPLIT_K>
+// where rocBLAS selects scalar MT64x64x8 GLVWA1 on small-tile / tall-K shapes,
+// and direct BF16->F32 GEMM to avoid rocBLAS BF16->F32 temp conversion + SGEMM.
+template <typename A_t, int SPLIT_K>
 static __global__ void __launch_bounds__(64, 4)
 sgemm_tn_64x64x16_rdna2(
-        const float * __restrict__ A,
+        const A_t   * __restrict__ A,
         const float * __restrict__ B,
         float       * __restrict__ C_out,
         const int M,
@@ -63,13 +64,28 @@ sgemm_tn_64x64x16_rdna2(
             const int gn = bn + r;
             float4 va = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
             float4 vb = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-            if (gm < M && k0 + l_k4 + 3 < k0_end) {
-                va = *reinterpret_cast<const float4 *>(&A[(size_t) gm * lda + k0 + l_k4]);
-            } else if (gm < M) {
-                va.x = (k0 + l_k4 + 0 < k0_end) ? A[(size_t) gm * lda + k0 + l_k4 + 0] : 0.0f;
-                va.y = (k0 + l_k4 + 1 < k0_end) ? A[(size_t) gm * lda + k0 + l_k4 + 1] : 0.0f;
-                va.z = (k0 + l_k4 + 2 < k0_end) ? A[(size_t) gm * lda + k0 + l_k4 + 2] : 0.0f;
-                va.w = (k0 + l_k4 + 3 < k0_end) ? A[(size_t) gm * lda + k0 + l_k4 + 3] : 0.0f;
+            if constexpr (std::is_same_v<A_t, uint16_t>) {
+                if (gm < M && k0 + l_k4 + 3 < k0_end) {
+                    const uint2 raw = *reinterpret_cast<const uint2 *>(&A[(size_t) gm * lda + k0 + l_k4]);
+                    va.x = __uint_as_float((raw.x & 0xFFFFu) << 16);
+                    va.y = __uint_as_float(raw.x & 0xFFFF0000u);
+                    va.z = __uint_as_float((raw.y & 0xFFFFu) << 16);
+                    va.w = __uint_as_float(raw.y & 0xFFFF0000u);
+                } else if (gm < M) {
+                    va.x = (k0 + l_k4 + 0 < k0_end) ? __uint_as_float((uint32_t) A[(size_t) gm * lda + k0 + l_k4 + 0] << 16) : 0.0f;
+                    va.y = (k0 + l_k4 + 1 < k0_end) ? __uint_as_float((uint32_t) A[(size_t) gm * lda + k0 + l_k4 + 1] << 16) : 0.0f;
+                    va.z = (k0 + l_k4 + 2 < k0_end) ? __uint_as_float((uint32_t) A[(size_t) gm * lda + k0 + l_k4 + 2] << 16) : 0.0f;
+                    va.w = (k0 + l_k4 + 3 < k0_end) ? __uint_as_float((uint32_t) A[(size_t) gm * lda + k0 + l_k4 + 3] << 16) : 0.0f;
+                }
+            } else {
+                if (gm < M && k0 + l_k4 + 3 < k0_end) {
+                    va = *reinterpret_cast<const float4 *>(&A[(size_t) gm * lda + k0 + l_k4]);
+                } else if (gm < M) {
+                    va.x = (k0 + l_k4 + 0 < k0_end) ? A[(size_t) gm * lda + k0 + l_k4 + 0] : 0.0f;
+                    va.y = (k0 + l_k4 + 1 < k0_end) ? A[(size_t) gm * lda + k0 + l_k4 + 1] : 0.0f;
+                    va.z = (k0 + l_k4 + 2 < k0_end) ? A[(size_t) gm * lda + k0 + l_k4 + 2] : 0.0f;
+                    va.w = (k0 + l_k4 + 3 < k0_end) ? A[(size_t) gm * lda + k0 + l_k4 + 3] : 0.0f;
+                }
             }
             if (gn < N && k0 + l_k4 + 3 < k0_end) {
                 vb = *reinterpret_cast<const float4 *>(&B[(size_t) gn * ldb + k0 + l_k4]);
@@ -173,6 +189,60 @@ static __global__ void sgemm_tn_reduce_split_k_f32(
     }
 }
 
+// Direct F32 TN kernel for skinny-M / small-K shapes (e.g. hyper-connection /
+// wide-residual stream mixing with M,K <= 8 and huge N = n_embd * n_tokens),
+// where rocBLAS SGEMM picks inefficient 64x64 tiles with mostly wasted M rows.
+template <int MAX_M, int MAX_K>
+static __global__ void __launch_bounds__(256, 4)
+sgemm_tn_small_mk_rdna2(
+        const float * __restrict__ A,
+        const float * __restrict__ B,
+        float       * __restrict__ C,
+        const int M,
+        const int N,
+        const int K,
+        const int lda,
+        const int ldb,
+        const int ldc) {
+    __shared__ float sA[MAX_M][MAX_K];
+
+    const int tid = (int) threadIdx.x;
+    if (tid < M * K) {
+        const int m = tid / K;
+        const int k = tid % K;
+        sA[m][k] = A[(size_t) m * lda + k];
+    }
+    __syncthreads();
+
+    const int n0     = (int) blockIdx.x * 256 + tid;
+    const int stride = (int) gridDim.x * 256;
+
+    for (int n = n0; n < N; n += stride) {
+        float b[MAX_K];
+        const float * Bn = B + (size_t) n * ldb;
+#pragma unroll
+        for (int k = 0; k < MAX_K; ++k) {
+            if (k < K) {
+                b[k] = Bn[k];
+            }
+        }
+        float * Cn = C + (size_t) n * ldc;
+#pragma unroll
+        for (int m = 0; m < MAX_M; ++m) {
+            if (m < M) {
+                float acc = 0.0f;
+#pragma unroll
+                for (int k = 0; k < MAX_K; ++k) {
+                    if (k < K) {
+                        acc = fmaf(sA[m][k], b[k], acc);
+                    }
+                }
+                Cn[m] = acc;
+            }
+        }
+    }
+}
+
 static bool ggml_cuda_mul_mat_f32_rdna2(
         ggml_backend_cuda_context & ctx,
         const ggml_tensor * src0,
@@ -182,7 +252,8 @@ static bool ggml_cuda_mul_mat_f32_rdna2(
     if (!GGML_CUDA_CC_IS_RDNA2(cc)) {
         return false;
     }
-    if (src0->type != GGML_TYPE_F32 || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
+    const bool is_bf16 = src0->type == GGML_TYPE_BF16;
+    if ((!is_bf16 && src0->type != GGML_TYPE_F32) || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
         return false;
     }
     if (src0->ne[2] != 1 || src0->ne[3] != 1 || src1->ne[2] != 1 || src1->ne[3] != 1) {
@@ -192,50 +263,94 @@ static bool ggml_cuda_mul_mat_f32_rdna2(
     const int64_t M = src0->ne[1];
     const int64_t N = src1->ne[1];
     const int64_t K = src1->ne[0];
-    if (N <= 8 || K < 512 || M > INT32_MAX || N > INT32_MAX || K > INT32_MAX) {
+
+    if (!is_bf16 && M >= 1 && M <= 8 && K >= 1 && K <= 8 && N >= 64 && N <= INT32_MAX &&
+            src0->nb[0] == sizeof(float) && src1->nb[0] == sizeof(float) && dst->nb[0] == sizeof(float) &&
+            (src0->nb[1] % sizeof(float)) == 0 && (src1->nb[1] % sizeof(float)) == 0 && (dst->nb[1] % sizeof(float)) == 0 &&
+            src0->nb[1] >= (size_t) K * sizeof(float) && src1->nb[1] >= (size_t) K * sizeof(float) && dst->nb[1] >= (size_t) M * sizeof(float)) {
+        const int lda = (int) (src0->nb[1] / sizeof(float));
+        const int ldb = (int) (src1->nb[1] / sizeof(float));
+        const int ldc = (int) (dst->nb[1] / sizeof(float));
+        const float * A = (const float *) src0->data;
+        const float * B = (const float *) src1->data;
+        float       * C = (float *)       dst->data;
+        const unsigned blocks = (unsigned) std::min<int64_t>((N + 255) / 256, 65535);
+        cudaStream_t stream = ctx.stream();
+        if (M <= 4 && K <= 4) {
+            sgemm_tn_small_mk_rdna2<4, 4><<<blocks, 256, 0, stream>>>(A, B, C, (int) M, (int) N, (int) K, lda, ldb, ldc);
+        } else {
+            sgemm_tn_small_mk_rdna2<8, 8><<<blocks, 256, 0, stream>>>(A, B, C, (int) M, (int) N, (int) K, lda, ldb, ldc);
+        }
+        return true;
+    }
+
+    if (N <= 8 || K < (is_bf16 ? 256 : 512) || M > INT32_MAX || N > INT32_MAX || K > INT32_MAX) {
         return false;
     }
 
     const int64_t ntiles = ((M + 63) / 64) * ((N + 63) / 64);
-    if (ntiles > 64) {
+    if (!is_bf16 && ntiles > 64) {
         return false;
     }
 
-    if (src0->nb[0] != sizeof(float) || src1->nb[0] != sizeof(float) || dst->nb[0] != sizeof(float)) {
+    const size_t a_elem  = is_bf16 ? sizeof(uint16_t) : sizeof(float);
+    const size_t a_align = is_bf16 ? 7 : 15;
+    if (src0->nb[0] != a_elem || src1->nb[0] != sizeof(float) || dst->nb[0] != sizeof(float)) {
         return false;
     }
-    if (src0->nb[1] < (size_t) K * sizeof(float) || src1->nb[1] < (size_t) K * sizeof(float) || dst->nb[1] < (size_t) M * sizeof(float)) {
+    if (src0->nb[1] < (size_t) K * a_elem || src1->nb[1] < (size_t) K * sizeof(float) || dst->nb[1] < (size_t) M * sizeof(float)) {
         return false;
     }
-    if (((uintptr_t) src0->data & 15) != 0 || ((uintptr_t) src1->data & 15) != 0 || ((uintptr_t) dst->data & 15) != 0) {
+    if (((uintptr_t) src0->data & a_align) != 0 || ((uintptr_t) src1->data & 15) != 0 || ((uintptr_t) dst->data & 15) != 0) {
         return false;
     }
-    if ((src0->nb[1] & 15) != 0 || (src1->nb[1] & 15) != 0 || (dst->nb[1] & 15) != 0) {
+    if ((src0->nb[1] & a_align) != 0 || (src1->nb[1] & 15) != 0 || (dst->nb[1] & 15) != 0) {
         return false;
     }
 
-    const int lda = (int) (src0->nb[1] / sizeof(float));
+    const int lda = (int) (src0->nb[1] / a_elem);
     const int ldb = (int) (src1->nb[1] / sizeof(float));
     const int ldc = (int) (dst->nb[1] / sizeof(float));
 
-    const float * A = (const float *) src0->data;
     const float * B = (const float *) src1->data;
     float       * C = (float *)       dst->data;
 
     cudaStream_t stream = ctx.stream();
-    const bool use_s8 = (ntiles <= 32 && K >= 1024);
-    const int SK = use_s8 ? 8 : 4;
+    int SK = 1;
+    if (ntiles <= 32 && K >= 1024) {
+        SK = 8;
+    } else if (ntiles <= 64 && K >= 512) {
+        SK = 4;
+    } else if (ntiles <= 128 && K >= 1024) {
+        SK = 2;
+    }
 
-    ggml_cuda_pool_alloc<float> split_tmp(ctx.pool(), (size_t) SK * (size_t) M * (size_t) N);
-    const dim3 grid((unsigned) ((M + 63) / 64), (unsigned) ((N + 63) / 64), (unsigned) SK);
-    const dim3 rgrid((unsigned) (((M + 3) / 4 + 63) / 64), (unsigned) N, 1);
+    auto launch = [&](auto * A_ptr) {
+        using A_t = std::remove_const_t<std::remove_pointer_t<decltype(A_ptr)>>;
+        if (SK == 1) {
+            const dim3 grid((unsigned) ((M + 63) / 64), (unsigned) ((N + 63) / 64), 1);
+            sgemm_tn_64x64x16_rdna2<A_t, 1><<<grid, 64, 0, stream>>>(A_ptr, B, C, (int) M, (int) N, (int) K, lda, ldb, ldc);
+            return;
+        }
+        ggml_cuda_pool_alloc<float> split_tmp(ctx.pool(), (size_t) SK * (size_t) M * (size_t) N);
+        const dim3 grid((unsigned) ((M + 63) / 64), (unsigned) ((N + 63) / 64), (unsigned) SK);
+        const dim3 rgrid((unsigned) (((M + 3) / 4 + 63) / 64), (unsigned) N, 1);
+        if (SK == 8) {
+            sgemm_tn_64x64x16_rdna2<A_t, 8><<<grid, 64, 0, stream>>>(A_ptr, B, split_tmp.get(), (int) M, (int) N, (int) K, lda, ldb, ldc);
+            sgemm_tn_reduce_split_k_f32<8><<<rgrid, 64, 0, stream>>>(split_tmp.get(), C, (int) M, (int) N, ldc);
+        } else if (SK == 4) {
+            sgemm_tn_64x64x16_rdna2<A_t, 4><<<grid, 64, 0, stream>>>(A_ptr, B, split_tmp.get(), (int) M, (int) N, (int) K, lda, ldb, ldc);
+            sgemm_tn_reduce_split_k_f32<4><<<rgrid, 64, 0, stream>>>(split_tmp.get(), C, (int) M, (int) N, ldc);
+        } else {
+            sgemm_tn_64x64x16_rdna2<A_t, 2><<<grid, 64, 0, stream>>>(A_ptr, B, split_tmp.get(), (int) M, (int) N, (int) K, lda, ldb, ldc);
+            sgemm_tn_reduce_split_k_f32<2><<<rgrid, 64, 0, stream>>>(split_tmp.get(), C, (int) M, (int) N, ldc);
+        }
+    };
 
-    if (use_s8) {
-        sgemm_tn_64x64x16_rdna2<8><<<grid, 64, 0, stream>>>(A, B, split_tmp.get(), (int) M, (int) N, (int) K, lda, ldb, ldc);
-        sgemm_tn_reduce_split_k_f32<8><<<rgrid, 64, 0, stream>>>(split_tmp.get(), C, (int) M, (int) N, ldc);
+    if (is_bf16) {
+        launch((const uint16_t *) src0->data);
     } else {
-        sgemm_tn_64x64x16_rdna2<4><<<grid, 64, 0, stream>>>(A, B, split_tmp.get(), (int) M, (int) N, (int) K, lda, ldb, ldc);
-        sgemm_tn_reduce_split_k_f32<4><<<rgrid, 64, 0, stream>>>(split_tmp.get(), C, (int) M, (int) N, ldc);
+        launch((const float *) src0->data);
     }
     return true;
 }
