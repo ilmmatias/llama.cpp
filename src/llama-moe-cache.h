@@ -57,6 +57,8 @@ public:
     ggml_backend_dev_t device(const ggml_tensor * op) const;
     ggml_backend_dev_t offload_device(const ggml_tensor * op) const;
     void prepare(ggml_backend_sched_t sched, ggml_cgraph * graph);
+    // Fill empty expert cache slots once after reservation (disable with LLAMA_MOE_CACHE_WARMUP=0).
+    void warmup();
     bool copy(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst);
     bool copy(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph);
 

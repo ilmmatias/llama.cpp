@@ -4,9 +4,11 @@
 #include "llama-impl.h"
 #include "llama-model.h"
 
+#include "ggml.h"
 #include "ggml-cpu.h"
 
 #include <algorithm>
+#include <cinttypes>
 #include <cstdlib>
 #include <fstream>
 #include <sstream>
@@ -141,9 +143,11 @@ struct llama_moe_cache::impl {
     ggml_backend_cpu_expert_cache_device_t cache_offload_device = nullptr;
     ggml_backend_cpu_expert_cache_prepare_t cache_prepare = nullptr;
     ggml_backend_cpu_expert_cache_copy_t cache_copy = nullptr;
+    ggml_backend_cpu_expert_cache_warmup_t cache_warmup = nullptr;
     ggml_backend_cpu_expert_cache_memory_t cache_memory = nullptr;
     ggml_backend_cpu_expert_cache_nvme_memory_t cache_nvme_memory = nullptr;
     bool has_nvme = false;
+    bool warmup_done = false;
     std::unique_ptr<ggml_backend_cpu_expert_cache, ggml_backend_cpu_expert_cache_free_t> root{nullptr, nullptr};
 
     impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, ggml_backend_t backend_cpu,
@@ -218,6 +222,7 @@ struct llama_moe_cache::impl {
         cache_offload_device = llama_moe_cache_proc<ggml_backend_cpu_expert_cache_device_t>(reg, "ggml_backend_cpu_expert_cache_offload_device");
         cache_prepare = llama_moe_cache_proc<ggml_backend_cpu_expert_cache_prepare_t>(reg, "ggml_backend_cpu_expert_cache_prepare");
         cache_copy = llama_moe_cache_proc<ggml_backend_cpu_expert_cache_copy_t>(reg, "ggml_backend_cpu_expert_cache_copy");
+        cache_warmup = llama_moe_cache_proc<ggml_backend_cpu_expert_cache_warmup_t>(reg, "ggml_backend_cpu_expert_cache_warmup");
         cache_memory = llama_moe_cache_proc<ggml_backend_cpu_expert_cache_memory_t>(reg, "ggml_backend_cpu_expert_cache_memory");
         cache_nvme_memory = llama_moe_cache_proc<ggml_backend_cpu_expert_cache_nvme_memory_t>(reg, "ggml_backend_cpu_expert_cache_nvme_memory");
 
@@ -327,6 +332,30 @@ ggml_backend_dev_t llama_moe_cache::offload_device(const ggml_tensor * op) const
 void llama_moe_cache::prepare(ggml_backend_sched_t sched, ggml_cgraph * graph) {
     if (pimpl->root) {
         pimpl->cache_prepare(pimpl->root.get(), sched, graph);
+    }
+}
+
+void llama_moe_cache::warmup() {
+    if (!pimpl->root || !pimpl->cache_warmup || pimpl->warmup_done) {
+        return;
+    }
+    pimpl->warmup_done = true;
+
+    const char * env = std::getenv("LLAMA_MOE_CACHE_WARMUP");
+    if (env != nullptr && env[0] != '\0' && std::atoi(env) == 0) {
+        LLAMA_LOG_INFO("%s: disabled by LLAMA_MOE_CACHE_WARMUP=0\n", __func__);
+        return;
+    }
+
+    const int64_t t0 = ggml_time_us();
+    uint64_t filled = 0;
+    uint64_t total  = 0;
+    size_t   bytes  = 0;
+    pimpl->cache_warmup(pimpl->root.get(), &filled, &total, &bytes);
+    if (filled > 0) {
+        const double dt_s = (ggml_time_us() - t0) / 1e6;
+        LLAMA_LOG_INFO("%s: populated %" PRIu64 "/%" PRIu64 " expert cache slots (%.2f GiB) in %.2f s\n",
+                __func__, filled, total, bytes / (1024.0 * 1024.0 * 1024.0), dt_s);
     }
 }
 

@@ -264,6 +264,7 @@ struct expert_cache_request {
     int32_t slot;
     uint64_t generation;
     bool is_cold = false;
+    bool is_warmup = false;
 };
 
 
@@ -1107,6 +1108,84 @@ public:
             registered.insert(weights);
             register_part(get_layer(layer_id), part, weights);
         }
+    }
+
+    void warmup(uint64_t & out_filled, uint64_t & out_total, size_t & out_bytes) {
+        if (!valid) {
+            return;
+        }
+
+        std::vector<expert_cache_request> reqs;
+        {
+            std::lock_guard<std::mutex> lock(state_mutex);
+            std::vector<int> layer_ids;
+            layer_ids.reserve(layers.size());
+            for (const auto & kv : layers) {
+                layer_ids.push_back(kv.first);
+            }
+            std::sort(layer_ids.begin(), layer_ids.end());
+
+            for (int layer_id : layer_ids) {
+                auto & layer = *layers[layer_id];
+                if (!prepare_layer(layer, layer_id)) {
+                    continue;
+                }
+                bool has_nvme_part = false;
+                if (nvme_store != nullptr) {
+                    for (const auto * part : layer.parts) {
+                        if (nvme_store->has_tensor(part)) {
+                            has_nvme_part = true;
+                            break;
+                        }
+                    }
+                }
+                if (has_nvme_part) {
+                    continue;
+                }
+
+                const uint32_t target = (uint32_t) std::min<int64_t>(slots, layer.n_expert);
+                out_total += target;
+                if (layer.next_free_slot > 0 || target == 0) {
+                    continue;
+                }
+
+                for (uint32_t s = 0; s < target; ++s) {
+                    const int32_t e = (int32_t) s;
+                    layer.slot_to_expert[s] = e;
+                    layer.expert_to_slot[(size_t) e] = (int32_t) s;
+                    layer.slot_stamp[s] = ++layer.stamp;
+                    layer.slot_ready[s] = 0;
+                    layer.slot_cold[s] = 0;
+                    const uint64_t generation = ++layer.slot_generation[s];
+                    reqs.push_back({ layer_id, e, (int32_t) s, generation, false, true });
+                }
+                layer.next_free_slot = target;
+                out_filled += target;
+                out_bytes += (size_t) target * layer.bundle_bytes;
+            }
+        }
+
+        if (reqs.empty()) {
+            return;
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(warmup_mutex);
+            warmup_inflight += reqs.size();
+        }
+        {
+            std::lock_guard<std::mutex> lock(queue_mutex);
+            for (const auto & req : reqs) {
+                cold_queue.push_back(req);
+            }
+        }
+        queue_cv.notify_all();
+
+        {
+            std::unique_lock<std::mutex> lock(warmup_mutex);
+            warmup_cv.wait(lock, [this]() { return warmup_inflight == 0; });
+        }
+        ggml_backend_synchronize(upload_backend);
     }
 
     size_t memory() {
@@ -2952,12 +3031,22 @@ private:
                 pp_depth = pp_queue.size();
             }
             const uint32_t free_slots = layer.next_free_slot < slots ? slots - layer.next_free_slot : 0;
-            if (prefill_stream_min > 0 && ids->ne[1] >= prefill_stream_min && free_slots == 0) {
+            uint32_t cold_warmed = 0;
+            if (free_slots == 0) {
+                for (uint32_t s = 0; s < slots; ++s) {
+                    const int32_t e = layer.slot_to_expert[s];
+                    if (e >= 0 && (size_t) e < layer.expert_heat.size() && layer.expert_heat[(size_t) e] == 0.0f) {
+                        ++cold_warmed;
+                    }
+                }
+            }
+            const uint32_t avail_slots = free_slots + cold_warmed;
+            if (prefill_stream_min > 0 && ids->ne[1] >= prefill_stream_min && avail_slots == 0) {
                 return;
             }
-            const uint32_t min_freq = free_slots > 0 ? 1 : 2;
-            const uint32_t budget = free_slots > 0 ?
-                free_slots :
+            const uint32_t min_freq = avail_slots > 0 ? 1 : 2;
+            const uint32_t budget = avail_slots > 0 ?
+                avail_slots :
                 (pp_depth < 64 ? std::min<uint32_t>(std::max<uint32_t>(1, slots / 8), 8) : 0);
             if (budget == 0 || pp_depth >= 256) {
                 return;
@@ -3199,7 +3288,30 @@ private:
         staging_free_cv.notify_one();
     }
 
+    void finish_warmup_request(const expert_cache_request & req) {
+        if (!req.is_warmup) {
+            return;
+        }
+        std::lock_guard<std::mutex> lock(warmup_mutex);
+        if (warmup_inflight > 0) {
+            --warmup_inflight;
+            if (warmup_inflight == 0) {
+                warmup_cv.notify_all();
+            }
+        }
+    }
+
     void worker_main_convert() {
+        struct warmup_guard {
+            expert_cache * self;
+            const expert_cache_request * req;
+            bool active;
+            ~warmup_guard() {
+                if (active) {
+                    self->finish_warmup_request(*req);
+                }
+            }
+        };
         for (;;) {
             expert_cache_request req;
             {
@@ -3224,6 +3336,8 @@ private:
                     cold_queue.pop_front();
                 }
             }
+
+            warmup_guard wguard{ this, &req, req.is_warmup };
 
             size_t bundle_bytes = 0;
             std::vector<const ggml_tensor *> parts;
@@ -3277,6 +3391,7 @@ private:
 
             {
                 std::lock_guard<std::mutex> lock(converted_mutex);
+                wguard.active = false;
                 converted_queue.push_back({ req, staging_index });
             }
             converted_cv.notify_one();
@@ -3311,6 +3426,7 @@ private:
                 }
             }
             release_staging(done.staging_index);
+            finish_warmup_request(done.req);
         };
 
         for (;;) {
@@ -3363,6 +3479,7 @@ private:
 
             if (!current || cache_parts.size() != part_bytes.size()) {
                 release_staging(job.staging_index);
+                finish_warmup_request(req);
                 continue;
             }
 
@@ -4653,6 +4770,10 @@ private:
     bool converters_done = false;
     std::thread upload_thread;
 
+    std::mutex warmup_mutex;
+    std::condition_variable warmup_cv;
+    uint64_t warmup_inflight = 0;
+
 
     ggml_backend_buffer_t input_buffer = nullptr;
     void * input_ptr = nullptr;
@@ -4906,6 +5027,21 @@ extern "C" bool ggml_backend_cpu_expert_cache_copy(
         }
     }
     return false;
+}
+
+extern "C" void ggml_backend_cpu_expert_cache_warmup(
+        ggml_backend_cpu_expert_cache_t cache, uint64_t * filled, uint64_t * total, size_t * bytes) {
+    uint64_t f = 0;
+    uint64_t t = 0;
+    size_t b = 0;
+    if (cache) {
+        for (const auto & entry : cache->devices) {
+            entry->warmup(f, t, b);
+        }
+    }
+    if (filled) { *filled = f; }
+    if (total)  { *total  = t; }
+    if (bytes)  { *bytes  = b; }
 }
 
 extern "C" bool ggml_backend_cpu_expert_cache_enable_nvme(

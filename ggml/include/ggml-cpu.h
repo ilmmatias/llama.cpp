@@ -27,6 +27,8 @@ extern "C" {
         ggml_backend_cpu_expert_cache_t cache, ggml_backend_sched_t sched, struct ggml_cgraph * graph);
     typedef bool (*ggml_backend_cpu_expert_cache_copy_t)(
         ggml_backend_cpu_expert_cache_t cache, ggml_backend_t backend, const struct ggml_tensor * src, struct ggml_tensor * dst);
+    typedef void (*ggml_backend_cpu_expert_cache_warmup_t)(
+        ggml_backend_cpu_expert_cache_t cache, uint64_t * filled, uint64_t * total, size_t * bytes);
     typedef size_t (*ggml_backend_cpu_expert_cache_memory_t)(
         ggml_backend_cpu_expert_cache_t cache, ggml_backend_dev_t device);
     typedef uint64_t (*ggml_backend_cpu_expert_cache_hits_t)(ggml_backend_cpu_expert_cache_t cache);
@@ -203,6 +205,8 @@ extern "C" {
         ggml_backend_cpu_expert_cache_t cache, ggml_backend_sched_t sched, struct ggml_cgraph * graph);
     GGML_BACKEND_API bool ggml_backend_cpu_expert_cache_copy(
         ggml_backend_cpu_expert_cache_t cache, ggml_backend_t backend, const struct ggml_tensor * src, struct ggml_tensor * dst);
+    GGML_BACKEND_API void ggml_backend_cpu_expert_cache_warmup(
+        ggml_backend_cpu_expert_cache_t cache, uint64_t * filled, uint64_t * total, size_t * bytes);
     // Current GPU allocations, including cache, workspace, merge and staging buffers.
     GGML_BACKEND_API size_t ggml_backend_cpu_expert_cache_memory(
         ggml_backend_cpu_expert_cache_t cache, ggml_backend_dev_t device);
