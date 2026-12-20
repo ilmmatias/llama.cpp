@@ -1,6 +1,7 @@
 #pragma once
 
 #include "common.cuh"
+#include "common-context.cuh"
 #include "ggml-backend.h"
 
 // Four contiguous cache rows form a page. RAM is authoritative; a negative

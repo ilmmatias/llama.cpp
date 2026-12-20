@@ -7,9 +7,25 @@
 #include "ggml-cpu.h"
 
 #include <algorithm>
+#include <cstdlib>
+#include <fstream>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
+
+#if defined(__linux__)
+#include <unistd.h>
+#elif defined(__APPLE__)
+#include <mach/mach.h>
+#include <unistd.h>
+#elif defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 namespace {
 
@@ -29,6 +45,82 @@ ggml_backend_t llama_moe_cache_cpu_backend(const std::vector<ggml_backend_t> & b
         }
     }
     return nullptr;
+}
+
+// memory the page cache of the model files can use: MemAvailable, or less under a cgroup memory limit, 0 if unknown
+size_t llama_moe_cache_mem_available() {
+#if defined(__linux__)
+    size_t avail = 0;
+    {
+        std::ifstream f("/proc/meminfo");
+        std::string key;
+        size_t kib;
+        std::string unit;
+        while (f >> key >> kib) {
+            std::getline(f, unit);
+            if (key == "MemAvailable:") {
+                avail = kib*1024;
+                break;
+            }
+        }
+    }
+    std::string cg;
+    {
+        std::ifstream f("/proc/self/cgroup");
+        std::string line;
+        while (std::getline(f, line)) {
+            if (line.rfind("0::", 0) == 0) {
+                cg = line.substr(3);
+            }
+        }
+    }
+    auto read_file = [](const std::string & path) {
+        std::ifstream f(path);
+        std::stringstream ss;
+        ss << f.rdbuf();
+        return ss.str();
+    };
+    // the limits of the cgroup and of its parents, the file pages charged to them can be reclaimed
+    while (!cg.empty()) {
+        const std::string dir = "/sys/fs/cgroup" + cg;
+        const std::string max = read_file(dir + "/memory.max");
+        if (!max.empty() && max.rfind("max", 0) != 0) {
+            const size_t limit   = std::strtoull(max.c_str(), nullptr, 10);
+            const size_t current = std::strtoull(read_file(dir + "/memory.current").c_str(), nullptr, 10);
+            size_t file = 0;
+            std::istringstream stat(read_file(dir + "/memory.stat"));
+            std::string key;
+            size_t val;
+            while (stat >> key >> val) {
+                if (key == "file") {
+                    file = val;
+                    break;
+                }
+            }
+            const size_t used     = current > file ? current - file : 0;
+            const size_t cg_avail = limit > used ? limit - used : 0;
+            avail = avail == 0 ? cg_avail : std::min(avail, cg_avail);
+        }
+        const size_t pos = cg.find_last_of('/');
+        cg = pos == std::string::npos || pos == 0 ? "" : cg.substr(0, pos);
+    }
+    return avail;
+#elif defined(__APPLE__)
+    // free pages, plus the file pages and purgeable pages that can be reclaimed
+    vm_statistics64_data_t vm;
+    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+    if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t) &vm, &count) != KERN_SUCCESS) {
+        return 0;
+    }
+    const size_t pages = (size_t) vm.free_count + vm.speculative_count + vm.external_page_count + vm.purgeable_count;
+    return pages*(size_t) sysconf(_SC_PAGESIZE);
+#elif defined(_WIN32)
+    MEMORYSTATUSEX st;
+    st.dwLength = sizeof(st);
+    return GlobalMemoryStatusEx(&st) ? (size_t) st.ullAvailPhys : 0;
+#else
+    return 0;
+#endif
 }
 
 }
@@ -242,6 +334,82 @@ bool llama_moe_cache::copy(ggml_backend_t backend, const ggml_tensor * src, ggml
     return pimpl->root && pimpl->cache_copy(pimpl->root.get(), backend, src, dst);
 }
 
+bool llama_moe_cache::copy(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * /*graph*/) {
+    return copy(backend, src, dst);
+}
+
+bool llama_moe_cache::required(const llama_model & /*model*/) {
+    return false;
+}
+
+ggml_tensor * llama_moe_cache::get_experts(const ggml_tensor * /*w*/, int32_t /*il*/) const {
+    return nullptr;
+}
+
+std::vector<ggml_tensor *> llama_moe_cache::get_experts_all(const ggml_tensor * /*w*/) const {
+    return {};
+}
+
+void llama_moe_cache::set_matmul_backend(const llm_graph_context & /*g*/, ggml_tensor * /*mm*/, const ggml_tensor * /*w*/, int32_t /*il*/) const {
+}
+
+llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & /*g*/, const llama_moe_cache_layer & /*layer*/, ggml_tensor * /*selected_experts*/) const {
+    return {};
+}
+
+ggml_tensor * llama_moe_cache::build_experts(const llm_graph_context & /*g*/, const llama_moe_cache_lookup & /*lookup*/,
+        ggml_tensor * /*cur*/, ggml_tensor * /*selected_experts*/, llama_moe_cache_build_experts_t /*build*/, void * /*user_data*/) const {
+    return nullptr;
+}
+
+ggml_tensor * llama_moe_cache::get_scales(const ggml_tensor * /*w*/, llama_moe_cache_scale /*kind*/, int32_t /*il*/) const {
+    return nullptr;
+}
+
+int64_t llama_moe_cache::copy_experts(ggml_backend_t /*backend*/, const ggml_tensor * /*w*/, ggml_tensor * /*dst*/, int64_t /*e*/, int64_t /*last*/) {
+    return 0;
+}
+
+bool llama_moe_cache::upload_experts(const ggml_tensor * /*w*/, ggml_tensor * /*dst*/, size_t /*offset*/, size_t /*size*/) {
+    return false;
+}
+
+void llama_moe_cache::flush_uploads(ggml_backend_t /*backend*/) {
+}
+
+uint32_t llama_moe_cache::borrow_n_tokens() const {
+    return 0;
+}
+
+uint32_t llama_moe_cache::borrow_n_tokens(const llama_model & /*model*/, ggml_backend_dev_t /*dev*/) {
+    return 0;
+}
+
+std::vector<ggml_backend_t> llama_moe_cache::borrow_backends() const {
+    return {};
+}
+
+void llama_moe_cache::borrow(ggml_backend_t /*backend*/, size_t /*size*/, bool /*plan_only*/) {
+}
+
+size_t llama_moe_cache::borrow_size(ggml_backend_dev_t /*dev*/) const {
+    return 0;
+}
+
+bool llama_moe_cache::borrow_active() const {
+    return false;
+}
+
+void llama_moe_cache::borrow_invalidate() {
+}
+
+void llama_moe_cache::build_borrow(const llm_graph_context & /*g*/, bool /*decoder*/) const {
+}
+
+llama_test_moe_cache_borrow_info llama_moe_cache::borrow_info(ggml_backend_dev_t /*dev*/) const {
+    return {};
+}
+
 std::map<ggml_backend_buffer_type_t, size_t> llama_moe_cache::memory_breakdown() const {
     std::map<ggml_backend_buffer_type_t, size_t> result;
     if (owns_memory && pimpl->root) {
@@ -259,4 +427,12 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_moe_cache::memory_breakdown()
         }
     }
     return result;
+}
+
+size_t llama_get_memory_available() {
+    return llama_moe_cache_mem_available();
+}
+
+uint32_t llama_model_moe_cache_borrow_n_tokens(const llama_model * model, ggml_backend_dev_t dev) {
+    return llama_moe_cache::borrow_n_tokens(*model, dev);
 }

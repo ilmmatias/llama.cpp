@@ -1,4 +1,5 @@
 #include "lightning-indexer-hip.cuh"
+#include "common-math.cuh"
 
 #include <cstdint>
 

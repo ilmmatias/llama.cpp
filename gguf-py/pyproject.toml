@@ -26,6 +26,7 @@ gguf-new-metadata = "gguf.scripts.gguf_new_metadata:main"
 gguf-merge-qwen4exp = "gguf.scripts.gguf_merge_qwen4exp:main"
 gguf-split-tensors = "gguf.scripts.gguf_split_tensors:main"
 gguf-editor-gui = "gguf.scripts.gguf_editor_gui:main"
+gguf-bpw = "gguf.scripts.gguf_bpw:main"
 
 [project.optional-dependencies]
 gui = ['PySide6 (>=6.9,<7.0) ; python_version >= "3.9" and python_version < "3.14"']

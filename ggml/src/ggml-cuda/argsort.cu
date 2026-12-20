@@ -1,3 +1,4 @@
+#include "common-context.cuh"
 #include "argsort.cuh"
 
 #ifdef GGML_USE_HIP

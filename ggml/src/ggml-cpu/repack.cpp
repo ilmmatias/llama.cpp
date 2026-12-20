@@ -100,7 +100,6 @@ void ggml_quantize_mat_q8_K_4x1_generic(const float * GGML_RESTRICT x, void * GG
 
     block_q8_Kx4 * GGML_RESTRICT y = (block_q8_Kx4 *) vy;
 
-    const int blck_size_interleave = 1;
     float srcv[4][QK_K];
     float iscale[4];
 
@@ -7667,8 +7666,9 @@ class extra_buffer_type : ggml::cpu::extra_buffer_type {
             if (op->src[1]->buffer && !ggml_backend_buft_is_host(op->src[1]->buffer->buft)) {
                 return false;
             }
-            return op->src[1]->type == GGML_TYPE_F32 ||
-                   op->src[1]->type == ggml_get_type_traits_cpu(op->src[0]->type)->vec_dot_type;
+            return op->type == GGML_TYPE_F32 &&
+                   (op->src[1]->type == GGML_TYPE_F32 ||
+                    op->src[1]->type == ggml_get_type_traits_cpu(op->src[0]->type)->vec_dot_type);
         } else if (op->op == GGML_OP_MUL_MAT_ID
                 && op->src[0]->buffer
                 && (ggml_n_dims(op->src[0]) == 3)
@@ -7678,8 +7678,9 @@ class extra_buffer_type : ggml::cpu::extra_buffer_type {
             if (op->src[1]->buffer && !ggml_backend_buft_is_host(op->src[1]->buffer->buft)) {
                 return false;
             }
-            return op->src[1]->type == GGML_TYPE_F32 ||
-                   op->src[1]->type == ggml_get_type_traits_cpu(op->src[0]->type)->vec_dot_type;
+            return op->type == GGML_TYPE_F32 &&
+                   (op->src[1]->type == GGML_TYPE_F32 ||
+                    op->src[1]->type == ggml_get_type_traits_cpu(op->src[0]->type)->vec_dot_type);
         }
         return false;
     }

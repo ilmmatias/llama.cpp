@@ -304,7 +304,8 @@ struct llama_hparams {
     // output embedding dimension (0 = use n_embd)
     uint32_t n_embd_out_impl = 0;
 
-    // NextN hidden-state dimension (0 = use n_embd_out())
+    // width of the hidden state read by the NextN/MTP head (0 = use n_embd_out())
+    // e.g. hyper-connection models pass all hc residual streams
     uint32_t n_embd_nextn_impl = 0;
 
     // output vocabulary size (0 = use the tokenizer vocabulary size)
@@ -527,7 +528,7 @@ struct llama_hparams {
     // dimension of output embeddings
     uint32_t n_embd_out() const;
 
-    // dimension of NextN hidden-state embeddings
+    // dimension of the hidden state read by the NextN/MTP head
     uint32_t n_embd_nextn() const;
 
     // dimension of key/value embeddings for each head (per layer)

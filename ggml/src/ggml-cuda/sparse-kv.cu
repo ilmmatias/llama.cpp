@@ -1,5 +1,6 @@
 #include "ggml-backend-impl.h"
 #include "sparse-kv.cuh"
+#include "common-reduce.cuh"
 
 #include <climits>
 #include <cstdlib>

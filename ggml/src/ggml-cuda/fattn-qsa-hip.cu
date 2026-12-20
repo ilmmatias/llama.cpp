@@ -1,3 +1,4 @@
+#include "common-reduce.cuh"
 #include "fattn-common.cuh"
 #include "fattn-qsa-hip.cuh"
 #include "fattn-tile.cuh"

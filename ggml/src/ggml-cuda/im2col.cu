@@ -1,3 +1,4 @@
+#include "common-context.cuh"
 #include "im2col.cuh"
 #include "convert.cuh"
 

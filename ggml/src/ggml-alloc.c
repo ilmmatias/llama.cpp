@@ -311,6 +311,11 @@ static struct buffer_address ggml_dyn_tallocr_alloc(struct ggml_dyn_tallocr * al
 static void ggml_dyn_tallocr_free_bytes(struct ggml_dyn_tallocr * alloc, struct buffer_address addr, size_t size) {
     size = aligned_offset(NULL, size, alloc->alignment);
 
+    // a zero-size alloc takes no space; an empty block inserted inside a free block would stop it from merging with its neighbours
+    if (size == 0) {
+        return;
+    }
+
     struct tallocr_chunk * chunk = alloc->chunks[addr.chunk];
 
     // see if we can merge with an existing block
@@ -420,14 +425,21 @@ static size_t ggml_vbuffer_size(struct vbuffer * buf) {
     return size;
 }
 
-static struct vbuffer * ggml_vbuffer_alloc(ggml_backend_buffer_type_t buft, const struct ggml_dyn_tallocr * talloc, enum ggml_backend_buffer_usage usage) {
+// with min_sizes, every chunk n is at least min_sizes[n] bytes
+static struct vbuffer * ggml_vbuffer_alloc(ggml_backend_buffer_type_t buft, const struct ggml_dyn_tallocr * talloc, const size_t * min_sizes, enum ggml_backend_buffer_usage usage) {
     struct vbuffer * buf = (struct vbuffer *)calloc(1, sizeof(struct vbuffer));
     if (buf == NULL) {
         return NULL;
     }
 
-    for (int n = 0; n < talloc->n_chunks; n++) {
-        size_t chunk_size = talloc->chunks[n]->max_size;
+    for (int n = 0; n < GGML_VBUFFER_MAX_CHUNKS; n++) {
+        size_t chunk_size = n < talloc->n_chunks ? talloc->chunks[n]->max_size : 0;
+        if (min_sizes != NULL && min_sizes[n] > chunk_size) {
+            chunk_size = min_sizes[n];
+        }
+        if (n >= talloc->n_chunks && chunk_size == 0) {
+            break;
+        }
         buf->chunks[n] = ggml_backend_buft_alloc_buffer(buft, chunk_size);
         if (buf->chunks[n] == NULL) {
             ggml_vbuffer_free(buf);
@@ -448,6 +460,11 @@ static void ggml_vbuffer_reset(struct vbuffer * buf) {
     for (int i = 0; i < GGML_VBUFFER_MAX_CHUNKS && buf->chunks[i]; ++i) {
         ggml_backend_buffer_reset(buf->chunks[i]);
     }
+}
+
+// true if a reset frees state of the tensors in the buffer (e.g. tensor extras)
+static bool ggml_vbuffer_has_reset(struct vbuffer * buf) {
+    return buf->chunks[0] != NULL && buf->chunks[0]->iface.reset != NULL;
 }
 
 
@@ -478,16 +495,19 @@ struct node_alloc {
     struct tensor_alloc src[GGML_MAX_SRC];
 };
 
-struct ggml_gallocr_shared_buffers {
-    size_t refs;
+// the compute buffers of an allocator and of its children, see ggml_gallocr_new_child
+struct ggml_gallocr_buf_pool {
+    int n_users; // the allocators that use the buffers
+    struct vbuffer ** buffers; // [n_buffers]
     int n_buffers;
-    struct vbuffer ** buffers;
+    uint64_t gen; // incremented when an allocator reallocates a buffer, or resets a buffer whose reset frees tensor state
 };
 
 struct ggml_gallocr {
     ggml_backend_buffer_type_t * bufts; // [n_buffers]
-    struct ggml_gallocr_shared_buffers * shared_buffers;
-    struct vbuffer ** buffers; // [n_buffers]
+    struct ggml_gallocr_buf_pool * pool;
+    struct vbuffer ** buffers; // [n_buffers], pool->buffers
+    uint64_t alloc_gen; // pool->gen at the last ggml_gallocr_alloc_graph, UINT64_MAX if none
     struct ggml_dyn_tallocr ** buf_tallocs; // [n_buffers]
     int n_buffers;
 
@@ -501,6 +521,40 @@ struct ggml_gallocr {
     int n_leafs;
 };
 
+static struct ggml_gallocr_buf_pool * ggml_gallocr_buf_pool_new(int n_bufs) {
+    struct ggml_gallocr_buf_pool * pool = (struct ggml_gallocr_buf_pool *)calloc(1, sizeof(struct ggml_gallocr_buf_pool));
+    GGML_ASSERT(pool != NULL);
+
+    pool->buffers = calloc(n_bufs, sizeof(struct vbuffer *));
+    GGML_ASSERT(pool->buffers != NULL);
+
+    pool->n_buffers = n_bufs;
+    pool->n_users   = 1;
+
+    return pool;
+}
+
+static void ggml_gallocr_buf_pool_release(struct ggml_gallocr_buf_pool * pool) {
+    if (--pool->n_users > 0) {
+        return;
+    }
+    for (int i = 0; i < pool->n_buffers; i++) {
+        // skip if already freed
+        bool freed = false;
+        for (int j = 0; j < i; j++) {
+            if (pool->buffers[j] == pool->buffers[i]) {
+                freed = true;
+                break;
+            }
+        }
+        if (!freed) {
+            ggml_vbuffer_free(pool->buffers[i]);
+        }
+    }
+    free(pool->buffers);
+    free(pool);
+}
+
 ggml_gallocr_t ggml_gallocr_new_n(ggml_backend_buffer_type_t * bufts, int n_bufs) {
     ggml_gallocr_t galloc = (ggml_gallocr_t)calloc(1, sizeof(struct ggml_gallocr));
     GGML_ASSERT(galloc != NULL);
@@ -508,15 +562,15 @@ ggml_gallocr_t ggml_gallocr_new_n(ggml_backend_buffer_type_t * bufts, int n_bufs
     galloc->bufts = calloc(n_bufs, sizeof(ggml_backend_buffer_type_t));
     GGML_ASSERT(galloc->bufts != NULL);
 
-    galloc->buffers = calloc(n_bufs, sizeof(struct vbuffer *));
-    GGML_ASSERT(galloc->buffers != NULL);
+    galloc->pool = ggml_gallocr_buf_pool_new(n_bufs);
+    galloc->buffers = galloc->pool->buffers;
+    galloc->alloc_gen = UINT64_MAX;
 
     galloc->buf_tallocs = calloc(n_bufs, sizeof(struct ggml_dyn_tallocr *));
     GGML_ASSERT(galloc->buf_tallocs != NULL);
 
     for (int i = 0; i < n_bufs; i++) {
         galloc->bufts[i] = bufts[i];
-        galloc->buffers[i] = NULL;
 
         // check if the same buffer type is used multiple times and reuse the same allocator
         for (int j = 0; j < i; j++) {
@@ -541,27 +595,24 @@ ggml_gallocr_t ggml_gallocr_new(ggml_backend_buffer_type_t buft) {
     return ggml_gallocr_new_n(&buft, 1);
 }
 
-static void ggml_gallocr_shared_buffers_unref(struct ggml_gallocr_shared_buffers * shared) {
-    GGML_ASSERT(shared != NULL && shared->refs > 0);
-    if (--shared->refs > 0) {
-        return;
-    }
+ggml_gallocr_t ggml_gallocr_new_child(ggml_gallocr_t parent) {
+    ggml_gallocr_t galloc = ggml_gallocr_new_n(parent->bufts, parent->n_buffers);
 
-    for (int i = 0; i < shared->n_buffers; ++i) {
-        bool freed = false;
-        for (int j = 0; j < i; ++j) {
-            if (shared->buffers[j] == shared->buffers[i]) {
-                freed = true;
-                break;
-            }
-        }
-        if (!freed) {
-            ggml_vbuffer_free(shared->buffers[i]);
-        }
-    }
+    ggml_gallocr_buf_pool_release(galloc->pool);
 
-    free(shared->buffers);
-    free(shared);
+    galloc->pool = parent->pool;
+    galloc->pool->n_users++;
+    galloc->buffers = galloc->pool->buffers;
+
+    return galloc;
+}
+
+bool ggml_gallocr_buf_pool_shared(ggml_gallocr_t galloc) {
+    return galloc->pool->n_users > 1;
+}
+
+bool ggml_gallocr_can_reuse(ggml_gallocr_t galloc) {
+    return galloc->alloc_gen == galloc->pool->gen;
 }
 
 void ggml_gallocr_free(ggml_gallocr_t galloc) {
@@ -569,25 +620,11 @@ void ggml_gallocr_free(ggml_gallocr_t galloc) {
         return;
     }
 
-    if (galloc->shared_buffers != NULL) {
-        ggml_gallocr_shared_buffers_unref(galloc->shared_buffers);
-        galloc->buffers = NULL;
+    if (galloc->pool != NULL) {
+        ggml_gallocr_buf_pool_release(galloc->pool);
     }
 
     for (int i = 0; i < galloc->n_buffers; i++) {
-        if (galloc->buffers != NULL) {
-            // skip if already freed
-            bool freed = false;
-            for (int j = 0; j < i; j++) {
-                if (galloc->buffers[j] == galloc->buffers[i]) {
-                    freed = true;
-                    break;
-                }
-            }
-            if (!freed) {
-                ggml_vbuffer_free(galloc->buffers[i]);
-            }
-        }
         if (galloc->buf_tallocs != NULL) {
             // skip if already freed
             bool freed = false;
@@ -606,7 +643,6 @@ void ggml_gallocr_free(ggml_gallocr_t galloc) {
     ggml_hash_set_free(&galloc->hash_set);
     free(galloc->hash_values);
     free(galloc->bufts);
-    free(galloc->buffers);
     free(galloc->buf_tallocs);
     free(galloc->node_allocs);
     free(galloc->leaf_allocs);
@@ -615,7 +651,7 @@ void ggml_gallocr_free(ggml_gallocr_t galloc) {
 
 bool ggml_gallocr_share_buffers(ggml_gallocr_t dst, ggml_gallocr_t src) {
     if (dst == NULL || src == NULL || dst == src ||
-        dst->n_buffers != src->n_buffers || dst->shared_buffers != NULL) {
+        dst->n_buffers != src->n_buffers || dst->pool == src->pool) {
         return false;
     }
 
@@ -625,25 +661,10 @@ bool ggml_gallocr_share_buffers(ggml_gallocr_t dst, ggml_gallocr_t src) {
         }
     }
 
-    struct ggml_gallocr_shared_buffers * shared = src->shared_buffers;
-    if (shared != NULL &&
-        (shared->n_buffers != src->n_buffers || shared->buffers != src->buffers)) {
-        return false;
-    }
-
-    if (shared == NULL) {
-        shared = calloc(1, sizeof(*shared));
-        GGML_ASSERT(shared != NULL);
-        shared->refs = 1;
-        shared->n_buffers = src->n_buffers;
-        shared->buffers = src->buffers;
-        src->shared_buffers = shared;
-    }
-
-    free(dst->buffers);
-    shared->refs++;
-    dst->shared_buffers = shared;
-    dst->buffers = shared->buffers;
+    ggml_gallocr_buf_pool_release(dst->pool);
+    dst->pool = src->pool;
+    dst->pool->n_users++;
+    dst->buffers = dst->pool->buffers;
     return true;
 }
 
@@ -894,18 +915,6 @@ static void ggml_gallocr_alloc_graph_impl(ggml_gallocr_t galloc, struct ggml_cgr
     }
 }
 
-static bool ggml_gallocr_shared_buffers_need_grow(ggml_gallocr_t galloc) {
-    for (int i = 0; i < galloc->n_buffers; ++i) {
-        for (int c = 0; c < galloc->buf_tallocs[i]->n_chunks; ++c) {
-            const size_t current = galloc->buffers[i] ? ggml_vbuffer_chunk_size(galloc->buffers[i], c) : 0;
-            if (ggml_dyn_tallocr_max_size(galloc->buf_tallocs[i], c) > current) {
-                return true;
-            }
-        }
-    }
-    return false;
-}
-
 static bool ggml_gallocr_reserve_n_impl(
         ggml_gallocr_t galloc, struct ggml_cgraph * graph, const int * node_buffer_ids, const int * leaf_buffer_ids, bool no_alloc) {
     size_t min_hash_size = graph->n_nodes + graph->n_leafs;
@@ -985,18 +994,6 @@ static bool ggml_gallocr_reserve_n_impl(
         }
     }
 
-    // Never resize storage still referenced by another gallocr.
-    if (galloc->shared_buffers != NULL && ggml_gallocr_shared_buffers_need_grow(galloc)) {
-        GGML_LOG_DEBUG("%s: detaching shared compute buffers for a larger reservation\n", __func__);
-        struct vbuffer ** buffers = calloc(galloc->n_buffers, sizeof(*buffers));
-        GGML_ASSERT(buffers != NULL);
-
-        struct ggml_gallocr_shared_buffers * shared = galloc->shared_buffers;
-        galloc->shared_buffers = NULL;
-        galloc->buffers = buffers;
-        ggml_gallocr_shared_buffers_unref(shared);
-    }
-
     // reallocate buffers if needed
     for (int i = 0; i < galloc->n_buffers; i++) {
         // if the buffer type is used multiple times, we reuse the same buffer
@@ -1018,6 +1015,11 @@ static bool ggml_gallocr_reserve_n_impl(
                 realloc = true;
             }
         }
+        const bool shared = ggml_gallocr_buf_pool_shared(galloc);
+        if (realloc && shared && no_alloc) {
+            // only measuring, keep the buffer of the other allocators
+            realloc = false;
+        }
         if (realloc) {
 #ifndef NDEBUG
             {
@@ -1028,11 +1030,20 @@ static bool ggml_gallocr_reserve_n_impl(
                 }
             }
 #endif
+            // a shared buffer keeps the size of every chunk, the other allocators may need it
+            // free the old buffer first, so that growing it does not need room for both
+            size_t prev_sizes[GGML_VBUFFER_MAX_CHUNKS] = { 0 };
+            if (shared && galloc->buffers[i] != NULL) {
+                for (int c = 0; c < GGML_VBUFFER_MAX_CHUNKS; c++) {
+                    prev_sizes[c] = ggml_vbuffer_chunk_size(galloc->buffers[i], c);
+                }
+            }
             ggml_vbuffer_free(galloc->buffers[i]);
-            if (no_alloc) {
-                galloc->buffers[i] = NULL;
-            } else {
-                galloc->buffers[i] = ggml_vbuffer_alloc(galloc->bufts[i], galloc->buf_tallocs[i], GGML_BACKEND_BUFFER_USAGE_COMPUTE);
+            galloc->buffers[i] = NULL;
+            // the tensors allocated in the old buffer are no longer valid
+            galloc->pool->gen++;
+            if (!no_alloc) {
+                galloc->buffers[i] = ggml_vbuffer_alloc(galloc->bufts[i], galloc->buf_tallocs[i], shared ? prev_sizes : NULL, GGML_BACKEND_BUFFER_USAGE_COMPUTE);
                 if (galloc->buffers[i] == NULL) {
                     GGML_LOG_ERROR("%s: failed to allocate %s buffer of size %zu\n", __func__, ggml_backend_buft_name(galloc->bufts[i]), new_size);
                     return false;
@@ -1103,6 +1114,13 @@ static bool ggml_gallocr_node_needs_realloc(ggml_gallocr_t galloc, struct ggml_t
 }
 
 static bool ggml_gallocr_needs_realloc(ggml_gallocr_t galloc, struct ggml_cgraph * graph) {
+    // an allocator that shares the buffers frees a buffer before it grows it, and leaves it freed if the growth fails
+    for (int i = 0; i < galloc->n_buffers; i++) {
+        if (galloc->buffers[i] == NULL) {
+            return true;
+        }
+    }
+
     if (galloc->n_nodes != graph->n_nodes) {
 #ifndef NDEBUG
         GGML_LOG_DEBUG("%s: graph has different number of nodes\n", __func__);
@@ -1173,8 +1191,13 @@ bool ggml_gallocr_alloc_graph(ggml_gallocr_t galloc, struct ggml_cgraph * graph)
     for (int i = 0; i < galloc->n_buffers; i++) {
         if (galloc->buffers[i] != NULL) {
             ggml_vbuffer_reset(galloc->buffers[i]);
+            if (ggml_gallocr_buf_pool_shared(galloc) && ggml_vbuffer_has_reset(galloc->buffers[i])) {
+                // the reset also freed the state of the tensors of the other allocators
+                galloc->pool->gen++;
+            }
         }
     }
+    galloc->alloc_gen = galloc->pool->gen;
 
     // allocate the graph tensors from the previous assignments
     // leafs

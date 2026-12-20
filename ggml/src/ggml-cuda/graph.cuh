@@ -2,7 +2,7 @@
 
 // CUDA graph capture and concurrent stream state, only needed by ggml-cuda.cu and fusion.cu
 
-#include "common.cuh"
+#include "common-context.cuh"
 
 #include <algorithm>
 #include <unordered_map>
@@ -289,6 +289,7 @@ struct ggml_cuda_graph {
         int64_t   node_src_ne[GGML_MAX_SRC][GGML_MAX_DIMS];
         size_t    node_src_nb[GGML_MAX_SRC][GGML_MAX_DIMS];
         ggml_type node_src_type[GGML_MAX_SRC];
+        void *    extra_data;
     };
     std::vector<node_properties> node_props;
 

@@ -1,4 +1,5 @@
 #include "top-k-hip.cuh"
+#include "common-reduce.cuh"
 
 #include <algorithm>
 #include <cmath>

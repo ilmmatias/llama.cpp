@@ -1,6 +1,7 @@
 #pragma once
 
 #include "common.cuh"
+#include "common-context.cuh"
 
 // Vectorized float4 TN SGEMM (64x64x16 with deterministic Split-K) for RDNA2
 // where rocBLAS selects scalar MT64x64x8 GLVWA1 on small-tile / tall-K shapes,

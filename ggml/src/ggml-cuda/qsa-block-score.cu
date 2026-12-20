@@ -1,4 +1,7 @@
 #include "common.cuh"
+#include "common-context.cuh"
+#include "common-launch.cuh"
+#include "common-math.cuh"
 #include "qsa-block-score.cuh"
 
 #include <cstdint>
