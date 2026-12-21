@@ -6098,7 +6098,7 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
                         const ggml_type src0_type = op->src[0]->type;
                         if ((src0_type == GGML_TYPE_ZNQ2_S || src0_type == GGML_TYPE_ZNQ2_SM || src0_type == GGML_TYPE_ZNQ3_SM || src0_type == GGML_TYPE_ZNQ4_SM || src0_type == GGML_TYPE_ZNQ5_SM || src0_type == GGML_TYPE_ZNQ6_SM || src0_type == GGML_TYPE_ZNQ7_SM || src0_type == GGML_TYPE_ZNQ2_M || src0_type == GGML_TYPE_ZNQ2_L || src0_type == GGML_TYPE_ZNQ3_S || src0_type == GGML_TYPE_ZNQ3_M || src0_type == GGML_TYPE_ZNQ3_L ||
                              src0_type == GGML_TYPE_ZNQ4_S ||
-                             src0_type == GGML_TYPE_ZNQ4_M || src0_type == GGML_TYPE_ZNQ4_L || src0_type == GGML_TYPE_ZNQ5_S || src0_type == GGML_TYPE_ZNQ5_M || src0_type == GGML_TYPE_ZNQ5_L || src0_type == GGML_TYPE_ZNQ6_S || src0_type == GGML_TYPE_ZNQ6_M || src0_type == GGML_TYPE_ZNQ6_L || src0_type == GGML_TYPE_ZNQ7_S || src0_type == GGML_TYPE_ZNQ7_M || src0_type == GGML_TYPE_ZNQ7_L) && ne12 > 1) {
+                             src0_type == GGML_TYPE_ZNQ4_M || src0_type == GGML_TYPE_ZNQ4_L || src0_type == GGML_TYPE_ZNQ5_S || src0_type == GGML_TYPE_ZNQ5_M || src0_type == GGML_TYPE_ZNQ5_L || src0_type == GGML_TYPE_ZNQ6_S || src0_type == GGML_TYPE_ZNQ6_M || src0_type == GGML_TYPE_ZNQ6_L || src0_type == GGML_TYPE_ZNQ7_S || src0_type == GGML_TYPE_ZNQ7_M || src0_type == GGML_TYPE_ZNQ7_L || src0_type == GGML_TYPE_MXFP4) && ne12 > 1) {
                             const int64_t n_ids = op->src[2]->ne[0];
                             const size_t row_size = ggml_row_size(PARAM_TYPE, op->src[1]->ne[0]);
                             const size_t routed_size = row_size * (size_t) n_ids * (size_t) ne12;
@@ -6448,7 +6448,7 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
         if constexpr (PARAM_TYPE == GGML_TYPE_Q8_0 && INTER_SIZE == 8 && NB_COLS == 8) {
             use_znq_moe = (src0->type == GGML_TYPE_ZNQ2_S || src0->type == GGML_TYPE_ZNQ2_SM || src0->type == GGML_TYPE_ZNQ3_SM || src0->type == GGML_TYPE_ZNQ4_SM || src0->type == GGML_TYPE_ZNQ5_SM || src0->type == GGML_TYPE_ZNQ6_SM || src0->type == GGML_TYPE_ZNQ7_SM || src0->type == GGML_TYPE_ZNQ2_M || src0->type == GGML_TYPE_ZNQ2_L || src0->type == GGML_TYPE_ZNQ3_S || src0->type == GGML_TYPE_ZNQ3_M || src0->type == GGML_TYPE_ZNQ3_L ||
                             src0->type == GGML_TYPE_ZNQ4_S ||
-                            src0->type == GGML_TYPE_ZNQ4_M || src0->type == GGML_TYPE_ZNQ4_L || src0->type == GGML_TYPE_ZNQ5_S || src0->type == GGML_TYPE_ZNQ5_M || src0->type == GGML_TYPE_ZNQ5_L || src0->type == GGML_TYPE_ZNQ6_S || src0->type == GGML_TYPE_ZNQ6_M || src0->type == GGML_TYPE_ZNQ6_L || src0->type == GGML_TYPE_ZNQ7_S || src0->type == GGML_TYPE_ZNQ7_M || src0->type == GGML_TYPE_ZNQ7_L) && ne12 > 1;
+                            src0->type == GGML_TYPE_ZNQ4_M || src0->type == GGML_TYPE_ZNQ4_L || src0->type == GGML_TYPE_ZNQ5_S || src0->type == GGML_TYPE_ZNQ5_M || src0->type == GGML_TYPE_ZNQ5_L || src0->type == GGML_TYPE_ZNQ6_S || src0->type == GGML_TYPE_ZNQ6_M || src0->type == GGML_TYPE_ZNQ6_L || src0->type == GGML_TYPE_ZNQ7_S || src0->type == GGML_TYPE_ZNQ7_M || src0->type == GGML_TYPE_ZNQ7_L || src0->type == GGML_TYPE_MXFP4) && ne12 > 1;
         }
 #endif
 
@@ -6760,6 +6760,9 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
                         break;
                     case GGML_TYPE_ZNQ4_M:
                         ggml_gemm_znq4_m_8x8_q8_0_moe(n, out, dst_bs1, dst_bs2, row_map, weights, activations, nr, nc);
+                        break;
+                    case GGML_TYPE_MXFP4:
+                        ggml_gemm_mxfp4_8x8_q8_0_moe(n, out, dst_bs1, dst_bs2, row_map, weights, activations, nr, nc);
                         break;
                     default:
                         GGML_ABORT("invalid ZNQ MoE type");
@@ -7148,7 +7151,7 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
             bool handled_direct = false;
 #if defined(__x86_64__) || defined(__i386__) || defined(_M_IX86) || defined(_M_X64)
             if constexpr (PARAM_TYPE == GGML_TYPE_Q8_0 && INTER_SIZE == 8) {
-                const bool is_znq_m = (src0->type == GGML_TYPE_ZNQ2_M || src0->type == GGML_TYPE_ZNQ3_M || src0->type == GGML_TYPE_ZNQ4_M);
+                const bool is_znq_m = (src0->type == GGML_TYPE_ZNQ2_M || src0->type == GGML_TYPE_ZNQ3_M || src0->type == GGML_TYPE_ZNQ4_M || src0->type == GGML_TYPE_MXFP4);
                 if (local_znq || is_znq_m) {
                     float * out_tile = dst_data + col_start;
                     if constexpr (local_znq) {
@@ -7161,6 +7164,9 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
                     } else if (src0->type == GGML_TYPE_ZNQ3_M) {
                         ggml_gemm_znq3_m_8x8_q8_0_moe((int) src0->ne[0], out_tile, dst_bs1, dst_bs2,
                                                       row_map, vx, tl_vy.data(), (int) gemm_nr, (int) nc);
+                    } else if (src0->type == GGML_TYPE_MXFP4) {
+                        ggml_gemm_mxfp4_8x8_q8_0_moe((int) src0->ne[0], out_tile, dst_bs1, dst_bs2,
+                                                     row_map, vx, tl_vy.data(), (int) gemm_nr, (int) nc);
                     } else {
                         ggml_gemm_znq4_m_8x8_q8_0_moe((int) src0->ne[0], out_tile, dst_bs1, dst_bs2,
                                                       row_map, vx, tl_vy.data(), (int) gemm_nr, (int) nc);

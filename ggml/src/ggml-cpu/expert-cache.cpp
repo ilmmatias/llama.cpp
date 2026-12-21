@@ -452,8 +452,36 @@ static bool unpack_znq_g4_expert(const uint8_t * src_base, void * dst, size_t ds
 
 static bool unpack_repacked_znq_expert(const ggml_tensor * tensor, int32_t expert, void * dst, size_t dst_size) {
     if (tensor == nullptr || tensor->data == nullptr || dst == nullptr || expert < 0 || expert >= tensor->ne[2] ||
-        !ggml_is_contiguous(tensor) || tensor->ne[3] != 1 ||
-        tensor->ne[0] % QK_ZNQ != 0 || tensor->ne[1] % 8 != 0) {
+        !ggml_is_contiguous(tensor) || tensor->ne[3] != 1 || tensor->ne[1] % 8 != 0) {
+        return false;
+    }
+
+    if (tensor->type == GGML_TYPE_MXFP4) {
+        if (tensor->ne[0] % QK_MXFP4 != 0) {
+            return false;
+        }
+        const int64_t nblocks = tensor->ne[0] / QK_MXFP4;
+        const int64_t row_groups = tensor->ne[1] / 8;
+        if (dst_size != (size_t) tensor->ne[1] * (size_t) nblocks * sizeof(block_mxfp4)) {
+            return false;
+        }
+        const auto * src = (const block_mxfp4x8 *) ((const uint8_t *) tensor->data + (size_t) expert * tensor->nb[2]);
+        auto * out = (block_mxfp4 *) dst;
+        for (int64_t rg = 0; rg < row_groups; ++rg) {
+            for (int64_t ib = 0; ib < nblocks; ++ib) {
+                const auto & in = src[rg * nblocks + ib];
+                for (int r = 0; r < 8; ++r) {
+                    auto & b = out[(rg * 8 + r) * nblocks + ib];
+                    b.e = in.e[r];
+                    memcpy(&b.qs[0], &in.qs[r * 8], sizeof(uint64_t));
+                    memcpy(&b.qs[8], &in.qs[(r + 8) * 8], sizeof(uint64_t));
+                }
+            }
+        }
+        return true;
+    }
+
+    if (tensor->ne[0] % QK_ZNQ != 0) {
         return false;
     }
 
@@ -1931,7 +1959,7 @@ private:
                 return false;
             }
             if (is_cpu_repack_tensor(tensor) &&
-                tensor->type != GGML_TYPE_ZNQ2_S && tensor->type != GGML_TYPE_ZNQ2_SM && tensor->type != GGML_TYPE_ZNQ3_SM && tensor->type != GGML_TYPE_ZNQ4_SM && tensor->type != GGML_TYPE_ZNQ5_SM && tensor->type != GGML_TYPE_ZNQ6_SM && tensor->type != GGML_TYPE_ZNQ7_SM && tensor->type != GGML_TYPE_ZNQ2_M && tensor->type != GGML_TYPE_ZNQ2_L && tensor->type != GGML_TYPE_ZNQ3_S && tensor->type != GGML_TYPE_ZNQ3_M && tensor->type != GGML_TYPE_ZNQ3_L && tensor->type != GGML_TYPE_ZNQ4_S && tensor->type != GGML_TYPE_ZNQ4_M && tensor->type != GGML_TYPE_ZNQ4_L && tensor->type != GGML_TYPE_ZNQ5_S && tensor->type != GGML_TYPE_ZNQ5_M && tensor->type != GGML_TYPE_ZNQ5_L && tensor->type != GGML_TYPE_ZNQ6_S && tensor->type != GGML_TYPE_ZNQ6_M && tensor->type != GGML_TYPE_ZNQ6_L && tensor->type != GGML_TYPE_ZNQ7_S && tensor->type != GGML_TYPE_ZNQ7_M && tensor->type != GGML_TYPE_ZNQ7_L) {
+                tensor->type != GGML_TYPE_ZNQ2_S && tensor->type != GGML_TYPE_ZNQ2_SM && tensor->type != GGML_TYPE_ZNQ3_SM && tensor->type != GGML_TYPE_ZNQ4_SM && tensor->type != GGML_TYPE_ZNQ5_SM && tensor->type != GGML_TYPE_ZNQ6_SM && tensor->type != GGML_TYPE_ZNQ7_SM && tensor->type != GGML_TYPE_ZNQ2_M && tensor->type != GGML_TYPE_ZNQ2_L && tensor->type != GGML_TYPE_ZNQ3_S && tensor->type != GGML_TYPE_ZNQ3_M && tensor->type != GGML_TYPE_ZNQ3_L && tensor->type != GGML_TYPE_ZNQ4_S && tensor->type != GGML_TYPE_ZNQ4_M && tensor->type != GGML_TYPE_ZNQ4_L && tensor->type != GGML_TYPE_ZNQ5_S && tensor->type != GGML_TYPE_ZNQ5_M && tensor->type != GGML_TYPE_ZNQ5_L && tensor->type != GGML_TYPE_ZNQ6_S && tensor->type != GGML_TYPE_ZNQ6_M && tensor->type != GGML_TYPE_ZNQ6_L && tensor->type != GGML_TYPE_ZNQ7_S && tensor->type != GGML_TYPE_ZNQ7_M && tensor->type != GGML_TYPE_ZNQ7_L && tensor->type != GGML_TYPE_MXFP4) {
                 fprintf(stderr, "expert_cache: layer %d CPU_REPACK type %s is not convertible to native GPU layout\n",
                         layer_id, ggml_type_name(tensor->type));
                 layer.disabled = true;
