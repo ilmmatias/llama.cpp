@@ -48,17 +48,21 @@ static __device__ __forceinline__ T ggml_cuda_shfl_xor_sync(T x, int offset) {
         return __shfl_xor_sync(GGML_CUDA_FULL_THREAD_MASK, x, offset, width);
     }
  #else // GCN and CDNA use the older DPP permutations.
-    // For the power-of-two butterfly reductions used here, offset < width and offset is a single bit. Therefore XOR(offset) never leaves the
-    // corresponding width-aligned subgroup.
-    switch (~offset) {
-        case ~1: return hip_update_dpp<0xB1>(x);   // quad_perm:[1,0,3,2]
-        case ~2: return hip_update_dpp<0x4E>(x);   // quad_perm:[2,3,0,1]
-        case ~4: {
-            const T y = hip_update_dpp<0x141>(x); // row_half_mirror: lane ^ 7
-            return hip_update_dpp<0x01B>(y);      // quad_perm:[3,2,1,0]: lane ^ 3
+    if constexpr (sizeof(T) == sizeof(int)) {
+        // For the power-of-two butterfly reductions used here, offset < width and offset is a single bit. Therefore XOR(offset) never leaves the
+        // corresponding width-aligned subgroup.
+        switch (~offset) {
+            case ~1: return hip_update_dpp<0xB1>(x);   // quad_perm:[1,0,3,2]
+            case ~2: return hip_update_dpp<0x4E>(x);   // quad_perm:[2,3,0,1]
+            case ~4: {
+                const T y = hip_update_dpp<0x141>(x); // row_half_mirror: lane ^ 7
+                return hip_update_dpp<0x01B>(y);      // quad_perm:[3,2,1,0]: lane ^ 3
+            }
+            case ~8: return hip_update_dpp<0x128>(x);  // row_ror:8
+            default: return __shfl_xor_sync(GGML_CUDA_FULL_THREAD_MASK, x, offset, width);
         }
-        case ~8: return hip_update_dpp<0x128>(x);  // row_ror:8
-        default: return __shfl_xor_sync(GGML_CUDA_FULL_THREAD_MASK, x, offset, width);
+    } else {
+        return __shfl_xor_sync(GGML_CUDA_FULL_THREAD_MASK, x, offset, width);
     }
  #endif // defined(RDNA)
 #else
@@ -69,7 +73,7 @@ static __device__ __forceinline__ T ggml_cuda_shfl_xor_sync(T x, int offset) {
 template <typename T>
 static __device__ __forceinline__ T ggml_cuda_shfl_xor(T value, int lane_mask, int width = ggml_cuda_get_physical_warp_size(), ggml_cuda_thread_mask_t mask = GGML_CUDA_FULL_THREAD_MASK) {
 #if defined(GGML_USE_HIP)
-    if (mask == GGML_CUDA_FULL_THREAD_MASK) {
+    if (mask == GGML_CUDA_FULL_THREAD_MASK && width == ggml_cuda_get_physical_warp_size()) {
         return ggml_cuda_shfl_xor_sync<ggml_cuda_get_physical_warp_size()>(value, lane_mask);
     }
 #endif

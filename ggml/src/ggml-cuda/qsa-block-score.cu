@@ -69,7 +69,8 @@ typedef _Float16 qsa_half2v __attribute__((ext_vector_type(2)));
 #endif
 
 static __device__ __forceinline__ void qsa_fdot2_u1(float & acc, uint32_t q_u, uint32_t k_u) {
-#if defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__) || defined(__gfx1034__) || \
+#if defined(CDNA) || defined(__gfx906__) || \
+    defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__) || defined(__gfx1034__) || \
     defined(__gfx1035__) || defined(__gfx1036__) || defined(__gfx1100__) || defined(__gfx1101__) || \
     defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1200__) || defined(__gfx1201__)
     acc = __builtin_amdgcn_fdot2(
@@ -375,6 +376,7 @@ static __global__ void __launch_bounds__((BM == 64 ? 128 : 256), 2) qsa_block_sc
             }
             return;
         }
+        __syncthreads();
     }
 
     // Load BN=64 indexed keys (128 dims each) into K_s once for all queries and heads.
@@ -810,7 +812,7 @@ static void ggml_cuda_op_qsa_block_score_impl(ggml_backend_cuda_context & ctx, g
     const int warp_size = ggml_cuda_info().devices[ctx.device].warp_size;
 
 #if defined(GGML_USE_HIP)
-    if (warp_size == 32 && !GGML_CUDA_CC_IS_RDNA3_5(cc) && n_embd == 128 && n_head == 4 && n_stream <= 65535) {
+    if ((warp_size == 32 || GGML_CUDA_CC_IS_CDNA(cc)) && !GGML_CUDA_CC_IS_RDNA3_5(cc) && n_embd == 128 && n_head == 4 && n_stream <= 65535) {
         const bool q_aligned16 = (((uintptr_t) q->data | nbq1 | nbq2 | nbq3) & 15) == 0 && nbq0 == sizeof(float);
         const bool k_aligned16 = (((uintptr_t) k->data | nbk1) & 15) == 0 && nbk0 == sizeof(K_T);
         const bool k_aligned8  = (((uintptr_t) k->data | nbk1) & 7) == 0 && nbk0 == sizeof(K_T);
@@ -856,7 +858,7 @@ static void ggml_cuda_op_qsa_block_score_impl(ggml_backend_cuda_context & ctx, g
             return;
         }
 
-        if (n_query < 8 && q_aligned16 && (K_IS_F16 ? k_aligned8 : k_aligned16)) {
+        if (warp_size == 32 && n_query < 8 && q_aligned16 && (K_IS_F16 ? k_aligned8 : k_aligned16)) {
             constexpr int block_size = 256;
             const int keys_per_wave = (n_blocks >= 512) ? 4 : 1;
             const dim3 grid_dims(

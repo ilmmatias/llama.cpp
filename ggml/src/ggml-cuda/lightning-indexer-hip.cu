@@ -23,7 +23,8 @@ static __device__ __forceinline__ uint4 pack_f32_to_u4h2(
 
 // Non-volatile v_dot2_f32_f16 so LLVM schedules ds_read_b128 overlap cleanly.
 static __device__ __forceinline__ void fdot2_u4(float & acc, const uint4 qv, const uint4 kv) {
-#if defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__) || defined(__gfx1034__) || \
+#if defined(CDNA) || defined(__gfx906__) || \
+    defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__) || defined(__gfx1034__) || \
     defined(__gfx1035__) || defined(__gfx1036__) || defined(__gfx1100__) || defined(__gfx1101__) || \
     defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1200__) || defined(__gfx1201__)
     const half2v q0 = *reinterpret_cast<const half2v *>(&qv.x);
@@ -166,6 +167,7 @@ static __global__ void __launch_bounds__((BM == 64 ? 128 : 256), 2) lightning_in
         }
         return;
     }
+    __syncthreads();
 
     // Load BN=64 keys (128 dims each) into K_s once for all queries and heads.
     {
@@ -315,8 +317,9 @@ bool ggml_cuda_lightning_indexer_hip(ggml_backend_cuda_context & ctx, ggml_tenso
     GGML_UNUSED(dst);
     return false;
 #else
-    const int cc = ggml_cuda_info().devices[ctx.device].cc;
-    if (ggml_cuda_info().devices[ctx.device].warp_size != 32 || GGML_CUDA_CC_IS_RDNA3_5(cc)) {
+    const int cc        = ggml_cuda_info().devices[ctx.device].cc;
+    const int warp_size = ggml_cuda_info().devices[ctx.device].warp_size;
+    if ((warp_size != 32 && !GGML_CUDA_CC_IS_CDNA(cc)) || GGML_CUDA_CC_IS_RDNA3_5(cc)) {
         return false;
     }
 
@@ -324,6 +327,12 @@ bool ggml_cuda_lightning_indexer_hip(ggml_backend_cuda_context & ctx, ggml_tenso
     const ggml_tensor * k = dst->src[1];
     const ggml_tensor * w = dst->src[2];
     const ggml_tensor * m = dst->src[3];
+
+    // On CDNA, keep n_head >= 16 on the MFMA lightning_indexer_kernel_mma path;
+    // use this 2D fdot2 tiled kernel for 4-head indexers (which cannot use MFMA).
+    if (GGML_CUDA_CC_IS_CDNA(cc) && q->ne[1] != 4) {
+        return false;
+    }
 
     if (q->ne[0] != 128 || q->ne[2] < 8 ||
             q->type != GGML_TYPE_F32 || w->type != GGML_TYPE_F32 ||

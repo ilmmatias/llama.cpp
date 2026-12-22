@@ -5204,7 +5204,7 @@ static bool ggml_cuda_should_fuse_swiglu_mmq(const ggml_tensor * glu, const ggml
     const bool use_mmvq = has_ids ?
         mmq_cols <= MMVQ_MAX_BATCH_SIZE && mmq_cols <= get_mmvq_mmid_max_batch(weights->type, cc) :
         ggml_cuda_should_use_mmvq(weights->type, cc, mmq_cols);
-    return (GGML_CUDA_CC_IS_RDNA2(cc) || GGML_CUDA_CC_IS_RDNA3_5(cc)) && !use_mmvq &&
+    return (GGML_CUDA_CC_IS_AMD(cc) || !blackwell_mma_available(cc)) && !use_mmvq &&
         ggml_cuda_should_use_mmq(weights->type, cc, mmq_cols, n_experts) &&
         mmq_get_q8_1_ds_layout(weights->type) == MMQ_Q8_1_DS_LAYOUT_D4;
 }
