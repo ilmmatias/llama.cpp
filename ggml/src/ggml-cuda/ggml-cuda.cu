@@ -567,6 +567,53 @@ const ggml_cuda_device_info & ggml_cuda_info() {
 
 static std::atomic<uint64_t> ggml_cuda_pool_flush_counter{0};
 
+struct ggml_cuda_pool_flush_entry {
+    void * pool;
+    int device;
+    size_t (*flush)(void *);
+};
+
+static std::mutex ggml_cuda_pools_mutex;
+static std::vector<ggml_cuda_pool_flush_entry> ggml_cuda_pools;
+
+static void ggml_cuda_pool_register(void * pool, int device, size_t (*flush)(void *)) {
+    std::lock_guard<std::mutex> lock(ggml_cuda_pools_mutex);
+    ggml_cuda_pools.push_back({pool, device, flush});
+}
+
+static void ggml_cuda_pool_unregister(void * pool) {
+    std::lock_guard<std::mutex> lock(ggml_cuda_pools_mutex);
+    ggml_cuda_pools.erase(
+        std::remove_if(ggml_cuda_pools.begin(), ggml_cuda_pools.end(),
+                       [pool](const ggml_cuda_pool_flush_entry & e) { return e.pool == pool; }),
+        ggml_cuda_pools.end());
+}
+
+static size_t ggml_cuda_pool_flush_device(int device) {
+    std::lock_guard<std::mutex> lock(ggml_cuda_pools_mutex);
+    bool has_device = false;
+    for (const auto & e : ggml_cuda_pools) {
+        if (e.device == device) {
+            has_device = true;
+            break;
+        }
+    }
+    if (!has_device) {
+        return 0;
+    }
+
+    ggml_cuda_set_device(device);
+    (void) cudaDeviceSynchronize();
+
+    size_t total_freed = 0;
+    for (const auto & e : ggml_cuda_pools) {
+        if (e.device == device) {
+            total_freed += e.flush(e.pool);
+        }
+    }
+    return total_freed;
+}
+
 // buffer pool for cuda (legacy)
 struct ggml_cuda_pool_leg : public ggml_cuda_pool {
     static const int MAX_BUFFERS = 256;
@@ -577,20 +624,31 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
         size_t size = 0;
     };
 
+    std::mutex mtx;
     ggml_cuda_buffer buffer_pool[MAX_BUFFERS] = {};
     size_t pool_size = 0;
 
     explicit ggml_cuda_pool_leg(int device) :
         device(device) {
+        ggml_cuda_pool_register(this, device, [](void * p) {
+            return static_cast<ggml_cuda_pool_leg *>(p)->flush_unused();
+        });
     }
 
     ~ggml_cuda_pool_leg() {
-        clear_pool();
+        ggml_cuda_pool_unregister(this);
+        std::lock_guard<std::mutex> lock(mtx);
+        clear_pool_locked();
         GGML_ASSERT(pool_size == 0);
     }
 
-    void clear_pool() {
-        bool flushed = false;
+    size_t flush_unused() {
+        std::lock_guard<std::mutex> lock(mtx);
+        return clear_pool_locked();
+    }
+
+    size_t clear_pool_locked() {
+        size_t freed = 0;
 
         ggml_cuda_set_device(device);
         for (int i = 0; i < MAX_BUFFERS; ++i) {
@@ -598,18 +656,20 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
             if (b.ptr != nullptr) {
                 CUDA_CHECK(cudaFree(b.ptr));
                 pool_size -= b.size;
+                freed     += b.size;
                 b.ptr  = nullptr;
                 b.size = 0;
-                flushed = true;
             }
         }
 
-        if (flushed) {
+        if (freed > 0) {
             ggml_cuda_pool_flush_counter.fetch_add(1, std::memory_order_relaxed);
         }
+        return freed;
     }
 
     void * alloc(size_t size, size_t * actual_size) override {
+        std::lock_guard<std::mutex> lock(mtx);
 #ifdef DEBUG_CUDA_MALLOC
         int nnz = 0;
         size_t max_size = 0;
@@ -658,7 +718,7 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
             GGML_LOG_DEBUG(GGML_CUDA_NAME " pool[%d]: alloc of %.2f MiB failed, flushing %.2f MiB of cached buffers and retrying\n",
                            device, look_ahead_size/1024.0/1024.0, cached_bytes/1024.0/1024.0);
             CUDA_CHECK(cudaDeviceSynchronize());
-            clear_pool();
+            clear_pool_locked();
             err = ggml_cuda_device_malloc(&ptr, look_ahead_size, device);
             if (err == cudaSuccess) {
                 GGML_LOG_DEBUG(GGML_CUDA_NAME " pool[%d]: retry succeeded\n", device);
@@ -675,6 +735,7 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
     }
 
     void free(void * ptr, size_t size) override {
+        std::lock_guard<std::mutex> lock(mtx);
         for (int i = 0; i < MAX_BUFFERS; ++i) {
             ggml_cuda_buffer& b = buffer_pool[i];
             if (b.ptr == nullptr) {
@@ -698,6 +759,7 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
 
     int device;
     int physical_device;
+    std::mutex mtx;
     CUdeviceptr pool_addr = 0;
     size_t pool_used = 0;
     size_t pool_size = 0;
@@ -711,23 +773,52 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
         device(device),
         physical_device(ggml_cuda_get_physical_device(device)),
         granularity(ggml_cuda_info().devices[device].vmm_granularity) {
+        ggml_cuda_pool_register(this, device, [](void * p) {
+            return static_cast<ggml_cuda_pool_vmm *>(p)->flush_unused();
+        });
     }
 
     ~ggml_cuda_pool_vmm() {
+        ggml_cuda_pool_unregister(this);
+        std::lock_guard<std::mutex> lock(mtx);
         if (pool_addr != 0) {
-#if defined(GGML_USE_HIP)
-            // Workaround for https://github.com/ROCm/ROCR-Runtime/issues/285
-            for (std::pair<CUdeviceptr, size_t> & mapping : mappings) {
-                CU_CHECK(cuMemUnmap(mapping.first, mapping.second));
-            }
-#else
-            CU_CHECK(cuMemUnmap(pool_addr, pool_size));
-#endif
+            unmap_all_locked();
             CU_CHECK(cuMemAddressFree(pool_addr, max_size));
         }
     }
 
+    size_t unmap_all_locked() {
+        if (pool_addr == 0 || pool_size == 0) {
+            return 0;
+        }
+        const size_t freed = pool_size;
+#if defined(GGML_USE_HIP)
+        // Workaround for https://github.com/ROCm/ROCR-Runtime/issues/285
+        for (std::pair<CUdeviceptr, size_t> & mapping : mappings) {
+            CU_CHECK(cuMemUnmap(mapping.first, mapping.second));
+        }
+        mappings.clear();
+#else
+        CU_CHECK(cuMemUnmap(pool_addr, pool_size));
+#endif
+        pool_size = 0;
+        return freed;
+    }
+
+    size_t flush_unused() {
+        std::lock_guard<std::mutex> lock(mtx);
+        if (pool_used != 0 || pool_size == 0) {
+            return 0;
+        }
+        const size_t freed = unmap_all_locked();
+        if (freed > 0) {
+            ggml_cuda_pool_flush_counter.fetch_add(1, std::memory_order_relaxed);
+        }
+        return freed;
+    }
+
     void * alloc(size_t size, size_t * actual_size) override {
+        std::lock_guard<std::mutex> lock(mtx);
         // round up the allocation size to the alignment to ensure that all allocations are aligned for all data types
         const size_t alignment = 128;
         size = alignment * ((size + alignment - 1) / alignment);
@@ -840,6 +931,7 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
     }
 
     void free(void * ptr, size_t size) override {
+        std::lock_guard<std::mutex> lock(mtx);
 #ifdef DEBUG_CUDA_MALLOC
         printf("cuda pool[%d]: freed %llu bytes at %llx\n", device, (unsigned long long) size, ptr);
 #endif
@@ -1685,6 +1777,15 @@ static ggml_backend_buffer_t ggml_backend_cuda_buffer_type_alloc_buffer(ggml_bac
 
     void * dev_ptr;
     cudaError_t err = ggml_cuda_device_malloc(&dev_ptr, size, buft_ctx->device);
+    if (err == cudaErrorMemoryAllocation) {
+        (void)cudaGetLastError();
+        const size_t freed = ggml_cuda_pool_flush_device(buft_ctx->device);
+        if (freed > 0) {
+            GGML_LOG_DEBUG("%s: allocating %.2f MiB on device %d failed, flushed %.2f MiB from pool and retrying\n",
+                           __func__, size / 1024.0 / 1024.0, buft_ctx->device, freed / 1024.0 / 1024.0);
+            err = ggml_cuda_device_malloc(&dev_ptr, size, buft_ctx->device);
+        }
+    }
     if (err != cudaSuccess) {
         // clear the error
         (void)cudaGetLastError();

@@ -1190,17 +1190,25 @@ void llama_context::sched_reserve() {
         // TODO: the worst case graph is not always reached for `n_seqs > 1`
         //       need to implement a more robust mechanism that tries a few different inputs and analyzes the results
         ggml_cgraph * gf = nullptr;
+        std::vector<size_t> sizes_pp_alt(backend_ptrs.size(), 0);
+        size_t * sizes_alt = model.no_alloc() ? sizes_pp_alt.data() : nullptr;
         switch (model.arch) {
             case LLM_ARCH_KIMI_LINEAR:
             case LLM_ARCH_MINIMAX_01:
+            case LLM_ARCH_NEMOCHONK:
                 // [TAG_RESERVE_DIAG_DECAY]
-                // the `inp_diag_decay` tensor size scales with `n_seq_tokens^2` which
-                // makes `n_seqs == 1` use more memory for the compute graph compared to `n_seqs > 1`
-                gf = graph_reserve(n_tokens, 1,      n_outputs_pp, mctx.get(), model.no_alloc());
+                // single-sequence prefill can need a larger compute buffer than `n_seqs > 1`
+                // (e.g. `inp_diag_decay` scaling with `n_seq_tokens^2`, or NemoChonk GDP + indexer)
+                gf = graph_reserve(n_tokens, 1,      n_outputs_pp, mctx.get(), model.no_alloc(), sizes_alt);
                 break;
             default:
-                gf = graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get(), model.no_alloc());
+                gf = graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get(), model.no_alloc(), sizes_alt);
         };
+        if (model.no_alloc()) {
+            for (size_t i = 0; i < backend_ptrs.size(); ++i) {
+                backend_buf_exp_size[i] = std::max(backend_buf_exp_size[i], sizes_pp_alt[i]);
+            }
+        }
 
         if (!gf) {
             throw std::runtime_error("failed to allocate compute pp buffers");

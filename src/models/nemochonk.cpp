@@ -491,8 +491,12 @@ ggml_tensor * llama_model_nemochonk::graph::build_indexer_top_k(llm_graph_input_
 
     // Cap peak F32 indexer score buffer (~32 MiB) by chunking prefill queries
     // in multiples of LIGHTNING_INDEXER_TILE_TOKENS (8) so long contexts stay flat in VRAM.
+    // Size chunks from the full context length (n_kv_max) so the chunk count, top-k slice
+    // shapes, and ggml_gallocr arena layout stay identical across all n_kv <= n_kv_max,
+    // guaranteeing sched_reserve() bounds the true runtime peak without mid-prompt growth.
     constexpr int64_t score_budget_bytes = 32LL * 1024 * 1024;
-    const int64_t row_bytes = n_kv * (int64_t) sizeof(float) * streams;
+    const int64_t n_kv_max = std::max<int64_t>(n_kv, (int64_t) cparams.n_ctx / std::max<int64_t>(1, streams));
+    const int64_t row_bytes = n_kv_max * (int64_t) sizeof(float) * streams;
     int64_t chunk = row_bytes > 0 ? (score_budget_bytes / row_bytes) : tokens;
     chunk = std::max<int64_t>(8, (chunk / 8) * 8);
 
@@ -519,8 +523,8 @@ ggml_tensor * llama_model_nemochonk::graph::build_indexer_top_k(llm_graph_input_
             scores_c->op_params[0] = (int32_t) t0;
         }
         auto * idx_c = ggml_top_k(ctx0, scores_c, n_top_k);
-        ggml_build_forward_expand(gf, idx_c);
         indices = indices ? ggml_concat(ctx0, indices, idx_c, 1) : idx_c;
+        ggml_build_forward_expand(gf, indices);
     }
     cb(indices, "indexer_top_k", il);
     return indices;

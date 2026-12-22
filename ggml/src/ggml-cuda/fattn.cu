@@ -1851,7 +1851,85 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
     const ggml_cuda_flash_attn_ext_extra_data extra =
         ggml_cuda_flash_attn_ext_get_extra_data(dst, need_f16_K, need_f16_V);
 
-    return extra.end - (uintptr_t) dst->data;
+    size_t size = extra.end - (uintptr_t) dst->data;
+
+    // For sparse/compact-mask attention, sched_reserve() runs at full n_ctx where
+    // ggml_cuda_fattn_dense_mask(dst) is false. At smaller runtime n_kv < sparse_min_rows,
+    // dense_mask flips to true and allocates selection_mask (and potentially F16 K/V copies).
+    // Include the worst-case dense_mask allocation size so ggml_gallocr never grows mid-prefill.
+    if ((dst->src[8] != nullptr || dst->src[9] != nullptr) && Q->ne[1] > 8 && Q->ne[3] == 1 && !ggml_cuda_fattn_dense_mask(dst)) {
+        bool dense_possible = true;
+#ifdef GGML_USE_HIP
+        if (is_native_hip_kv(K->type) && is_native_hip_kv(V->type) &&
+                (K->type != GGML_TYPE_F16 || V->type != GGML_TYPE_F16) &&
+                ((ggml_cuda_sparse_kv_is_paged(K) && ggml_cuda_sparse_kv_is_paged(V)) ||
+                 (!dst->src[8] && (K->ne[0] == 128 || K->ne[0] == 256)))) {
+            dense_possible = false;
+        }
+#endif
+        if (dense_possible) {
+            const int64_t mask_kv_cap = (int64_t) (GGML_CUDA_QSA_MASK_BYTES / (GGML_CUDA_QSA_MASK_QUERY_PAD * sizeof(half)));
+            int64_t max_dense_kv = 0;
+            if (dst->src[8] != nullptr) {
+                const int ncols1 = (gqa_ratio % 2 == 0) ? 1 : 2;
+                const int64_t sparse_min_rows = std::max<int64_t>(1024, 2 * ncols1 * dst->src[8]->ne[0]);
+                max_dense_kv = std::min<int64_t>({K->ne[1], sparse_min_rows, mask_kv_cap});
+            } else {
+                const int64_t q_pad = GGML_PAD(Q->ne[1], GGML_CUDA_QSA_MASK_QUERY_PAD);
+                max_dense_kv = std::min<int64_t>(K->ne[1], (int64_t) (GGML_CUDA_QSA_MASK_BYTES / (q_pad * sizeof(half))));
+            }
+
+            if (max_dense_kv > 0) {
+                const size_t selection_mask_bytes = std::min<size_t>(
+                    GGML_CUDA_QSA_MASK_BYTES,
+                    (size_t) max_dense_kv * GGML_PAD(Q->ne[1], GGML_CUDA_QSA_MASK_QUERY_PAD) * sizeof(half));
+
+                bool dense_need_f16_K = need_f16_K;
+                bool dense_need_f16_V = need_f16_V;
+                if (kernel == BEST_FATTN_KERNEL_TILE) {
+                    dense_need_f16_K = !ggml_cuda_flash_attn_ext_tile_can_use_quant(ggml_cuda_info().devices[device].cc, dst);
+                    dense_need_f16_V = dense_need_f16_K;
+                }
+
+                const bool V_is_K_view = V->view_src && (V->view_src == K || (V->view_src == K->view_src && V->view_offs == K->view_offs));
+
+                size_t dense_size = ggml_nbytes(dst);
+                dense_size = GGML_PAD(dense_size, 128) + selection_mask_bytes;
+
+                if (dense_need_f16_K && K->type != GGML_TYPE_F16) {
+                    dense_size = GGML_PAD(dense_size, 128) +
+                        (size_t) K->ne[0] * max_dense_kv * K->ne[2] * K->ne[3] * ggml_type_size(GGML_TYPE_F16);
+                }
+                if (dense_need_f16_V && V->type != GGML_TYPE_F16 && !V_is_K_view) {
+                    dense_size = GGML_PAD(dense_size, 128) +
+                        (size_t) V->ne[0] * max_dense_kv * V->ne[2] * V->ne[3] * ggml_type_size(GGML_TYPE_F16);
+                }
+
+                const bool K_paged = ggml_cuda_sparse_kv_is_paged(K);
+                const bool V_paged = ggml_cuda_sparse_kv_is_paged(V);
+                if (K_paged || V_paged) {
+                    const int64_t staging_rows = std::min<int64_t>(max_dense_kv, ggml_cuda_qsa_staging_rows(K, V));
+                    if (K_paged) {
+                        dense_size = GGML_PAD(dense_size, 128) +
+                            (size_t) staging_rows * ggml_cuda_fattn_row_bytes(K) * K->ne[2] * K->ne[3];
+                    }
+                    if (V_paged) {
+                        dense_size = GGML_PAD(dense_size, 128) +
+                            (size_t) staging_rows * ggml_cuda_fattn_row_bytes(V) * V->ne[2] * V->ne[3];
+                    }
+                    if (staging_rows < max_dense_kv) {
+                        dense_size = GGML_PAD(dense_size, 128);
+                        dense_size += GGML_CUDA_QSA_STAGING_PARTS * ggml_nbytes(dst);
+                        dense_size += (GGML_CUDA_QSA_STAGING_PARTS + 1) * ggml_nrows(dst) * sizeof(float2);
+                    }
+                }
+
+                size = std::max(size, dense_size);
+            }
+        }
+    }
+
+    return size;
 }
 
 void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
