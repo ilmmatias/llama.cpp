@@ -669,8 +669,14 @@ private:
         int64_t src0_ne3 = 1;
     };
 
+    struct WorkItem {
+        std::function<void()>               fn;
+        std::shared_ptr<std::atomic<size_t>> batch_rem;
+    };
+
     void worker_loop();
     void enqueue_task(std::function<void()> fn);
+    void enqueue_batch(size_t n_tasks, std::function<void()> fn);
     std::shared_ptr<std::vector<char>> acquire_buf(size_t nbytes);
     void sync_and_finalize();
     void run_dense_collect(Stats * e_ptr, const std::string & wname, const char * data,
@@ -701,8 +707,9 @@ private:
     std::mutex                              m_q_mutex;
     std::condition_variable                 m_q_cv;
     std::condition_variable                 m_done_cv;
-    std::deque<std::function<void()>>       m_tasks;
+    std::deque<WorkItem>                    m_tasks;
     size_t                                  m_inflight = 0;
+    size_t                                  m_inflight_batches = 0;
     bool                                    m_stop = false;
 
     std::mutex                              m_pool_mutex;
@@ -1234,18 +1241,21 @@ void IMatrixCollector::stop_workers() {
 
 void IMatrixCollector::worker_loop() {
     for (;;) {
-        std::function<void()> fn;
+        WorkItem item;
         {
             std::unique_lock<std::mutex> lock(m_q_mutex);
             m_q_cv.wait(lock, [this]() { return m_stop || !m_tasks.empty(); });
             if (m_stop && m_tasks.empty()) { return; }
-            fn = std::move(m_tasks.front());
+            item = std::move(m_tasks.front());
             m_tasks.pop_front();
         }
-        fn();
+        item.fn();
         {
             std::lock_guard<std::mutex> lock(m_q_mutex);
             --m_inflight;
+            if (!item.batch_rem || item.batch_rem->fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                --m_inflight_batches;
+            }
         }
         m_done_cv.notify_all();
     }
@@ -1258,11 +1268,33 @@ void IMatrixCollector::enqueue_task(std::function<void()> fn) {
     }
     {
         std::unique_lock<std::mutex> lock(m_q_mutex);
-        m_done_cv.wait(lock, [this]() { return m_inflight < 24; });
-        m_tasks.push_back(std::move(fn));
+        m_done_cv.wait(lock, [this]() { return m_inflight_batches < 16; });
+        m_tasks.push_back(WorkItem{ std::move(fn), nullptr });
         ++m_inflight;
+        ++m_inflight_batches;
     }
     m_q_cv.notify_one();
+}
+
+void IMatrixCollector::enqueue_batch(size_t n_tasks, std::function<void()> fn) {
+    if (n_tasks == 0) {
+        return;
+    }
+    if (m_workers.empty() || n_tasks == 1) {
+        enqueue_task(std::move(fn));
+        return;
+    }
+    auto rem = std::make_shared<std::atomic<size_t>>(n_tasks);
+    {
+        std::unique_lock<std::mutex> lock(m_q_mutex);
+        m_done_cv.wait(lock, [this]() { return m_inflight_batches < 16; });
+        for (size_t i = 0; i < n_tasks; ++i) {
+            m_tasks.push_back(WorkItem{ fn, rem });
+        }
+        m_inflight += n_tasks;
+        ++m_inflight_batches;
+    }
+    m_q_cv.notify_all();
 }
 
 void IMatrixCollector::wait_workers() {
@@ -1411,7 +1443,7 @@ bool IMatrixCollector::collect_imatrix(struct ggml_tensor * t, bool ask, void * 
         m_ubatch_nodes.insert(t);
 
         const bool is_mmid = t->op == GGML_OP_MUL_MAT_ID;
-        if (is_mmid) {
+        if (is_mmid && (ggml_backend_buffer_is_host(t->buffer) || ggml_backend_buffer_is_host(src1->buffer))) {
             // Drain background dense workers before CPU MoE starts so they do not
             // oversubscribe the CPU cores running ggml-cpu MUL_MAT_ID.
             wait_workers();
@@ -1507,8 +1539,6 @@ bool IMatrixCollector::collect_imatrix(struct ggml_tensor * t, bool ask, void * 
     if (t->op == GGML_OP_MUL_MAT_ID) {
         //   ids  -> [n_experts_used, n_tokens]
         //   src1 -> [cols, n_expert_used, n_tokens]
-        wait_workers();
-
         const ggml_tensor * ids = t->src[2];
         const int64_t n_as = src0->ne[2];
         const int64_t n_ids = ids->ne[0];
@@ -1521,24 +1551,58 @@ bool IMatrixCollector::collect_imatrix(struct ggml_tensor * t, bool ask, void * 
             GGML_ASSERT(false);
         }
 
-        const char * data = nullptr;
-        if (is_host) {
-            data = (const char *) src1->data;
-        } else {
-            const size_t src1_nbytes = ggml_nbytes(src1);
-            m_src1_data.resize(src1_nbytes);
-            ggml_backend_tensor_get(src1, m_src1_data.data(), 0, src1_nbytes);
-            data = m_src1_data.data();
-        }
+        const bool mmid_on_host = is_host || ggml_backend_buffer_is_host(t->buffer);
+        const bool async_moe    = !mmid_on_host && !m_workers.empty();
 
-        const bool ids_is_host = ggml_backend_buffer_is_host(ids->buffer);
+        if (!async_moe) {
+            wait_workers();
+        } else if (m_ubatch_wnames.count(wname)) {
+            wait_workers();
+        }
+        m_ubatch_wnames.insert(wname);
+
+        std::shared_ptr<std::vector<char>> src1_buf;
+        std::shared_ptr<std::vector<char>> ids_buf;
+        const char * data = nullptr;
         const char * ids_data = nullptr;
-        if (ids_is_host) {
-            ids_data = (const char *) ids->data;
+
+        if (async_moe) {
+            // Bound in-flight host buffers before allocating/copying from GPU
+            {
+                std::unique_lock<std::mutex> qlock(m_q_mutex);
+                m_done_cv.wait(qlock, [this]() { return m_inflight_batches < 16; });
+            }
+            const size_t src1_nbytes = ggml_nbytes(src1);
+            src1_buf = acquire_buf(src1_nbytes);
+            ggml_backend_tensor_get(src1, src1_buf->data(), 0, src1_nbytes);
+            data = src1_buf->data();
+
+            const size_t ids_nbytes = ggml_nbytes(ids);
+            ids_buf = acquire_buf(ids_nbytes);
+            if (ggml_backend_buffer_is_host(ids->buffer)) {
+                std::memcpy(ids_buf->data(), ids->data, ids_nbytes);
+            } else {
+                ggml_backend_tensor_get(ids, ids_buf->data(), 0, ids_nbytes);
+            }
+            ids_data = ids_buf->data();
         } else {
-            m_ids.resize(ggml_nbytes(ids));
-            ggml_backend_tensor_get(ids, m_ids.data(), 0, ggml_nbytes(ids));
-            ids_data = m_ids.data();
+            if (is_host) {
+                data = (const char *) src1->data;
+            } else {
+                const size_t src1_nbytes = ggml_nbytes(src1);
+                m_src1_data.resize(src1_nbytes);
+                ggml_backend_tensor_get(src1, m_src1_data.data(), 0, src1_nbytes);
+                data = m_src1_data.data();
+            }
+
+            const bool ids_is_host = ggml_backend_buffer_is_host(ids->buffer);
+            if (ids_is_host) {
+                ids_data = (const char *) ids->data;
+            } else {
+                m_ids.resize(ggml_nbytes(ids));
+                ggml_backend_tensor_get(ids, m_ids.data(), 0, ggml_nbytes(ids));
+                ids_data = m_ids.data();
+            }
         }
 
         auto & e = m_stats[wname];
@@ -1574,66 +1638,86 @@ bool IMatrixCollector::collect_imatrix(struct ggml_tensor * t, bool ask, void * 
             e.cov_orth.resize((size_t) n_as, 0);
         }
 
+        struct MoEBatch {
+            std::shared_ptr<std::vector<char>>      src1_buf;
+            std::shared_ptr<std::vector<char>>      ids_buf;
+            Stats *                                 e_ptr = nullptr;
+            std::string                             wname;
+            int64_t                                 ne0 = 0;
+            size_t                                  cov_stride = 0;
+            bool                                    has_act = false;
+            std::vector<std::vector<const float *>> expert_rows;
+            std::vector<int32_t>                    touched_list;
+            std::atomic<size_t>                     next_t{0};
+        };
+
+        auto batch = std::make_shared<MoEBatch>();
+        batch->src1_buf   = std::move(src1_buf);
+        batch->ids_buf    = std::move(ids_buf);
+        batch->e_ptr      = &e;
+        batch->wname      = wname;
+        batch->ne0        = ne0;
+        batch->cov_stride = (size_t) e.cov_rank * (size_t) ne0;
+        batch->has_act    = has_act;
+        batch->expert_rows.resize((size_t) n_as);
+        batch->touched_list.reserve((size_t) n_as);
+
         // Bucket row pointers by expert in a single tight pass, then process experts in parallel
-        std::vector<std::vector<const float *>> expert_rows((size_t) n_as);
-        std::vector<int32_t> touched_list;
-        touched_list.reserve((size_t) n_as);
         for (int64_t idx = 0; idx < n_ids; ++idx) {
             const int64_t i11 = idx % src1->ne[1];
             const char * base_i11 = data + i11 * src1->nb[1];
             for (int64_t row = 0; row < n_tokens; ++row) {
                 const int32_t ex = *(const int32_t *) (ids_data + row * ids->nb[1] + idx * ids->nb[0]);
                 GGML_ASSERT(ex >= 0 && ex < n_as);  // sanity check
-                auto & vec = expert_rows[(size_t) ex];
-                if (vec.empty()) { touched_list.push_back(ex); }
+                auto & vec = batch->expert_rows[(size_t) ex];
+                if (vec.empty()) { batch->touched_list.push_back(ex); }
                 vec.push_back((const float *) (base_i11 + row * src1->nb[2]));
             }
         }
 
-        std::atomic<size_t> next_t{0};
-        std::atomic<bool>   had_non_finite{false};
-        const size_t n_touched = touched_list.size();
-        const size_t cov_stride = (size_t) e.cov_rank * (size_t) ne0;
+        for (const int32_t ex : batch->touched_list) {
+            e.counts[(size_t) ex] += (int64_t) batch->expert_rows[(size_t) ex].size();
+        }
 
-        auto process_experts = [&]() {
+        const size_t n_touched = batch->touched_list.size();
+        auto process_experts = [batch]() {
+            auto & stats = *batch->e_ptr;
+            const int64_t ne0_local = batch->ne0;
+            const size_t n_t = batch->touched_list.size();
             CovFdScratch sc;
             for (;;) {
-                const size_t start = next_t.fetch_add(4, std::memory_order_relaxed);
-                if (start >= n_touched) { break; }
-                const size_t end = std::min(start + 4, n_touched);
+                const size_t start = batch->next_t.fetch_add(4, std::memory_order_relaxed);
+                if (start >= n_t) { break; }
+                const size_t end = std::min(start + 4, n_t);
                 for (size_t ti = start; ti < end; ++ti) {
-                    const int32_t ex = touched_list[ti];
-                    const auto & rows = expert_rows[(size_t) ex];
-                    float * acc = e.values.data() + (size_t) ex * (size_t) ne0;
-                    float * act = has_act ? e.activations.data() + (size_t) ex * (size_t) ne0 : nullptr;
+                    const int32_t ex = batch->touched_list[ti];
+                    const auto & rows = batch->expert_rows[(size_t) ex];
+                    float * acc = stats.values.data() + (size_t) ex * (size_t) ne0_local;
+                    float * act = batch->has_act ? stats.activations.data() + (size_t) ex * (size_t) ne0_local : nullptr;
                     for (const float * x : rows) {
-                        acc_sum2_sum_f32(acc, act, x, ne0);
+                        acc_sum2_sum_f32(acc, act, x, ne0_local);
                     }
-                    e.counts[(size_t) ex] += (int64_t) rows.size();
-                    if (e.cov_rank > 0) {
-                        cov_sketch_update(e.cov.data() + (size_t) ex * cov_stride, e.cov_rank, ne0,
-                                rows.data(), (int64_t) rows.size(), e.cov_orth[(size_t) ex], sc);
+                    if (stats.cov_rank > 0) {
+                        cov_sketch_update(stats.cov.data() + (size_t) ex * batch->cov_stride, stats.cov_rank, ne0_local,
+                                rows.data(), (int64_t) rows.size(), stats.cov_orth[(size_t) ex], sc);
                     }
-                    if (!all_finite(acc, (size_t) ne0)) {
-                        had_non_finite.store(true, std::memory_order_relaxed);
+                    if (!all_finite(acc, (size_t) ne0_local)) {
+                        LOG_ERR("%s: non-finite values detected in %s\n", __func__, batch->wname.c_str());
+                        exit(1);
                     }
                 }
             }
         };
 
         const size_t n_par = m_workers.empty() ? 0 : std::min<size_t>(m_workers.size(), (n_touched + 3) / 4);
-        if (n_par > 1) {
-            for (size_t w = 0; w < n_par; ++w) {
-                enqueue_task(process_experts);
-            }
+        if (async_moe && n_par >= 1) {
+            // Overlap GPU MoE compute with CPU stats/FD compression across all worker threads
+            enqueue_batch(n_par, std::move(process_experts));
+        } else if (n_par > 1) {
+            enqueue_batch(n_par, std::move(process_experts));
             wait_workers();
         } else {
             process_experts();
-        }
-
-        if (had_non_finite.load(std::memory_order_relaxed)) {
-            LOG_ERR("%s: non-finite values detected in %s\n", __func__, wname.c_str());
-            exit(1);
         }
 
         const SrcKey key{ src1, ids, src0->ne[2], src0->ne[3], true };
