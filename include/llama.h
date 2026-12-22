@@ -521,6 +521,7 @@ extern "C" {
         ggml_abort_callback abort_callback;                         // callback to abort quantization
         void * abort_callback_data;                                 // pointer to user data for abort_callback
         const struct llama_model_probe_data * dkl_probes;           // pointer to delta-KL
+        const struct llama_model_imatrix_data * cov_factors;        // pointer to low-rank activation covariance factors [n_mat, rank, ne0]
     } llama_model_quantize_params;
 
     typedef struct llama_logit_bias {

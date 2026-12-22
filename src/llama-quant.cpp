@@ -850,6 +850,8 @@ static size_t llama_tensor_quantize_impl(ggml_type new_type,
     int64_t n_per_row,
     const float * imatrix,
     const float * activations,
+    const float * cov_factors,
+    int32_t cov_rank,
     std::vector<std::thread> & workers,
     const int nthread
 ) {
@@ -861,6 +863,9 @@ static size_t llama_tensor_quantize_impl(ggml_type new_type,
     auto activations_for_row = [=](int64_t row_global) {
         return activations ? activations + (row_global / nrows_per_expert) * n_per_row : nullptr;
     };
+    auto cov_for_row = [=](int64_t row_global) {
+        return (cov_factors && cov_rank > 0) ? cov_factors + (row_global / nrows_per_expert) * (int64_t) cov_rank * n_per_row : nullptr;
+    };
 
     if (nthread < 2) {
         // single-thread
@@ -869,9 +874,10 @@ static size_t llama_tensor_quantize_impl(ggml_type new_type,
             const int64_t row_global = first_row + row;
             const int64_t this_nrow  = std::min(nrows - row, nrows_per_expert - row_global % nrows_per_expert);
             void * this_data = (char *) new_data + row * row_size;
-            size_t this_size = ggml_quantize_chunk_with_activations(
+            size_t this_size = ggml_quantize_chunk_with_hessian(
                 new_type, f32_data + row * n_per_row, this_data, 0, this_nrow, n_per_row,
-                imatrix_for_row(row_global), activations_for_row(row_global));
+                imatrix_for_row(row_global), activations_for_row(row_global),
+                cov_for_row(row_global), cov_rank);
             if (!ggml_validate_row_data(new_type, this_data, this_size)) { throw std::runtime_error("quantized data validation failed"); }
 
             new_size += this_size;
@@ -886,8 +892,13 @@ static size_t llama_tensor_quantize_impl(ggml_type new_type,
     size_t new_size = 0;
     bool valid = true;
     auto compute = [&mutex, &counter, &new_size, &valid, new_type, f32_data, new_data, chunk_size,
-            first_row, nrows, nrows_per_expert, n_per_row, row_size, imatrix_for_row, activations_for_row] {
-        const int64_t nrows_per_chunk = chunk_size / n_per_row;
+            first_row, nrows, nrows_per_expert, n_per_row, row_size, cov_factors, cov_rank,
+            imatrix_for_row, activations_for_row, cov_for_row] {
+        int64_t nrows_per_chunk = chunk_size / n_per_row;
+        if (cov_factors && cov_rank > 0 && nrows_per_expert < nrows && nrows_per_chunk < nrows_per_expert) {
+            // Quantize one full MoE expert per call so per-expert Woodbury inverses are computed once, not per micro-chunk.
+            nrows_per_chunk = nrows_per_expert;
+        }
         size_t local_size = 0;
         while (true) {
             std::unique_lock<std::mutex> lock(mutex);
@@ -903,9 +914,10 @@ static size_t llama_tensor_quantize_impl(ggml_type new_type,
             lock.unlock();
 
             void * this_data = (char *) new_data + row * row_size;
-            size_t this_size = ggml_quantize_chunk_with_activations(
+            size_t this_size = ggml_quantize_chunk_with_hessian(
                 new_type, f32_data + row * n_per_row, this_data, 0, this_nrow, n_per_row,
-                imatrix_for_row(row_global), activations_for_row(row_global));
+                imatrix_for_row(row_global), activations_for_row(row_global),
+                cov_for_row(row_global), cov_rank);
             local_size += this_size;
 
             // validate the quantized data
@@ -3475,9 +3487,11 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
     if (params->only_copy) { ftype = ml.ftype; }
     const std::unordered_map<std::string, std::vector<float>> * values_data = nullptr;
     const std::unordered_map<std::string, std::vector<float>> * activations_data = nullptr;
+    const std::unordered_map<std::string, std::vector<float>> * cov_data = nullptr;
     const std::unordered_map<std::string, std::vector<float>> * statistics_data = nullptr;
     std::unordered_map<std::string, std::vector<float>> vdata;
     std::unordered_map<std::string, std::vector<float>> adata;
+    std::unordered_map<std::string, std::vector<float>> cdata;
     std::unordered_map<std::string, std::vector<float>> sdata;
     const std::vector<std::string> * stats_schema = nullptr;
     std::vector<std::string> sschema;
@@ -3511,6 +3525,20 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
             for (const auto & kv : * activations_data) {
                 for (float f : kv.second) {
                     if (!std::isfinite(f)) { throw std::runtime_error(format("activations contain non-finite value %f\n", f)); }
+                }
+            }
+        }
+    }
+    if (params->cov_factors) {
+        for (const llama_model_imatrix_data * c = params->cov_factors; c->name != nullptr; c++) {
+            cdata.emplace(c->name, std::vector<float>(c->data, c->data + c->size));
+        }
+        cov_data = & cdata;
+        if (cov_data) {
+            LLAMA_LOG_INFO(" - %d cov factors", (int)cov_data->size());
+            for (const auto & kv : * cov_data) {
+                for (float f : kv.second) {
+                    if (!std::isfinite(f)) { throw std::runtime_error(format("cov_factors contain non-finite value %f\n", f)); }
                 }
             }
         }
@@ -3922,6 +3950,8 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
 
                 const float * imatrix = nullptr;
                 const float * activations = nullptr;
+                const float * cov_factors = nullptr;
+                int32_t cov_rank = 0;
                 const size_t expected_side_elems = (size_t)tensor->ne[0]*tensor->ne[2]*tensor->ne[3];
                 if (values_data) {
                     auto it = find_side_entry(*values_data);
@@ -3945,12 +3975,21 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
                         }
                     }
                 }
-                const char * env_no_rank1 = std::getenv("LLAMA_ZNQ_NO_RANK1");
-                const bool use_rank1_acts = (env_no_rank1 == nullptr || env_no_rank1[0] != '1');
+                const char * env_no_rank1   = std::getenv("LLAMA_ZNQ_NO_RANK1");
+                const char * env_no_hessian = std::getenv("LLAMA_ZNQ_NO_HESSIAN");
+                const bool use_rank1_acts = (env_no_rank1 == nullptr || env_no_rank1[0] != '1') &&
+                                            (env_no_hessian == nullptr || env_no_hessian[0] != '1');
                 if (activations_data && use_rank1_acts) {
                     auto it = find_side_entry(*activations_data);
                     if (it != activations_data->end() && it->second.size() == expected_side_elems) {
                         activations = it->second.data();
+                    }
+                }
+                if (cov_data && use_rank1_acts && expected_side_elems > 0) {
+                    auto it = find_side_entry(*cov_data);
+                    if (it != cov_data->end() && it->second.size() >= expected_side_elems && (it->second.size() % expected_side_elems) == 0) {
+                        cov_factors = it->second.data();
+                        cov_rank    = (int32_t) (it->second.size() / expected_side_elems);
                     }
                 }
                 if (!imatrix && tm.requires_imatrix) {
@@ -4008,7 +4047,7 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
                     const int64_t nchunk = (nelements_cur + chunk_size - 1)/chunk_size;
                     const int64_t nthread_use = nthread > 1 ? std::max((int64_t)1, std::min((int64_t)nthread, nchunk)) : 1;
 
-                    const size_t size_cur = llama_tensor_quantize_impl(new_type, f32_data, work.data(), chunk_size, ir, nrows_cur, nrows_per_expert, n_per_row, imatrix, activations, workers, nthread_use);
+                    const size_t size_cur = llama_tensor_quantize_impl(new_type, f32_data, work.data(), chunk_size, ir, nrows_cur, nrows_per_expert, n_per_row, imatrix, activations, cov_factors, cov_rank, workers, nthread_use);
 
                     fout.write((const char *) work.data(), size_cur);
                     new_size += size_cur;
@@ -4071,7 +4110,8 @@ llama_model_quantize_params llama_model_quantize_default_params() {
         /*.target_exclude              =*/ nullptr,
         /*.abort_callback              =*/ nullptr,
         /*.abort_callback_data         =*/ nullptr,
-        /*.dkl_probes                  =*/ nullptr
+        /*.dkl_probes                  =*/ nullptr,
+        /*.cov_factors                 =*/ nullptr
     };
 
     return result;

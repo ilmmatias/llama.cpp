@@ -2987,6 +2987,21 @@ extern "C" {
                const float * imatrix,
                const float * activations);
 
+    // Quantizes with optional low-rank Hessian factors U [cov_rank, n_per_row] (row-major,
+    // representing H ~= diag(v_eff) + U^T U) and/or mean activations mu [n_per_row].
+    // For ZNQ types, runs Woodbury block-32 GPTQ + block/elementwise coordinate descent.
+    GGML_API size_t ggml_quantize_chunk_with_hessian(
+            enum ggml_type   type,
+               const float * src,
+                      void * dst,
+                   int64_t   start,
+                   int64_t   nrows,
+                   int64_t   n_per_row,
+               const float * imatrix,
+               const float * activations,
+               const float * cov_factors,
+                   int32_t   cov_rank);
+
 #ifdef __cplusplus
     // restrict not standard in C++
 #    if defined(__GNUC__)

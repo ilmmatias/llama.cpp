@@ -8941,6 +8941,33 @@ size_t ggml_quantize_chunk_with_activations(
     return result;
 }
 
+size_t ggml_quantize_chunk_with_hessian(
+        enum ggml_type   type,
+           const float * src,
+                  void * dst,
+               int64_t   start,
+               int64_t   nrows,
+               int64_t   n_per_row,
+           const float * imatrix,
+           const float * activations,
+           const float * cov_factors,
+               int32_t   cov_rank) {
+    const size_t start_row = start / n_per_row;
+    const size_t row_size  = ggml_row_size(type, n_per_row);
+    if (imatrix != NULL && cov_factors != NULL && cov_rank > 0 && quantize_znq_hessian(
+            type,
+            src + start,
+            (char *) dst + start_row * row_size,
+            nrows,
+            n_per_row,
+            imatrix,
+            cov_factors,
+            cov_rank)) {
+        return (size_t) nrows * row_size;
+    }
+    return ggml_quantize_chunk_with_activations(type, src, dst, start, nrows, n_per_row, imatrix, activations);
+}
+
 ////////////////////////////////////////////////////////////////////////////////
 
 void ggml_log_get(ggml_log_callback * log_callback, void ** user_data) {

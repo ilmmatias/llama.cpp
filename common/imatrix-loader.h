@@ -23,6 +23,8 @@ inline constexpr const char * LLM_KV_IMATRIX_PROBE_DATASET     = "imatrix.probe.
 struct common_imatrix_entry {
     std::vector<float>   sums;
     std::vector<float>   activations;
+    std::vector<float>   cov;      // [n_mat, cov_rank, ne0], unnormalized sqrt(lambda) * v
+    int32_t              cov_rank = 0;
     std::vector<int64_t> counts;
     std::vector<float>   stats;
 };

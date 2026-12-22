@@ -217,12 +217,14 @@ bool common_imatrix_load(const std::string & fname, common_imatrix & imatrix) {
 
     const std::string in_sum_suffix{ ".in_sum" };
     const std::string in_sum2_suffix{ ".in_sum2" };
+    const std::string in_cov_suffix{ ".in_cov" };
     const std::string counts_suffix{ ".counts" };
     const std::string stats_suffix{ ".stats" };
 
     struct sum_tensors {
         struct ggml_tensor * in_sum  = nullptr;
         struct ggml_tensor * in_sum2 = nullptr;
+        struct ggml_tensor * in_cov  = nullptr;
         struct ggml_tensor * counts  = nullptr;
         struct ggml_tensor * stats   = nullptr;
     };
@@ -236,6 +238,8 @@ bool common_imatrix_load(const std::string & fname, common_imatrix & imatrix) {
             sums_counts_for[std::move(name)].in_sum = cur;
         } else if (string_remove_suffix(name, in_sum2_suffix)) {
             sums_counts_for[std::move(name)].in_sum2 = cur;
+        } else if (string_remove_suffix(name, in_cov_suffix)) {
+            sums_counts_for[std::move(name)].in_cov = cur;
         } else if (string_remove_suffix(name, counts_suffix)) {
             sums_counts_for[std::move(name)].counts = cur;
         } else if (string_remove_suffix(name, stats_suffix)) {
@@ -247,6 +251,7 @@ bool common_imatrix_load(const std::string & fname, common_imatrix & imatrix) {
         const std::string &        name    = sc.first;
         const struct ggml_tensor * in_sum  = sc.second.in_sum;
         const struct ggml_tensor * in_sum2 = sc.second.in_sum2;
+        const struct ggml_tensor * in_cov  = sc.second.in_cov;
         const struct ggml_tensor * counts  = sc.second.counts;
         const struct ggml_tensor * stats   = sc.second.stats;
 
@@ -283,6 +288,22 @@ bool common_imatrix_load(const std::string & fname, common_imatrix & imatrix) {
             e.activations.resize(nval);
             for (int64_t j = 0; j < nval; ++j) {
                 e.activations[j] = ((const float *) in_sum->data)[j];
+            }
+        }
+
+        if (in_cov && (in_cov->type == GGML_TYPE_BF16 || in_cov->type == GGML_TYPE_F32)) {
+            const int64_t ne0 = ncounts > 0 ? nval / ncounts : 0;
+            if (ne0 > 0 && in_cov->ne[0] == ne0 && in_cov->ne[1] > 0 && in_cov->ne[2] == ncounts) {
+                const int64_t ncov = ggml_nelements(in_cov);
+                e.cov.resize(ncov);
+                e.cov_rank = (int32_t) in_cov->ne[1];
+                if (in_cov->type == GGML_TYPE_BF16) {
+                    ggml_bf16_to_fp32_row((const ggml_bf16_t *) in_cov->data, e.cov.data(), ncov);
+                } else {
+                    std::memcpy(e.cov.data(), in_cov->data, (size_t) ncov * sizeof(float));
+                }
+            } else {
+                LOG_WRN("%s: ignoring mismatched in_cov shape for %s\n", __func__, name.c_str());
             }
         }
 

@@ -1054,6 +1054,102 @@ static int test_quantize_znq_rank1(bool verbose) {
     return num_failed;
 }
 
+static int test_quantize_znq_hessian_mxfp4(bool verbose) {
+    printf("Testing znq low-rank Hessian GPTQ + block-CD polish on MXFP4 weights\n");
+
+    int num_failed = 0;
+    const int64_t n_per_row = 512;
+    const int64_t nrows = 8;
+    const int32_t rank = 16;
+
+    // Generate smooth weights, round-trip through MXFP4 to produce realistic MXFP4 targets.
+    std::vector<float> raw_f32(nrows * n_per_row);
+    for (int64_t r = 0; r < nrows; ++r) {
+        for (int64_t j = 0; j < n_per_row; ++j) {
+            const float a = float(r * n_per_row + j);
+            raw_f32[r * n_per_row + j] = 0.03f * std::sin(0.13f * a) + 0.02f * std::cos(0.37f * a + 0.7f * float(r))
+                                       + 0.015f * std::sin(1.17f * a);
+        }
+    }
+    const size_t mx_bytes = ggml_row_size(GGML_TYPE_MXFP4, n_per_row) * (size_t) nrows;
+    std::vector<uint8_t> mx_buf(mx_bytes);
+    std::vector<float> src(nrows * n_per_row);
+    ggml_quantize_chunk(GGML_TYPE_MXFP4, raw_f32.data(), mx_buf.data(), 0, nrows, n_per_row, nullptr);
+    ggml_get_type_traits(GGML_TYPE_MXFP4)->to_float(mx_buf.data(), src.data(), nrows * n_per_row);
+
+    // Build correlated rank-16 + diagonal Hessian H = diag(var_diag) + U^T U.
+    std::vector<float> cov((size_t) rank * (size_t) n_per_row);
+    std::vector<float> ex2(n_per_row, 0.0f);
+    for (int32_t p = 0; p < rank; ++p) {
+        const float amp = 0.35f / std::sqrt(1.0f + 0.4f * float(p));
+        for (int64_t j = 0; j < n_per_row; ++j) {
+            const float u = amp * std::cos(0.019f * float((p + 1) * (j + 3)) + 0.31f * float(p));
+            cov[(size_t) p * (size_t) n_per_row + (size_t) j] = u;
+            ex2[j] += u * u;
+        }
+    }
+    std::vector<float> var_diag(n_per_row);
+    for (int64_t j = 0; j < n_per_row; ++j) {
+        var_diag[j] = 0.02f + 0.01f * float(j % 5);
+        ex2[j] += var_diag[j];
+    }
+
+    const ggml_type znq_types[] = {
+        GGML_TYPE_ZNQ2_S, GGML_TYPE_ZNQ2_SM, GGML_TYPE_ZNQ2_M, GGML_TYPE_ZNQ2_L,
+        GGML_TYPE_ZNQ3_S, GGML_TYPE_ZNQ3_SM, GGML_TYPE_ZNQ3_M, GGML_TYPE_ZNQ3_L,
+        GGML_TYPE_ZNQ4_S, GGML_TYPE_ZNQ4_SM, GGML_TYPE_ZNQ4_M, GGML_TYPE_ZNQ4_L,
+        GGML_TYPE_ZNQ5_S, GGML_TYPE_ZNQ6_M,  GGML_TYPE_ZNQ7_S,
+    };
+
+    for (ggml_type type : znq_types) {
+        const size_t nbytes = ggml_row_size(type, n_per_row) * (size_t) nrows;
+        std::vector<uint8_t> q_base(nbytes);
+        std::vector<uint8_t> q_hess(nbytes);
+        std::vector<float> dec_base(nrows * n_per_row);
+        std::vector<float> dec_hess(nrows * n_per_row);
+
+        ggml_quantize_chunk(type, src.data(), q_base.data(), 0, nrows, n_per_row, ex2.data());
+        ggml_quantize_chunk_with_hessian(type, src.data(), q_hess.data(), 0, nrows, n_per_row,
+                ex2.data(), nullptr, cov.data(), rank);
+
+        const auto * traits = ggml_get_type_traits(type);
+        traits->to_float(q_base.data(), dec_base.data(), nrows * n_per_row);
+        traits->to_float(q_hess.data(), dec_hess.data(), nrows * n_per_row);
+
+        auto calc_eoe = [&](const std::vector<float> & dec) {
+            double total = 0.0;
+            for (int64_t r = 0; r < nrows; ++r) {
+                double u_dot[16] = { 0.0 };
+                for (int64_t j = 0; j < n_per_row; ++j) {
+                    const double e = (double) dec[r * n_per_row + j] - (double) src[r * n_per_row + j];
+                    total += (double) var_diag[j] * e * e;
+                    for (int32_t p = 0; p < rank; ++p) {
+                        u_dot[p] += (double) cov[(size_t) p * (size_t) n_per_row + (size_t) j] * e;
+                    }
+                }
+                for (int32_t p = 0; p < rank; ++p) {
+                    total += u_dot[p] * u_dot[p];
+                }
+            }
+            return total;
+        };
+
+        const double eoe_base = calc_eoe(dec_base);
+        const double eoe_hess = calc_eoe(dec_hess);
+        const bool valid_ok  = ggml_validate_row_data(type, q_hess.data(), nbytes);
+        const bool finite_ok = std::all_of(dec_hess.begin(), dec_hess.end(), [](float v) { return std::isfinite(v); });
+        const bool improved  = eoe_hess < 0.5 * eoe_base;
+        const bool failed    = !valid_ok || !finite_ok || !improved;
+        num_failed += failed;
+        if (failed || verbose) {
+            printf("%7s mxfp4->znq: base=%.4e hess(r=%d)=%.4e (%.2fx) (%s)\n",
+                   ggml_type_name(type), eoe_base, rank, eoe_hess, eoe_base / eoe_hess, RESULT_STR[failed]);
+        }
+    }
+
+    return num_failed;
+}
+
 // Weights that are already ternary with one scale per 128 elements must survive a
 // PTQ1_0 round trip exactly. The scales are exact in fp16, so any difference is a codec bug.
 static int test_ptq1_0_roundtrip(bool verbose) {
@@ -1164,6 +1260,7 @@ int main(int argc, char * argv[]) {
     }
     num_failed += test_quantize_imatrix_degenerate(verbose);
     num_failed += test_quantize_znq_rank1(verbose);
+    num_failed += test_quantize_znq_hessian_mxfp4(verbose);
     num_failed += test_ptq1_0_roundtrip(verbose);
 
     if (num_failed || verbose) {

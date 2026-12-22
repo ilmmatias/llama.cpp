@@ -264,6 +264,7 @@ static int load_imatrix(const std::string & imatrix_file,
     std::vector<std::string> & imatrix_datasets,
     std::unordered_map<std::string, std::vector<float>> & values_data,
     std::unordered_map<std::string, std::vector<float>> & activations_data,
+    std::unordered_map<std::string, std::vector<float>> & cov_data,
     std::unordered_map<std::string, std::vector<float>> & statistics_data,
     std::vector<std::string> & statistics_schema,
     std::vector<common_imatrix_probe> & dkl_probes)
@@ -351,6 +352,23 @@ static int load_imatrix(const std::string & imatrix_file,
             }
         }
 
+        if (!entry.cov.empty() && entry.cov_rank > 0) {
+            const int64_t slice_elems = (int64_t) entry.cov_rank * ne0;
+            if ((int64_t) entry.cov.size() == ncounts * slice_elems) {
+                auto & cov = cov_data[name];
+                cov.resize(entry.cov.size(), 0.0f);
+                for (int64_t j = 0; j < ncounts; ++j) {
+                    const float count = (float) entry.counts[j];
+                    if (count > 0.0f) {
+                        const float inv_sqrt = 1.0f / std::sqrt(count);
+                        for (int64_t i = 0; i < slice_elems; ++i) {
+                            cov[j*slice_elems + i] = entry.cov[j*slice_elems + i] * inv_sqrt;
+                        }
+                    }
+                }
+            }
+        }
+
         if (!entry.stats.empty()) {
             statistics_data[name] = entry.stats;
         }
@@ -379,12 +397,13 @@ static int prepare_imatrix(const std::string & imatrix_file,
         const std::vector<std::string> & excluded_weights,
         std::unordered_map<std::string, std::vector<float>> & values_data,
         std::unordered_map<std::string, std::vector<float>> & activations_data,
+        std::unordered_map<std::string, std::vector<float>> & cov_data,
         std::unordered_map<std::string, std::vector<float>> & statistics_data,
         std::vector<std::string> & stats_schema,
         std::vector<common_imatrix_probe> & dkl_probes) {
     int m_last_call = -1;
     if (!imatrix_file.empty()) {
-        m_last_call = load_imatrix(imatrix_file, imatrix_dataset, values_data, activations_data, statistics_data, stats_schema, dkl_probes);
+        m_last_call = load_imatrix(imatrix_file, imatrix_dataset, values_data, activations_data, cov_data, statistics_data, stats_schema, dkl_probes);
     }
     if (values_data.empty()) {
         return m_last_call;
@@ -419,6 +438,14 @@ static int prepare_imatrix(const std::string & imatrix_file,
                     ++at;
                 }
             }
+            for (auto ct = cov_data.begin(); ct != cov_data.end();) {
+                auto pos = ct->first.find(name);
+                if (pos != std::string::npos) {
+                    ct = cov_data.erase(ct);
+                } else {
+                    ++ct;
+                }
+            }
             for (auto st = statistics_data.begin(); st != statistics_data.end();) {
                 auto pos = st->first.find(name);
                 if (pos != std::string::npos) {
@@ -432,6 +459,7 @@ static int prepare_imatrix(const std::string & imatrix_file,
     if (!included_weights.empty()) {
         std::unordered_map<std::string, std::vector<float>> tmp_values;
         std::unordered_map<std::string, std::vector<float>> tmp_activations;
+        std::unordered_map<std::string, std::vector<float>> tmp_cov;
         std::unordered_map<std::string, std::vector<float>> tmp_statistics;
         for (const auto & name : included_weights) {
             for (auto & e : values_data) {
@@ -446,6 +474,12 @@ static int prepare_imatrix(const std::string & imatrix_file,
                     tmp_activations.emplace(std::move(a));
                 }
             }
+            for (auto & c : cov_data) {
+                auto pos = c.first.find(name);
+                if (pos != std::string::npos) {
+                    tmp_cov.emplace(std::move(c));
+                }
+            }
             for (auto & s : statistics_data) {
                 auto pos = s.first.find(name);
                 if (pos != std::string::npos) {
@@ -455,6 +489,7 @@ static int prepare_imatrix(const std::string & imatrix_file,
         }
         values_data = std::move(tmp_values);
         activations_data = std::move(tmp_activations);
+        cov_data = std::move(tmp_cov);
         statistics_data = std::move(tmp_statistics);
     }
 
@@ -1096,13 +1131,15 @@ int llama_quantize(int argc, char ** argv) {
     std::vector<std::string> imatrix_datasets;
     std::unordered_map<std::string, std::vector<float>> values_data;
     std::unordered_map<std::string, std::vector<float>> activations_data;
+    std::unordered_map<std::string, std::vector<float>> cov_data;
     std::unordered_map<std::string, std::vector<float>> statistics_data;
     std::vector<std::string> stats_schema;
     std::vector<common_imatrix_probe> probes;
-    int m_last_call = prepare_imatrix(imatrix_file, imatrix_datasets, included_weights, excluded_weights, values_data, activations_data, statistics_data, stats_schema, probes);
+    int m_last_call = prepare_imatrix(imatrix_file, imatrix_datasets, included_weights, excluded_weights, values_data, activations_data, cov_data, statistics_data, stats_schema, probes);
 
     std::vector<llama_model_imatrix_data> vdata;
     std::vector<llama_model_imatrix_data> adata;
+    std::vector<llama_model_imatrix_data> cdata;
     std::vector<llama_model_imatrix_data> sdata;
     std::vector<const char *> sschema;
     std::vector<llama_model_tensor_override> tto;
@@ -1152,6 +1189,12 @@ int llama_quantize(int argc, char ** argv) {
         for (const auto & kv : activations_data) { adata.push_back({kv.first.c_str(), kv.second.data(), kv.second.size()}); }
         adata.push_back({nullptr, nullptr, 0});  // array terminator
         params.activations = adata.data();
+    }
+    if (!cov_data.empty()) {
+        cdata.reserve(cov_data.size() + 1);
+        for (const auto & kv : cov_data) { cdata.push_back({kv.first.c_str(), kv.second.data(), kv.second.size()}); }
+        cdata.push_back({nullptr, nullptr, 0});  // array terminator
+        params.cov_factors = cdata.data();
     }
     if (!statistics_data.empty()) {
         sdata.reserve(statistics_data.size() + 1);
