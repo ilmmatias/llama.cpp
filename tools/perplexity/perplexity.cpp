@@ -2049,6 +2049,9 @@ int llama_perplexity(int argc, char ** argv) {
         params.kv_unified = true;
     } else { // Perplexity & KL divergence
         params.n_parallel = std::max(1, params.n_batch / n_ctx);
+        if (params.n_parallel > 1) {
+            params.kv_unified = true;
+        }
     }
     params.n_ctx = params.n_parallel * n_ctx;
     params.n_batch = std::min(params.n_batch, params.n_ctx);
