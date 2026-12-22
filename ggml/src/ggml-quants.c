@@ -6391,6 +6391,10 @@ static bool znq_get_rank1_spec(enum ggml_type type, int * group, int * bits, int
     return false;
 }
 
+GGML_API bool ggml_znq_get_spec(enum ggml_type type, int * group, int * bits, int * sbits, const int8_t ** values) {
+    return znq_get_rank1_spec(type, group, bits, sbits, values);
+}
+
 enum { ZNQ_MAX_HESSIAN_RANK = 64 };
 
 enum znq_hessian_init_mode {

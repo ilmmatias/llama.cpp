@@ -3,6 +3,7 @@
 #include "llama-model-loader.h"
 #include "llama-ext.h"
 #include "llama-quant.h"
+#include "llama-quant-hip.h"
 
 #include <algorithm>
 #include <array>
@@ -856,6 +857,18 @@ static size_t llama_tensor_quantize_impl(ggml_type new_type,
     const int nthread
 ) {
     const size_t row_size = ggml_row_size(new_type, n_per_row);
+
+    if (imatrix && cov_factors && cov_rank > 0) {
+        size_t gpu_size = 0;
+        if (llama_quantize_znq_hip(
+                new_type, f32_data, new_data, first_row, nrows, nrows_per_expert, n_per_row,
+                imatrix, cov_factors, cov_rank, nthread, &gpu_size)) {
+            if (!ggml_validate_row_data(new_type, new_data, gpu_size)) {
+                throw std::runtime_error("quantized data validation failed");
+            }
+            return gpu_size;
+        }
+    }
 
     auto imatrix_for_row = [=](int64_t row_global) {
         return imatrix ? imatrix + (row_global / nrows_per_expert) * n_per_row : nullptr;

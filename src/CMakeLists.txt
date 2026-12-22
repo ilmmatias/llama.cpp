@@ -74,6 +74,28 @@ target_compile_features   (llama PRIVATE cxx_std_17) # don't bump
 find_package(Threads REQUIRED)
 target_link_libraries(llama PUBLIC ggml PRIVATE Threads::Threads)
 
+if (GGML_HIP)
+    if (AMDGPU_TARGETS AND NOT GPU_TARGETS)
+        set(GPU_TARGETS ${AMDGPU_TARGETS})
+    endif()
+    if (GPU_TARGETS AND NOT CMAKE_HIP_ARCHITECTURES)
+        set(CMAKE_HIP_ARCHITECTURES ${GPU_TARGETS})
+    endif()
+    find_package(hip QUIET)
+    if (hip_FOUND)
+        enable_language(HIP)
+        target_sources(llama PRIVATE llama-quant-hip.hip)
+        set_source_files_properties(llama-quant-hip.hip PROPERTIES
+            LANGUAGE HIP
+            SKIP_UNITY_BUILD_INCLUSION ON)
+        if (CMAKE_HIP_ARCHITECTURES)
+            set_target_properties(llama PROPERTIES HIP_ARCHITECTURES "${CMAKE_HIP_ARCHITECTURES}")
+        endif()
+        target_compile_definitions(llama PRIVATE LLAMA_QUANT_USE_HIP)
+        target_link_libraries(llama PRIVATE hip::host)
+    endif()
+endif()
+
 if (BUILD_SHARED_LIBS)
     set_target_properties(llama PROPERTIES POSITION_INDEPENDENT_CODE ON)
     target_compile_definitions(llama PRIVATE LLAMA_BUILD)
