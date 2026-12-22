@@ -25,6 +25,8 @@ extern "C" {
         ggml_backend_cpu_expert_cache_t cache, const struct ggml_tensor * op);
     typedef void (*ggml_backend_cpu_expert_cache_prepare_t)(
         ggml_backend_cpu_expert_cache_t cache, ggml_backend_sched_t sched, struct ggml_cgraph * graph);
+    typedef void (*ggml_backend_cpu_expert_cache_set_capture_act_t)(
+        ggml_backend_cpu_expert_cache_t cache, bool value);
     typedef bool (*ggml_backend_cpu_expert_cache_copy_t)(
         ggml_backend_cpu_expert_cache_t cache, ggml_backend_t backend, const struct ggml_tensor * src, struct ggml_tensor * dst);
     typedef void (*ggml_backend_cpu_expert_cache_warmup_t)(
@@ -203,6 +205,8 @@ extern "C" {
         ggml_backend_cpu_expert_cache_t cache, const struct ggml_tensor * op);
     GGML_BACKEND_API void ggml_backend_cpu_expert_cache_prepare(
         ggml_backend_cpu_expert_cache_t cache, ggml_backend_sched_t sched, struct ggml_cgraph * graph);
+    GGML_BACKEND_API void ggml_backend_cpu_expert_cache_set_capture_act(
+        ggml_backend_cpu_expert_cache_t cache, bool value);
     GGML_BACKEND_API bool ggml_backend_cpu_expert_cache_copy(
         ggml_backend_cpu_expert_cache_t cache, ggml_backend_t backend, const struct ggml_tensor * src, struct ggml_tensor * dst);
     GGML_BACKEND_API void ggml_backend_cpu_expert_cache_warmup(

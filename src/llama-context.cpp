@@ -173,6 +173,12 @@ static const llm_fused_op_probe llm_fused_op_conv_2d_dw_probe = {
     /*.n_tokens_per_seq =*/ 1,
 };
 
+static thread_local bool g_next_context_skip_logits = false;
+
+void llama_set_next_context_skip_logits(bool value) {
+    g_next_context_skip_logits = value;
+}
+
 llama_context::llama_context(
         const llama_model & model,
               llama_context_params params) :
@@ -219,6 +225,7 @@ llama_context::llama_context(
     cparams.yarn_beta_fast          = params.yarn_beta_fast   >= 0.0f ? params.yarn_beta_fast   : hparams.yarn_beta_fast;
     cparams.yarn_beta_slow          = params.yarn_beta_slow   >= 0.0f ? params.yarn_beta_slow   : hparams.yarn_beta_slow;
     cparams.embeddings              = params.embeddings;
+    cparams.skip_logits             = g_next_context_skip_logits;
     cparams.embeddings_input_dev    = false;
     cparams.embeddings_nextn        = false;
     cparams.embeddings_nextn_masked = false;
@@ -2235,7 +2242,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         }
 
         if (moe_cache) {
-            moe_cache->prepare(sched.get(), cparams.cb_eval == nullptr ? gf : nullptr);
+            moe_cache->prepare(sched.get(), (cparams.cb_eval == nullptr || moe_cache->capture_act()) ? gf : nullptr);
         }
 
         if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
@@ -3066,7 +3073,7 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
     const auto n_embd_out   = hparams.n_embd_out();
     const auto n_embd_nextn = hparams.n_embd_nextn();
 
-    bool has_logits     = !cparams.embeddings || graph_has_logits;
+    bool has_logits     = !cparams.skip_logits && (!cparams.embeddings || graph_has_logits);
     bool has_embd       = cparams.embeddings;
     bool has_embd_nextn = cparams.embeddings_nextn;
 
@@ -5766,6 +5773,19 @@ bool llama_attach_moe_cache(struct llama_context * ctx, const struct llama_conte
     } catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: failed to attach expert cache: %s\n", __func__, err.what());
         return false;
+    }
+}
+
+void llama_context::set_moe_cache_capture_act(bool value) {
+    if (moe_cache) {
+        moe_cache->set_capture_act(value);
+        gf_res_prev_active = nullptr;
+    }
+}
+
+void llama_set_moe_cache_capture_act(struct llama_context * ctx, bool value) {
+    if (ctx != nullptr) {
+        ctx->set_moe_cache_capture_act(value);
     }
 }
 

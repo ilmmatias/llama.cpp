@@ -830,6 +830,9 @@ static void * ggml_backend_cpu_get_proc_address(ggml_backend_reg_t reg, const ch
     if (strcmp(name, "ggml_backend_cpu_expert_cache_prepare") == 0) {
         return (void *) ggml_backend_cpu_expert_cache_prepare;
     }
+    if (strcmp(name, "ggml_backend_cpu_expert_cache_set_capture_act") == 0) {
+        return (void *) ggml_backend_cpu_expert_cache_set_capture_act;
+    }
     if (strcmp(name, "ggml_backend_cpu_expert_cache_copy") == 0) {
         return (void *) ggml_backend_cpu_expert_cache_copy;
     }

@@ -142,12 +142,14 @@ struct llama_moe_cache::impl {
     ggml_backend_cpu_expert_cache_device_t cache_device = nullptr;
     ggml_backend_cpu_expert_cache_device_t cache_offload_device = nullptr;
     ggml_backend_cpu_expert_cache_prepare_t cache_prepare = nullptr;
+    ggml_backend_cpu_expert_cache_set_capture_act_t cache_set_capture_act = nullptr;
     ggml_backend_cpu_expert_cache_copy_t cache_copy = nullptr;
     ggml_backend_cpu_expert_cache_warmup_t cache_warmup = nullptr;
     ggml_backend_cpu_expert_cache_memory_t cache_memory = nullptr;
     ggml_backend_cpu_expert_cache_nvme_memory_t cache_nvme_memory = nullptr;
     bool has_nvme = false;
     bool warmup_done = false;
+    bool capture_act_enabled = false;
     std::unique_ptr<ggml_backend_cpu_expert_cache, ggml_backend_cpu_expert_cache_free_t> root{nullptr, nullptr};
 
     impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, ggml_backend_t backend_cpu,
@@ -221,6 +223,7 @@ struct llama_moe_cache::impl {
         cache_device = llama_moe_cache_proc<ggml_backend_cpu_expert_cache_device_t>(reg, "ggml_backend_cpu_expert_cache_device");
         cache_offload_device = llama_moe_cache_proc<ggml_backend_cpu_expert_cache_device_t>(reg, "ggml_backend_cpu_expert_cache_offload_device");
         cache_prepare = llama_moe_cache_proc<ggml_backend_cpu_expert_cache_prepare_t>(reg, "ggml_backend_cpu_expert_cache_prepare");
+        cache_set_capture_act = llama_moe_cache_proc<ggml_backend_cpu_expert_cache_set_capture_act_t>(reg, "ggml_backend_cpu_expert_cache_set_capture_act");
         cache_copy = llama_moe_cache_proc<ggml_backend_cpu_expert_cache_copy_t>(reg, "ggml_backend_cpu_expert_cache_copy");
         cache_warmup = llama_moe_cache_proc<ggml_backend_cpu_expert_cache_warmup_t>(reg, "ggml_backend_cpu_expert_cache_warmup");
         cache_memory = llama_moe_cache_proc<ggml_backend_cpu_expert_cache_memory_t>(reg, "ggml_backend_cpu_expert_cache_memory");
@@ -333,6 +336,17 @@ void llama_moe_cache::prepare(ggml_backend_sched_t sched, ggml_cgraph * graph) {
     if (pimpl->root) {
         pimpl->cache_prepare(pimpl->root.get(), sched, graph);
     }
+}
+
+void llama_moe_cache::set_capture_act(bool value) {
+    pimpl->capture_act_enabled = value;
+    if (pimpl->root && pimpl->cache_set_capture_act) {
+        pimpl->cache_set_capture_act(pimpl->root.get(), value);
+    }
+}
+
+bool llama_moe_cache::capture_act() const {
+    return pimpl->capture_act_enabled;
 }
 
 void llama_moe_cache::warmup() {

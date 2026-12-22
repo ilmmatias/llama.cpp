@@ -248,8 +248,11 @@ struct expert_cache_layer {
     bool active_prefill_hits_f16 = false;
     bool active_prefill_waited = false;
     bool active_prefill_scattered = false;
+    bool active_prefill_capture_act = false;
     int64_t active_prefill_n_tokens = 0;
     int64_t active_prefill_n_ids = 0;
+    size_t active_prefill_hit_act_byte_base = 0;
+    size_t active_prefill_miss_act_byte_base = 0;
     std::vector<uint64_t> active_hit_masks;
     std::vector<int32_t> merge_routes;
     ggml_backend_event_t reads_done = nullptr;
@@ -1126,6 +1129,10 @@ public:
 
     bool is_valid() const { return valid; }
     void set_nvme_store(nvme_expert_cache * store) { nvme_store = store; }
+    void set_capture_act(bool value) {
+        std::lock_guard<std::mutex> lock(state_mutex);
+        capture_act = value;
+    }
     ggml_backend_dev_t get_device() const { return ggml_backend_get_device(compute_backend); }
     uint64_t hits() const { return gpu_hits.load(std::memory_order_relaxed); }
 
@@ -1329,6 +1336,9 @@ public:
                 }
             }
             discover_locked(layer, down);
+            if (capture_act) {
+                continue;
+            }
             if (down->src[2]->ne[1] > GGML_CPU_EXPERT_CACHE_MAX_TOKENS) {
                 continue;
             }
@@ -1680,13 +1690,29 @@ public:
             }
         };
 
+        const bool do_capture_act =
+            layer.active_prefill_capture_act &&
+            op->src[1] != nullptr &&
+            op->src[1]->type == GGML_TYPE_F32 &&
+            op->src[1]->ne[0] == layer.ffn_dim &&
+            op->src[1]->ne[1] == n_ids &&
+            op->src[1]->ne[2] == n_tokens;
+        const size_t act_row_bytes = (size_t) layer.ffn_dim * sizeof(float);
+        const uint8_t * act_hit_base  = do_capture_act ? src_base + layer.active_prefill_hit_act_byte_base  : nullptr;
+        const uint8_t * act_miss_base = do_capture_act ? src_base + layer.active_prefill_miss_act_byte_base : nullptr;
+        uint8_t * act_dst_base = do_capture_act ? (uint8_t *) op->src[1]->data : nullptr;
+        const size_t act_nb1 = do_capture_act ? op->src[1]->nb[1] : 0;
+        const size_t act_nb2 = do_capture_act ? op->src[1]->nb[2] : 0;
+
         size_t miss_src_byte_base = 0;
         if (layer.active_prefill_native_hits) {
             const bool hits_f16 = layer.active_prefill_hits_f16;
             const size_t hit_row_bytes = hits_f16 ? (size_t) out_dim * sizeof(uint16_t) : output_row_bytes;
             const uint64_t all_mask = n_ids >= 64 ? ~UINT64_C(0) : ((UINT64_C(1) << n_ids) - 1);
             const bool contiguous_slots = nb1_out == output_row_bytes;
+            const bool contiguous_act_slots = do_capture_act && act_nb1 == act_row_bytes;
             const size_t tok_src_bytes = (size_t) n_ids * hit_row_bytes;
+            const size_t act_tok_src_bytes = (size_t) n_ids * act_row_bytes;
             for (int64_t token = ith; token < n_tokens; token += nth) {
                 const uint64_t mask = layer.active_hit_masks[(size_t) token];
                 if (mask == 0) {
@@ -1719,6 +1745,21 @@ public:
                                tok_src + (size_t) id * hit_row_bytes, hit_row_bytes);
                     }
                 }
+                if (do_capture_act) {
+                    const uint8_t * act_tok_src = act_hit_base + (size_t) token * act_tok_src_bytes;
+                    uint8_t * act_tok_dst = act_dst_base + (size_t) token * act_nb2;
+                    if (contiguous_act_slots && mask == all_mask) {
+                        memcpy(act_tok_dst, act_tok_src, act_tok_src_bytes);
+                    } else {
+                        uint64_t m = mask;
+                        while (m != 0) {
+                            const int id = __builtin_ctzll(m);
+                            m &= m - 1;
+                            memcpy(act_tok_dst + (size_t) id * act_nb1,
+                                   act_tok_src + (size_t) id * act_row_bytes, act_row_bytes);
+                        }
+                    }
+                }
             }
             miss_src_byte_base = (size_t) n_tokens * tok_src_bytes;
         }
@@ -1733,6 +1774,10 @@ public:
             const size_t id    = (size_t) route % (size_t) op->ne[1];
             memcpy(dst_base + id * nb1_out + token * nb2_out,
                    src_base + miss_src_byte_base + i * output_row_bytes, output_row_bytes);
+            if (do_capture_act) {
+                memcpy(act_dst_base + id * act_nb1 + token * act_nb2,
+                       act_miss_base + i * act_row_bytes, act_row_bytes);
+            }
         }
 
         if (ith == 0) {
@@ -2645,12 +2690,18 @@ private:
             if (route_buffer != nullptr) {
                 route_ptr = ggml_backend_buffer_get_base(route_buffer);
                 route_size = size;
+                if (copy_bytes > 0) {
+                    memcpy(route_ptr, saved.data(), copy_bytes);
+                }
                 return true;
             }
         }
         route_fallback.resize(size);
         route_ptr = route_fallback.data();
         route_size = size;
+        if (copy_bytes > 0) {
+            memcpy(route_ptr, saved.data(), copy_bytes);
+        }
         return route_ptr != nullptr;
     }
 
@@ -2676,8 +2727,11 @@ private:
         layer.active_prefill_hits_f16 = false;
         layer.active_prefill_waited = false;
         layer.active_prefill_scattered = false;
+        layer.active_prefill_capture_act = false;
         layer.active_prefill_n_tokens = 0;
         layer.active_prefill_n_ids = 0;
+        layer.active_prefill_hit_act_byte_base = 0;
+        layer.active_prefill_miss_act_byte_base = 0;
         layer.active_hit_masks.clear();
 
         const bool projection = layer.projection_only;
@@ -2688,6 +2742,11 @@ private:
             if (run_prefill_stream_locked(layer, ids, op)) {
                 return;
             }
+        }
+        if (capture_act) {
+            // Small-batch GPU template path does not capture down->src[1] activations;
+            // fall back to CPU so host intermediates stay exact.
+            return;
         }
 
         for (int64_t token = 0; token < ids->ne[1]; ++token) {
@@ -3544,11 +3603,15 @@ private:
         expert_cache_layer * layer = nullptr;
         bool has_hits = false;
         bool hits_f16 = false;
+        bool capture_act = false;
         int64_t n_tokens = 0;
         int64_t n_ids = 0;
         int64_t hits_chunk_tokens = 256;
         size_t input_row_bytes = 0;
         size_t output_row_bytes = 0;
+        size_t act_row_bytes = 0;
+        size_t hit_act_byte_base = 0;
+        size_t miss_act_byte_base = 0;
         const int32_t * pinned_hit_slot_ids = nullptr;
 
         std::vector<int32_t> miss_experts;
@@ -3604,6 +3667,7 @@ private:
         ggml_type reserved_down_type = GGML_TYPE_COUNT;
         bool reserved_has_gate_up = false;
         bool reserved_is_relu_sqr = false;
+        bool reserved_capture_act = false;
 
         ggml_gallocr_t hits_graph_alloc = nullptr;
         ggml_context * hits_graph_ctx = nullptr;
@@ -3617,6 +3681,7 @@ private:
         bool hits_reserved_has_gate_up = false;
         bool hits_reserved_is_relu_sqr = false;
         bool hits_reserved_f16 = false;
+        bool hits_reserved_capture_act = false;
 
         std::thread dispatch_thread;
         std::mutex dispatch_mutex;
@@ -3836,8 +3901,10 @@ private:
             int64_t n_ids,
             int64_t n_chunk_tokens,
             bool cast_f16,
+            bool want_act,
             ggml_tensor * & out_input,
             ggml_tensor * & out_ids,
+            ggml_tensor * & out_act,
             ggml_tensor * & out_result) {
         ggml_reset(ctx);
         out_ids   = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_ids, n_chunk_tokens);
@@ -3867,6 +3934,10 @@ private:
         if (!layer.is_relu_sqr) {
             memcpy(act->op_params, layer.glu_params.data(), GGML_MAX_OP_PARAMS);
         }
+        out_act = act;
+        if (want_act) {
+            ggml_set_output(act);
+        }
 
         ggml_tensor * down_out = ggml_mul_mat_id(ctx, layer.cache_down, act, out_ids);
         memcpy(down_out->op_params, layer.down_params.data(), GGML_MAX_OP_PARAMS);
@@ -3882,11 +3953,13 @@ private:
             ggml_context * ctx,
             ggml_tensor * x_all,
             int64_t k_tokens,
+            bool want_act,
             void * w_gate_up_data, ggml_backend_buffer_t w_gate_up_buf,
             void * w_gate_data,    ggml_backend_buffer_t w_gate_buf,
             void * w_up_data,      ggml_backend_buffer_t w_up_buf,
             void * w_down_data,    ggml_backend_buffer_t w_down_buf,
             ggml_tensor * & out_tok_ids,
+            ggml_tensor * & out_act,
             ggml_tensor * & out_result) {
         ggml_reset(ctx);
         out_tok_ids = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, k_tokens);
@@ -3926,6 +3999,10 @@ private:
         if (!layer.is_relu_sqr) {
             memcpy(act->op_params, layer.glu_params.data(), GGML_MAX_OP_PARAMS);
         }
+        out_act = act;
+        if (want_act) {
+            ggml_set_output(act);
+        }
 
         ggml_tensor * w_d = ggml_new_tensor_2d(ctx, layer.down->type, layer.down->ne[0], layer.down->ne[1]);
         w_d->data   = w_down_data;
@@ -3945,6 +4022,9 @@ private:
             size_t out_byte_base,
             size_t out_row_offset,
             size_t output_row_bytes,
+            bool want_act,
+            size_t act_byte_base,
+            size_t act_row_bytes,
             void * w_gate_up_data, ggml_backend_buffer_t w_gate_up_buf,
             void * w_gate_data,    ggml_backend_buffer_t w_gate_buf,
             void * w_up_data,      ggml_backend_buffer_t w_up_buf,
@@ -3953,14 +4033,15 @@ private:
         for (int64_t off = 0; off < n_toks; off += prefill_ring_state::MAX_CHUNK_K) {
             const int64_t k = std::min<int64_t>(prefill_ring_state::MAX_CHUNK_K, n_toks - off);
             ggml_tensor * tok_ids = nullptr;
+            ggml_tensor * out_act = nullptr;
             ggml_tensor * out_res = nullptr;
             ggml_cgraph * graph = build_prefill_expert_graph(
-                    layer, r.graph_ctx, r.x_all, k,
+                    layer, r.graph_ctx, r.x_all, k, want_act,
                     w_gate_up_data, w_gate_up_buf,
                     w_gate_data,    w_gate_buf,
                     w_up_data,      w_up_buf,
                     w_down_data,    w_down_buf,
-                    tok_ids, out_res);
+                    tok_ids, out_act, out_res);
             if (!ggml_gallocr_alloc_graph(r.graph_alloc, graph)) {
                 return false;
             }
@@ -3985,6 +4066,10 @@ private:
             const size_t row_off = out_row_offset + (size_t) off;
             ggml_backend_tensor_get_async(compute_backend, out_res,
                     (uint8_t *) output_ptr + out_byte_base + row_off * output_row_bytes, 0, (size_t) k * output_row_bytes);
+            if (want_act && out_act != nullptr) {
+                ggml_backend_tensor_get_async(compute_backend, out_act,
+                        (uint8_t *) output_ptr + act_byte_base + row_off * act_row_bytes, 0, (size_t) k * act_row_bytes);
+            }
         }
         return true;
     }
@@ -4035,9 +4120,10 @@ private:
                     const int64_t chunk = std::min<int64_t>(job.hits_chunk_tokens, job.n_tokens - tok_off);
                     ggml_tensor * hits_x   = nullptr;
                     ggml_tensor * hits_ids = nullptr;
+                    ggml_tensor * hits_act = nullptr;
                     ggml_tensor * hits_out = nullptr;
                     ggml_cgraph * graph = build_prefill_hits_graph(
-                            layer, r.hits_graph_ctx, job.n_ids, chunk, job.hits_f16, hits_x, hits_ids, hits_out);
+                            layer, r.hits_graph_ctx, job.n_ids, chunk, job.hits_f16, job.capture_act, hits_x, hits_ids, hits_act, hits_out);
                     if (!ggml_gallocr_alloc_graph(r.hits_graph_alloc, graph)) {
                         ok = false;
                         break;
@@ -4067,6 +4153,11 @@ private:
                     ggml_backend_tensor_get_async(compute_backend, hits_out,
                             (uint8_t *) output_ptr + ids_off * hit_row_bytes,
                             0, (size_t) chunk * (size_t) job.n_ids * hit_row_bytes);
+                    if (job.capture_act && hits_act != nullptr) {
+                        ggml_backend_tensor_get_async(compute_backend, hits_act,
+                                (uint8_t *) output_ptr + job.hit_act_byte_base + ids_off * job.act_row_bytes,
+                                0, (size_t) chunk * (size_t) job.n_ids * job.act_row_bytes);
+                    }
                 }
                 if (ok) {
                     std::lock_guard<std::mutex> lock(state_mutex);
@@ -4121,6 +4212,7 @@ private:
                     if (!run_prefill_expert_locked(
                             layer, job.pinned_miss_tok_ids + row_off, job.counts[(size_t) e],
                             job.miss_out_byte_base, row_off, job.output_row_bytes,
+                            job.capture_act, job.miss_act_byte_base, job.act_row_bytes,
                             w_gu, r.vram_buffer,
                             w_g,  r.vram_buffer,
                             w_u,  r.vram_buffer,
@@ -4339,7 +4431,7 @@ private:
         return true;
     }
 
-    bool ensure_prefill_hits_graph_locked(const expert_cache_layer & layer, int64_t n_ids, int64_t max_chunk_tokens, bool cast_f16) {
+    bool ensure_prefill_hits_graph_locked(const expert_cache_layer & layer, int64_t n_ids, int64_t max_chunk_tokens, bool cast_f16, bool want_act) {
         auto & r = prefill_ring;
         const bool has_gu = layer.cache_gate_up != nullptr;
         const ggml_type gtype = has_gu ? layer.cache_gate_up->type : (layer.cache_gate ? layer.cache_gate->type : layer.cache_up->type);
@@ -4354,7 +4446,8 @@ private:
             r.hits_reserved_is_relu_sqr == layer.is_relu_sqr &&
             r.hits_reserved_gate_type == gtype &&
             r.hits_reserved_down_type == dtype &&
-            r.hits_reserved_f16 == cast_f16) {
+            r.hits_reserved_f16 == cast_f16 &&
+            r.hits_reserved_capture_act == want_act) {
             return true;
         }
         if (r.hits_graph_ctx == nullptr) {
@@ -4372,9 +4465,10 @@ private:
         ggml_backend_synchronize(compute_backend);
         ggml_tensor * hits_x   = nullptr;
         ggml_tensor * hits_ids = nullptr;
+        ggml_tensor * hits_act = nullptr;
         ggml_tensor * hits_out = nullptr;
         ggml_cgraph * graph = build_prefill_hits_graph(
-                layer, r.hits_graph_ctx, n_ids, max_chunk_tokens, cast_f16, hits_x, hits_ids, hits_out);
+                layer, r.hits_graph_ctx, n_ids, max_chunk_tokens, cast_f16, want_act, hits_x, hits_ids, hits_act, hits_out);
         for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
             if (!ggml_backend_supports_op(compute_backend, ggml_graph_node(graph, i))) {
                 return false;
@@ -4393,10 +4487,11 @@ private:
         r.hits_reserved_gate_type    = gtype;
         r.hits_reserved_down_type    = dtype;
         r.hits_reserved_f16          = cast_f16;
+        r.hits_reserved_capture_act  = want_act;
         return true;
     }
 
-    bool ensure_prefill_graph_locked(const expert_cache_layer & layer) {
+    bool ensure_prefill_graph_locked(const expert_cache_layer & layer, bool want_act) {
         auto & r = prefill_ring;
         const bool has_gu = layer.gate_up != nullptr;
         const ggml_type gtype = has_gu ? layer.gate_up->type : (layer.gate ? layer.gate->type : layer.up->type);
@@ -4408,7 +4503,8 @@ private:
             r.reserved_has_gate_up == has_gu &&
             r.reserved_is_relu_sqr == layer.is_relu_sqr &&
             r.reserved_gate_type == gtype &&
-            r.reserved_down_type == dtype) {
+            r.reserved_down_type == dtype &&
+            r.reserved_capture_act == want_act) {
             return true;
         }
         if (r.graph_ctx == nullptr) {
@@ -4425,14 +4521,15 @@ private:
         }
         ggml_backend_synchronize(compute_backend);
         ggml_tensor * tok_ids = nullptr;
+        ggml_tensor * out_act = nullptr;
         ggml_tensor * out_res = nullptr;
         ggml_cgraph * graph = build_prefill_expert_graph(
-                layer, r.graph_ctx, r.x_all, prefill_ring_state::MAX_CHUNK_K,
+                layer, r.graph_ctx, r.x_all, prefill_ring_state::MAX_CHUNK_K, want_act,
                 layer.cache_gate_up ? layer.cache_gate_up->data : nullptr, layer.cache_gate_up ? layer.cache_gate_up->buffer : nullptr,
                 layer.cache_gate    ? layer.cache_gate->data    : nullptr, layer.cache_gate    ? layer.cache_gate->buffer    : nullptr,
                 layer.cache_up      ? layer.cache_up->data      : nullptr, layer.cache_up      ? layer.cache_up->buffer      : nullptr,
                 layer.cache_down->data, layer.cache_down->buffer,
-                tok_ids, out_res);
+                tok_ids, out_act, out_res);
         for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
             if (!ggml_backend_supports_op(compute_backend, ggml_graph_node(graph, i))) {
                 return false;
@@ -4448,6 +4545,7 @@ private:
         r.reserved_is_relu_sqr = layer.is_relu_sqr;
         r.reserved_gate_type   = gtype;
         r.reserved_down_type   = dtype;
+        r.reserved_capture_act = want_act;
         return true;
     }
 
@@ -4611,15 +4709,16 @@ private:
         if (!ensure_prefill_ring_locked(layer, n_tokens, need_miss_ring)) {
             return false;
         }
+        const bool want_act = capture_act;
         if (has_hits) {
-            while (!ensure_prefill_hits_graph_locked(layer, n_ids, chunk_tokens, hits_f16)) {
+            while (!ensure_prefill_hits_graph_locked(layer, n_ids, chunk_tokens, hits_f16, want_act)) {
                 if (chunk_tokens <= 256) {
                     return false;
                 }
                 chunk_tokens = std::max<int64_t>(256, chunk_tokens / 2);
             }
         }
-        if (need_miss_ring && !ensure_prefill_graph_locked(layer)) {
+        if (need_miss_ring && !ensure_prefill_graph_locked(layer, want_act)) {
             return false;
         }
 
@@ -4649,8 +4748,11 @@ private:
         layer.active_hits = (int) (hit_routes + miss_routes);
         layer.active_prefill_native_hits = has_hits;
         layer.active_prefill_hits_f16 = hits_f16;
+        layer.active_prefill_capture_act = want_act;
         layer.active_prefill_n_tokens = n_tokens;
         layer.active_prefill_n_ids = n_ids;
+        layer.active_prefill_hit_act_byte_base  = hit_act_byte_base;
+        layer.active_prefill_miss_act_byte_base = miss_act_byte_base;
 
         const bool src1_is_f32 = op->src[1]->type == GGML_TYPE_F32;
         const uint8_t * src1_base = (const uint8_t *) op->src[1]->data;
@@ -4694,11 +4796,15 @@ private:
         job.layer               = &layer;
         job.has_hits            = has_hits;
         job.hits_f16            = hits_f16;
+        job.capture_act         = want_act;
         job.n_tokens            = n_tokens;
         job.n_ids               = n_ids;
         job.hits_chunk_tokens   = chunk_tokens;
         job.input_row_bytes     = input_row_bytes;
         job.output_row_bytes    = output_row_bytes;
+        job.act_row_bytes       = act_row_bytes;
+        job.hit_act_byte_base   = hit_act_byte_base;
+        job.miss_act_byte_base  = miss_act_byte_base;
         job.pinned_hit_slot_ids = pinned_hit_slot_ids;
         job.miss_experts        = std::move(gpu_misses);
         job.counts              = std::move(counts);
@@ -4789,6 +4895,7 @@ private:
     std::unique_ptr<expert_cache_merge> merge;
     bool valid = false;
     bool host_intermediates = false;
+    bool capture_act = false;
     std::atomic<uint64_t> gpu_hits{0};
     std::unordered_set<const ggml_tensor *> registered;
 
@@ -5059,6 +5166,15 @@ extern "C" void ggml_backend_cpu_expert_cache_prepare(
     if (cache) {
         for (const auto & entry : cache->devices) {
             entry->prepare(sched, graph);
+        }
+    }
+}
+
+extern "C" void ggml_backend_cpu_expert_cache_set_capture_act(
+        ggml_backend_cpu_expert_cache_t cache, bool value) {
+    if (cache) {
+        for (const auto & entry : cache->devices) {
+            entry->set_capture_act(value);
         }
     }
 }

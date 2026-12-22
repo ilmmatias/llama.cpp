@@ -801,6 +801,7 @@ struct common_params {
     int32_t i_chunk        =  0; // start processing from this chunk
     int8_t  imat_dat       =  0; // whether the legacy imatrix.dat format should be output (gguf <= 0 < dat)
     int32_t n_probe_chunks =  2; // chunks the dkl probe scores per tensor
+    int32_t cov_rank       =  0; // low-rank activation covariance sketch rank for Hessian polish (0 = disabled, max 64)
 
     bool process_output         = false; // collect data for the output tensor
     bool compute_ppl            = true;  // whether to compute perplexity

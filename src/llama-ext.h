@@ -154,6 +154,14 @@ LLAMA_API llama_memory_breakdown llama_get_memory_breakdown(const struct llama_c
 // A target without a cache is a no-op. Returns false for invalid attachments.
 LLAMA_API bool llama_attach_moe_cache(struct llama_context * ctx, const struct llama_context * ctx_target);
 
+// Allow the MoE expert cache hybrid GPU+CPU prefill path to run while cb_eval is attached
+// by scattering GPU-computed FFN activations back into down->src[1] before cb_eval runs.
+LLAMA_API void llama_set_moe_cache_capture_act(struct llama_context * ctx, bool value);
+
+// Omit the LM head (output.weight) and logits buffers when creating contexts on this thread
+// while keeping all tokens active through every transformer layer (e.g. llama-imatrix --no-ppl).
+LLAMA_API void llama_set_next_context_skip_logits(bool value);
+
 // RAM that the system can give without swapping: MemAvailable, or less under a cgroup memory limit, 0 if unknown
 LLAMA_API size_t llama_get_memory_available();
 

@@ -221,6 +221,8 @@ struct llama_context {
 
     llama_test_moe_cache_borrow_info moe_cache_borrow_info(ggml_backend_dev_t dev) const;
 
+    void set_moe_cache_capture_act(bool value);
+
     size_t moe_cache_borrow_size(ggml_backend_dev_t dev) const;
 
     // whether this context allows sched_shared_parent, as the parent or as the child

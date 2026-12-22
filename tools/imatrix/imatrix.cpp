@@ -10,13 +10,16 @@
 #include "../../src/llama-ext.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cinttypes>
 #include <climits>
 #include <clocale>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -25,6 +28,11 @@
 #include <set>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
+
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#endif
 
 #if defined(_MSC_VER)
 #pragma warning(disable: 4244 4267) // possible loss of data
@@ -36,15 +44,543 @@ static void print_usage(int, char ** argv) {
             "       -m model.gguf -f some-text.txt [-o imatrix.gguf] [--output-format {gguf,dat}] [--no-ppl] \\\n"
             "       [--process-output] [--nextn] [--model-draft draft.gguf] [--chunk 123] [--save-frequency 0] \\\n"
             "       [--output-frequency 10] [--in-file imatrix-prev-0.gguf,imatrix-prev-1.gguf,...] \\\n"
-            "       [--parse-special] [--show-statistics] [--dkl-probe] [--probe-chunks 2] [...]\n" , argv[0]);
+            "       [--parse-special] [--show-statistics] [--dkl-probe] [--probe-chunks 2] [--cov-rank 0] [...]\n" , argv[0]);
     LOG("\n");
 }
 
 struct Stats {
     std::vector<float>   activations;
     std::vector<float>   values;
+    std::vector<float>   cov;      // [n_mat, cov_rank, ne0], unnormalized sqrt(lambda) * v
+    std::vector<uint8_t> cov_orth; // [n_mat], 1 if rows of cov[m] are mutually orthogonal from cov_fd_compress
+    int32_t              cov_rank = 0;
+    uint64_t             cov_seed = 0x9e3779b97f4a7c15ull;
     std::vector<int64_t> counts;
 };
+
+// Cyclic Jacobi eigensolver for small symmetric positive semi-definite matrices (n <= 128).
+// Overwrites A with diagonal eigenvalues; V (column-major: col k is eigenvector k, V[i*n + k]) holds eigenvectors.
+static void cov_jacobi_eigh(int n, std::vector<double> & A, std::vector<double> & V, std::vector<double> & evals) {
+    V.assign((size_t) n * (size_t) n, 0.0);
+    for (int i = 0; i < n; ++i) {
+        V[(size_t) i * (size_t) n + (size_t) i] = 1.0;
+    }
+
+    double max_diag = 0.0;
+    for (int i = 0; i < n; ++i) {
+        max_diag = std::max(max_diag, std::abs(A[(size_t) i * (size_t) n + (size_t) i]));
+    }
+    const double tol = 1e-13 * (max_diag > 0.0 ? max_diag : 1.0);
+
+    for (int sweep = 0; sweep < 50; ++sweep) {
+        double max_off = 0.0;
+        for (int p = 0; p < n - 1; ++p) {
+            for (int q = p + 1; q < n; ++q) {
+                const double apq = A[(size_t) p * (size_t) n + (size_t) q];
+                max_off = std::max(max_off, std::abs(apq));
+                if (std::abs(apq) <= tol) { continue; }
+
+                const double app = A[(size_t) p * (size_t) n + (size_t) p];
+                const double aqq = A[(size_t) q * (size_t) n + (size_t) q];
+                const double tau = (aqq - app) / (2.0 * apq);
+                const double t   = tau >= 0.0
+                    ?  1.0 / (tau + std::sqrt(1.0 + tau * tau))
+                    : -1.0 / (-tau + std::sqrt(1.0 + tau * tau));
+                const double c = 1.0 / std::sqrt(1.0 + t * t);
+                const double s = t * c;
+
+                A[(size_t) p * (size_t) n + (size_t) p] = app - t * apq;
+                A[(size_t) q * (size_t) n + (size_t) q] = aqq + t * apq;
+                A[(size_t) p * (size_t) n + (size_t) q] = 0.0;
+                A[(size_t) q * (size_t) n + (size_t) p] = 0.0;
+
+                for (int k = 0; k < n; ++k) {
+                    if (k == p || k == q) { continue; }
+                    const double akp = A[(size_t) k * (size_t) n + (size_t) p];
+                    const double akq = A[(size_t) k * (size_t) n + (size_t) q];
+                    const double np  = c * akp - s * akq;
+                    const double nq  = s * akp + c * akq;
+                    A[(size_t) k * (size_t) n + (size_t) p] = np;
+                    A[(size_t) p * (size_t) n + (size_t) k] = np;
+                    A[(size_t) k * (size_t) n + (size_t) q] = nq;
+                    A[(size_t) q * (size_t) n + (size_t) k] = nq;
+                }
+                for (int k = 0; k < n; ++k) {
+                    const double vkp = V[(size_t) k * (size_t) n + (size_t) p];
+                    const double vkq = V[(size_t) k * (size_t) n + (size_t) q];
+                    V[(size_t) k * (size_t) n + (size_t) p] = c * vkp - s * vkq;
+                    V[(size_t) k * (size_t) n + (size_t) q] = s * vkp + c * vkq;
+                }
+            }
+        }
+        if (max_off <= tol) { break; }
+    }
+
+    evals.resize(n);
+    for (int i = 0; i < n; ++i) {
+        evals[i] = A[(size_t) i * (size_t) n + (size_t) i];
+    }
+}
+
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+static bool imatrix_has_avx512f() {
+    static const bool has = __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("fma");
+    return has;
+}
+
+static bool imatrix_has_avx2() {
+    static const bool has = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
+    return has;
+}
+
+__attribute__((target("avx512f,fma")))
+static double cov_dot_avx512(const float * GGML_RESTRICT a, const float * GGML_RESTRICT b, int64_t n) {
+    int64_t j = 0;
+    __m512 s0 = _mm512_setzero_ps();
+    __m512 s1 = _mm512_setzero_ps();
+    __m512 s2 = _mm512_setzero_ps();
+    __m512 s3 = _mm512_setzero_ps();
+    for (; j + 63 < n; j += 64) {
+        s0 = _mm512_fmadd_ps(_mm512_loadu_ps(a + j),      _mm512_loadu_ps(b + j),      s0);
+        s1 = _mm512_fmadd_ps(_mm512_loadu_ps(a + j + 16), _mm512_loadu_ps(b + j + 16), s1);
+        s2 = _mm512_fmadd_ps(_mm512_loadu_ps(a + j + 32), _mm512_loadu_ps(b + j + 32), s2);
+        s3 = _mm512_fmadd_ps(_mm512_loadu_ps(a + j + 48), _mm512_loadu_ps(b + j + 48), s3);
+    }
+    s0 = _mm512_add_ps(_mm512_add_ps(s0, s1), _mm512_add_ps(s2, s3));
+    for (; j + 15 < n; j += 16) {
+        s0 = _mm512_fmadd_ps(_mm512_loadu_ps(a + j), _mm512_loadu_ps(b + j), s0);
+    }
+    double sum = (double) _mm512_reduce_add_ps(s0);
+    for (; j < n; ++j) { sum += (double) a[j] * (double) b[j]; }
+    return sum;
+}
+
+__attribute__((target("avx512f,fma")))
+static void cov_gram_avx512(double * G, const float * W, int n_rows, int n_orth, int64_t ne0) {
+    for (int a = 0; a < n_orth; ++a) {
+        const float * wa = W + (size_t) a * (size_t) ne0;
+        G[(size_t) a * (size_t) n_rows + (size_t) a] = cov_dot_avx512(wa, wa, ne0);
+    }
+    for (int a0 = 0; a0 < n_rows; a0 += 4) {
+        const int na = std::min(4, n_rows - a0);
+        const int b_start = (a0 + na <= n_orth) ? n_orth : a0;
+        for (int b0 = b_start; b0 < n_rows; b0 += 4) {
+            const int nb = std::min(4, n_rows - b0);
+            if (na == 4 && nb == 4) {
+                const float * wa0 = W + (size_t) (a0 + 0) * (size_t) ne0;
+                const float * wa1 = W + (size_t) (a0 + 1) * (size_t) ne0;
+                const float * wa2 = W + (size_t) (a0 + 2) * (size_t) ne0;
+                const float * wa3 = W + (size_t) (a0 + 3) * (size_t) ne0;
+                const float * wb0 = W + (size_t) (b0 + 0) * (size_t) ne0;
+                const float * wb1 = W + (size_t) (b0 + 1) * (size_t) ne0;
+                const float * wb2 = W + (size_t) (b0 + 2) * (size_t) ne0;
+                const float * wb3 = W + (size_t) (b0 + 3) * (size_t) ne0;
+                __m512 c00 = _mm512_setzero_ps(), c01 = _mm512_setzero_ps(), c02 = _mm512_setzero_ps(), c03 = _mm512_setzero_ps();
+                __m512 c10 = _mm512_setzero_ps(), c11 = _mm512_setzero_ps(), c12 = _mm512_setzero_ps(), c13 = _mm512_setzero_ps();
+                __m512 c20 = _mm512_setzero_ps(), c21 = _mm512_setzero_ps(), c22 = _mm512_setzero_ps(), c23 = _mm512_setzero_ps();
+                __m512 c30 = _mm512_setzero_ps(), c31 = _mm512_setzero_ps(), c32 = _mm512_setzero_ps(), c33 = _mm512_setzero_ps();
+                int64_t j = 0;
+                for (; j + 15 < ne0; j += 16) {
+                    const __m512 va0 = _mm512_loadu_ps(wa0 + j);
+                    const __m512 va1 = _mm512_loadu_ps(wa1 + j);
+                    const __m512 va2 = _mm512_loadu_ps(wa2 + j);
+                    const __m512 va3 = _mm512_loadu_ps(wa3 + j);
+                    const __m512 vb0 = _mm512_loadu_ps(wb0 + j);
+                    c00 = _mm512_fmadd_ps(va0, vb0, c00);
+                    c10 = _mm512_fmadd_ps(va1, vb0, c10);
+                    c20 = _mm512_fmadd_ps(va2, vb0, c20);
+                    c30 = _mm512_fmadd_ps(va3, vb0, c30);
+                    const __m512 vb1 = _mm512_loadu_ps(wb1 + j);
+                    c01 = _mm512_fmadd_ps(va0, vb1, c01);
+                    c11 = _mm512_fmadd_ps(va1, vb1, c11);
+                    c21 = _mm512_fmadd_ps(va2, vb1, c21);
+                    c31 = _mm512_fmadd_ps(va3, vb1, c31);
+                    const __m512 vb2 = _mm512_loadu_ps(wb2 + j);
+                    c02 = _mm512_fmadd_ps(va0, vb2, c02);
+                    c12 = _mm512_fmadd_ps(va1, vb2, c12);
+                    c22 = _mm512_fmadd_ps(va2, vb2, c22);
+                    c32 = _mm512_fmadd_ps(va3, vb2, c32);
+                    const __m512 vb3 = _mm512_loadu_ps(wb3 + j);
+                    c03 = _mm512_fmadd_ps(va0, vb3, c03);
+                    c13 = _mm512_fmadd_ps(va1, vb3, c13);
+                    c23 = _mm512_fmadd_ps(va2, vb3, c23);
+                    c33 = _mm512_fmadd_ps(va3, vb3, c33);
+                }
+                double d[4][4] = {
+                    { _mm512_reduce_add_ps(c00), _mm512_reduce_add_ps(c01), _mm512_reduce_add_ps(c02), _mm512_reduce_add_ps(c03) },
+                    { _mm512_reduce_add_ps(c10), _mm512_reduce_add_ps(c11), _mm512_reduce_add_ps(c12), _mm512_reduce_add_ps(c13) },
+                    { _mm512_reduce_add_ps(c20), _mm512_reduce_add_ps(c21), _mm512_reduce_add_ps(c22), _mm512_reduce_add_ps(c23) },
+                    { _mm512_reduce_add_ps(c30), _mm512_reduce_add_ps(c31), _mm512_reduce_add_ps(c32), _mm512_reduce_add_ps(c33) },
+                };
+                if (j < ne0) {
+                    const float * was[4] = { wa0, wa1, wa2, wa3 };
+                    const float * wbs[4] = { wb0, wb1, wb2, wb3 };
+                    for (int ia = 0; ia < 4; ++ia) {
+                        for (int ib = 0; ib < 4; ++ib) {
+                            double tail = 0.0;
+                            for (int64_t jj = j; jj < ne0; ++jj) { tail += (double) was[ia][jj] * (double) wbs[ib][jj]; }
+                            d[ia][ib] += tail;
+                        }
+                    }
+                }
+                for (int ia = 0; ia < 4; ++ia) {
+                    const int a = a0 + ia;
+                    for (int ib = 0; ib < 4; ++ib) {
+                        const int b = b0 + ib;
+                        if (b < a) { continue; }
+                        if (a < n_orth && b < n_orth && a != b) { continue; }
+                        G[(size_t) a * (size_t) n_rows + (size_t) b] = d[ia][ib];
+                        G[(size_t) b * (size_t) n_rows + (size_t) a] = d[ia][ib];
+                    }
+                }
+            } else {
+                for (int ia = 0; ia < na; ++ia) {
+                    const int a = a0 + ia;
+                    const float * wa = W + (size_t) a * (size_t) ne0;
+                    for (int ib = 0; ib < nb; ++ib) {
+                        const int b = b0 + ib;
+                        if (b < a) { continue; }
+                        if (a < n_orth && b < n_orth && a != b) { continue; }
+                        const double dot = cov_dot_avx512(wa, W + (size_t) b * (size_t) ne0, ne0);
+                        G[(size_t) a * (size_t) n_rows + (size_t) b] = dot;
+                        G[(size_t) b * (size_t) n_rows + (size_t) a] = dot;
+                    }
+                }
+            }
+        }
+    }
+}
+
+__attribute__((target("avx512f,fma")))
+static void cov_project_avx512(float * GGML_RESTRICT B, const float * GGML_RESTRICT W, const float * GGML_RESTRICT C,
+        int keep, int n_rows, int64_t ne0) {
+    int k0 = 0;
+    for (; k0 + 3 < keep; k0 += 4) {
+        float * o0 = B + (size_t) (k0 + 0) * (size_t) ne0;
+        float * o1 = B + (size_t) (k0 + 1) * (size_t) ne0;
+        float * o2 = B + (size_t) (k0 + 2) * (size_t) ne0;
+        float * o3 = B + (size_t) (k0 + 3) * (size_t) ne0;
+        const float * c0 = C + (size_t) (k0 + 0) * (size_t) n_rows;
+        const float * c1 = C + (size_t) (k0 + 1) * (size_t) n_rows;
+        const float * c2 = C + (size_t) (k0 + 2) * (size_t) n_rows;
+        const float * c3 = C + (size_t) (k0 + 3) * (size_t) n_rows;
+        int64_t j = 0;
+        for (; j + 31 < ne0; j += 32) {
+            __m512 r00 = _mm512_setzero_ps(), r01 = _mm512_setzero_ps();
+            __m512 r10 = _mm512_setzero_ps(), r11 = _mm512_setzero_ps();
+            __m512 r20 = _mm512_setzero_ps(), r21 = _mm512_setzero_ps();
+            __m512 r30 = _mm512_setzero_ps(), r31 = _mm512_setzero_ps();
+            for (int a = 0; a < n_rows; ++a) {
+                const float * wa = W + (size_t) a * (size_t) ne0 + j;
+                const __m512 w0 = _mm512_loadu_ps(wa);
+                const __m512 w1 = _mm512_loadu_ps(wa + 16);
+                const __m512 vc0 = _mm512_set1_ps(c0[a]);
+                const __m512 vc1 = _mm512_set1_ps(c1[a]);
+                const __m512 vc2 = _mm512_set1_ps(c2[a]);
+                const __m512 vc3 = _mm512_set1_ps(c3[a]);
+                r00 = _mm512_fmadd_ps(vc0, w0, r00); r01 = _mm512_fmadd_ps(vc0, w1, r01);
+                r10 = _mm512_fmadd_ps(vc1, w0, r10); r11 = _mm512_fmadd_ps(vc1, w1, r11);
+                r20 = _mm512_fmadd_ps(vc2, w0, r20); r21 = _mm512_fmadd_ps(vc2, w1, r21);
+                r30 = _mm512_fmadd_ps(vc3, w0, r30); r31 = _mm512_fmadd_ps(vc3, w1, r31);
+            }
+            _mm512_storeu_ps(o0 + j, r00); _mm512_storeu_ps(o0 + j + 16, r01);
+            _mm512_storeu_ps(o1 + j, r10); _mm512_storeu_ps(o1 + j + 16, r11);
+            _mm512_storeu_ps(o2 + j, r20); _mm512_storeu_ps(o2 + j + 16, r21);
+            _mm512_storeu_ps(o3 + j, r30); _mm512_storeu_ps(o3 + j + 16, r31);
+        }
+        for (; j + 15 < ne0; j += 16) {
+            __m512 r0 = _mm512_setzero_ps(), r1 = _mm512_setzero_ps(), r2 = _mm512_setzero_ps(), r3 = _mm512_setzero_ps();
+            for (int a = 0; a < n_rows; ++a) {
+                const __m512 w0 = _mm512_loadu_ps(W + (size_t) a * (size_t) ne0 + j);
+                r0 = _mm512_fmadd_ps(_mm512_set1_ps(c0[a]), w0, r0);
+                r1 = _mm512_fmadd_ps(_mm512_set1_ps(c1[a]), w0, r1);
+                r2 = _mm512_fmadd_ps(_mm512_set1_ps(c2[a]), w0, r2);
+                r3 = _mm512_fmadd_ps(_mm512_set1_ps(c3[a]), w0, r3);
+            }
+            _mm512_storeu_ps(o0 + j, r0); _mm512_storeu_ps(o1 + j, r1);
+            _mm512_storeu_ps(o2 + j, r2); _mm512_storeu_ps(o3 + j, r3);
+        }
+        for (; j < ne0; ++j) {
+            float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+            for (int a = 0; a < n_rows; ++a) {
+                const float wv = W[(size_t) a * (size_t) ne0 + (size_t) j];
+                s0 += c0[a] * wv; s1 += c1[a] * wv; s2 += c2[a] * wv; s3 += c3[a] * wv;
+            }
+            o0[j] = s0; o1[j] = s1; o2[j] = s2; o3[j] = s3;
+        }
+    }
+    for (; k0 < keep; ++k0) {
+        float * out = B + (size_t) k0 * (size_t) ne0;
+        const float * ck = C + (size_t) k0 * (size_t) n_rows;
+        int64_t j = 0;
+        for (; j + 31 < ne0; j += 32) {
+            __m512 r0 = _mm512_setzero_ps(), r1 = _mm512_setzero_ps();
+            for (int a = 0; a < n_rows; ++a) {
+                const float * wa = W + (size_t) a * (size_t) ne0 + j;
+                const __m512 vc = _mm512_set1_ps(ck[a]);
+                r0 = _mm512_fmadd_ps(vc, _mm512_loadu_ps(wa), r0);
+                r1 = _mm512_fmadd_ps(vc, _mm512_loadu_ps(wa + 16), r1);
+            }
+            _mm512_storeu_ps(out + j, r0);
+            _mm512_storeu_ps(out + j + 16, r1);
+        }
+        for (; j < ne0; ++j) {
+            float s = 0.0f;
+            for (int a = 0; a < n_rows; ++a) { s += ck[a] * W[(size_t) a * (size_t) ne0 + (size_t) j]; }
+            out[j] = s;
+        }
+    }
+}
+
+__attribute__((target("avx2,fma")))
+static double cov_dot_avx2(const float * GGML_RESTRICT a, const float * GGML_RESTRICT b, int64_t n) {
+    int64_t j = 0;
+    __m256 s0 = _mm256_setzero_ps(), s1 = _mm256_setzero_ps();
+    for (; j + 15 < n; j += 16) {
+        s0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + j),     _mm256_loadu_ps(b + j),     s0);
+        s1 = _mm256_fmadd_ps(_mm256_loadu_ps(a + j + 8), _mm256_loadu_ps(b + j + 8), s1);
+    }
+    s0 = _mm256_add_ps(s0, s1);
+    for (; j + 7 < n; j += 8) {
+        s0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + j), _mm256_loadu_ps(b + j), s0);
+    }
+    __m128 hi = _mm256_extractf128_ps(s0, 1);
+    __m128 lo = _mm_add_ps(_mm256_castps256_ps128(s0), hi);
+    lo = _mm_hadd_ps(lo, lo);
+    lo = _mm_hadd_ps(lo, lo);
+    double sum = (double) _mm_cvtss_f32(lo);
+    for (; j < n; ++j) { sum += (double) a[j] * (double) b[j]; }
+    return sum;
+}
+
+__attribute__((target("avx512f,fma")))
+static void acc_sum2_sum_avx512(float * GGML_RESTRICT acc, float * GGML_RESTRICT act, const float * GGML_RESTRICT x, int64_t n) {
+    int64_t j = 0;
+    if (act) {
+        for (; j + 31 < n; j += 32) {
+            const __m512 x0 = _mm512_loadu_ps(x + j);
+            const __m512 x1 = _mm512_loadu_ps(x + j + 16);
+            _mm512_storeu_ps(acc + j,      _mm512_fmadd_ps(x0, x0, _mm512_loadu_ps(acc + j)));
+            _mm512_storeu_ps(acc + j + 16, _mm512_fmadd_ps(x1, x1, _mm512_loadu_ps(acc + j + 16)));
+            _mm512_storeu_ps(act + j,      _mm512_add_ps(_mm512_loadu_ps(act + j),      x0));
+            _mm512_storeu_ps(act + j + 16, _mm512_add_ps(_mm512_loadu_ps(act + j + 16), x1));
+        }
+        for (; j + 15 < n; j += 16) {
+            const __m512 x0 = _mm512_loadu_ps(x + j);
+            _mm512_storeu_ps(acc + j, _mm512_fmadd_ps(x0, x0, _mm512_loadu_ps(acc + j)));
+            _mm512_storeu_ps(act + j, _mm512_add_ps(_mm512_loadu_ps(act + j), x0));
+        }
+        for (; j < n; ++j) {
+            const float v = x[j];
+            acc[j] += v * v;
+            act[j] += v;
+        }
+    } else {
+        for (; j + 31 < n; j += 32) {
+            const __m512 x0 = _mm512_loadu_ps(x + j);
+            const __m512 x1 = _mm512_loadu_ps(x + j + 16);
+            _mm512_storeu_ps(acc + j,      _mm512_fmadd_ps(x0, x0, _mm512_loadu_ps(acc + j)));
+            _mm512_storeu_ps(acc + j + 16, _mm512_fmadd_ps(x1, x1, _mm512_loadu_ps(acc + j + 16)));
+        }
+        for (; j + 15 < n; j += 16) {
+            const __m512 x0 = _mm512_loadu_ps(x + j);
+            _mm512_storeu_ps(acc + j, _mm512_fmadd_ps(x0, x0, _mm512_loadu_ps(acc + j)));
+        }
+        for (; j < n; ++j) {
+            const float v = x[j];
+            acc[j] += v * v;
+        }
+    }
+}
+#endif
+
+static inline double cov_dot_f32(const float * GGML_RESTRICT a, const float * GGML_RESTRICT b, int64_t n) {
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+    if (imatrix_has_avx512f()) { return cov_dot_avx512(a, b, n); }
+    if (imatrix_has_avx2())    { return cov_dot_avx2(a, b, n); }
+#endif
+    int64_t j = 0;
+    double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
+    for (; j + 3 < n; j += 4) {
+        s0 += (double) a[j]     * (double) b[j];
+        s1 += (double) a[j + 1] * (double) b[j + 1];
+        s2 += (double) a[j + 2] * (double) b[j + 2];
+        s3 += (double) a[j + 3] * (double) b[j + 3];
+    }
+    double sum = (s0 + s1) + (s2 + s3);
+    for (; j < n; ++j) { sum += (double) a[j] * (double) b[j]; }
+    return sum;
+}
+
+struct CovFdScratch {
+    std::vector<float>  W;
+    std::vector<double> G;
+    std::vector<double> V;
+    std::vector<double> evals;
+    std::vector<int>    order;
+    std::vector<float>  C;
+};
+
+// Frequent Directions streaming sketch update (Liberty 2013):
+// Maintains B [r, ne0] such that 0 <= B^T B <= sum_t x_t x_t^T at all times,
+// recovering the top-r spiked covariance directions while subtracting the isotropic floor lambda_r.
+// The first n_orth rows of W are known to be mutually orthogonal (off-diagonal dot products are 0).
+static void cov_fd_compress(float * B, int32_t r, int64_t ne0, const float * W, int n_rows, int n_orth, bool shrink, CovFdScratch & sc) {
+    if (n_rows <= 0 || r <= 0 || ne0 <= 0) { return; }
+
+    // Exact n_rows x n_rows Gram matrix G = W * W^T.
+    const size_t nn = (size_t) n_rows * (size_t) n_rows;
+    sc.G.assign(nn, 0.0);
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+    if (imatrix_has_avx512f()) {
+        cov_gram_avx512(sc.G.data(), W, n_rows, n_orth, ne0);
+    } else
+#endif
+    {
+        for (int a = 0; a < n_rows; ++a) {
+            const float * wa = W + (size_t) a * (size_t) ne0;
+            sc.G[(size_t) a * (size_t) n_rows + (size_t) a] = cov_dot_f32(wa, wa, ne0);
+            const int b_start = std::max(a + 1, n_orth);
+            for (int b = b_start; b < n_rows; ++b) {
+                const float * wb = W + (size_t) b * (size_t) ne0;
+                const double dot = cov_dot_f32(wa, wb, ne0);
+                sc.G[(size_t) a * (size_t) n_rows + (size_t) b] = dot;
+                sc.G[(size_t) b * (size_t) n_rows + (size_t) a] = dot;
+            }
+        }
+    }
+
+    cov_jacobi_eigh(n_rows, sc.G, sc.V, sc.evals);
+
+    sc.order.resize(n_rows);
+    for (int i = 0; i < n_rows; ++i) { sc.order[i] = i; }
+    std::sort(sc.order.begin(), sc.order.end(), [&](int a, int b) { return sc.evals[a] > sc.evals[b]; });
+
+    const double max_eval = sc.evals[sc.order[0]] > 0.0 ? sc.evals[sc.order[0]] : 0.0;
+    const double delta = (shrink && n_rows > r && sc.evals[sc.order[r]] > 0.0) ? sc.evals[sc.order[r]] : 0.0;
+    const int keep_max = std::min<int>(r, n_rows);
+
+    sc.C.assign((size_t) keep_max * (size_t) n_rows, 0.0f);
+    int keep = 0;
+    for (int k = 0; k < keep_max; ++k) {
+        const int idx = sc.order[k];
+        const double lam = sc.evals[idx];
+        const double lam_shrunk = lam - delta;
+        if (lam <= 1e-24 || lam_shrunk <= 1e-12 * max_eval) { break; }
+        const double gain = std::sqrt(lam_shrunk / lam);
+        float * ck = sc.C.data() + (size_t) keep * (size_t) n_rows;
+        for (int a = 0; a < n_rows; ++a) {
+            ck[a] = (float) (gain * sc.V[(size_t) a * (size_t) n_rows + (size_t) idx]);
+        }
+        ++keep;
+    }
+
+    if (keep < r) {
+        std::memset(B + (size_t) keep * (size_t) ne0, 0, (size_t) (r - keep) * (size_t) ne0 * sizeof(float));
+    }
+    if (keep == 0) { return; }
+
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+    if (imatrix_has_avx512f()) {
+        cov_project_avx512(B, W, sc.C.data(), keep, n_rows, ne0);
+        return;
+    }
+#endif
+    std::memset(B, 0, (size_t) keep * (size_t) ne0 * sizeof(float));
+    for (int k = 0; k < keep; ++k) {
+        float * out = B + (size_t) k * (size_t) ne0;
+        const float * ck = sc.C.data() + (size_t) k * (size_t) n_rows;
+        for (int a = 0; a < n_rows; ++a) {
+            const float coeff = ck[a];
+            if (coeff == 0.0f) { continue; }
+            const float * wa = W + (size_t) a * (size_t) ne0;
+            for (int64_t j = 0; j < ne0; ++j) { out[j] += coeff * wa[j]; }
+        }
+    }
+}
+
+static void cov_sketch_update(float * B, int32_t r, int64_t ne0, const float * const * rows, int64_t m, uint8_t & is_orth, CovFdScratch & sc) {
+    if (r <= 0 || ne0 <= 0 || m <= 0) { return; }
+
+    int n_old = 0;
+    for (int i = 0; i < r; ++i) {
+        const float * bi = B + (size_t) i * (size_t) ne0;
+        if (cov_dot_f32(bi, bi, ne0) > 1e-24) {
+            if (i != n_old) {
+                std::memcpy(B + (size_t) n_old * (size_t) ne0, bi, (size_t) ne0 * sizeof(float));
+                std::memset(B + (size_t) i * (size_t) ne0, 0, (size_t) ne0 * sizeof(float));
+            }
+            ++n_old;
+        }
+    }
+
+    // Fast path: when existing + incoming rows fit inside rank r, append directly
+    // (preserves B^T B = B_old^T B_old + X^T X identically with zero SVD cost).
+    if (n_old + m <= r) {
+        for (int64_t t = 0; t < m; ++t) {
+            std::memcpy(B + (size_t) (n_old + t) * (size_t) ne0, rows[t], (size_t) ne0 * sizeof(float));
+        }
+        is_orth = 0;
+        return;
+    }
+
+    const size_t w_need = (size_t) (2 * r) * (size_t) ne0;
+    if (sc.W.size() < w_need) { sc.W.resize(w_need); }
+
+    int64_t off = 0;
+    while (off < m) {
+        int n_rows = 0;
+        if (off == 0) {
+            if (n_old > 0) {
+                std::memcpy(sc.W.data(), B, (size_t) n_old * (size_t) ne0 * sizeof(float));
+                n_rows = n_old;
+            }
+        } else {
+            for (int i = 0; i < r; ++i) {
+                const float * bi = B + (size_t) i * (size_t) ne0;
+                if (cov_dot_f32(bi, bi, ne0) > 1e-24) {
+                    std::memcpy(sc.W.data() + (size_t) n_rows * (size_t) ne0, bi, (size_t) ne0 * sizeof(float));
+                    ++n_rows;
+                }
+            }
+        }
+        const int cur_orth = is_orth ? n_rows : 0;
+        const int64_t room = std::max<int64_t>(r, (int64_t) (2 * r - n_rows));
+        const int64_t batch = std::min<int64_t>(room, m - off);
+        for (int64_t t = 0; t < batch; ++t) {
+            std::memcpy(sc.W.data() + (size_t) n_rows * (size_t) ne0, rows[off + t], (size_t) ne0 * sizeof(float));
+            ++n_rows;
+        }
+        cov_fd_compress(B, r, ne0, sc.W.data(), n_rows, cur_orth, /*shrink=*/ true, sc);
+        is_orth = 1;
+        off += batch;
+    }
+}
+
+// Merge two unnormalized Frequent Directions sketches B1 [r1, ne0] and B2 [r2, ne0] into dst [r_dst, ne0].
+static void cov_sketch_merge(float * dst, int32_t r_dst, const float * B1, int32_t r1, const float * B2, int32_t r2, int64_t ne0) {
+    if (r_dst <= 0 || ne0 <= 0) { return; }
+    CovFdScratch sc;
+    sc.W.reserve((size_t) (r1 + r2) * (size_t) ne0);
+    int n_rows = 0;
+    auto append_nonzero = [&](const float * src, int32_t count) {
+        if (!src) { return; }
+        for (int i = 0; i < count; ++i) {
+            const float * row = src + (size_t) i * (size_t) ne0;
+            if (cov_dot_f32(row, row, ne0) > 1e-24) {
+                sc.W.insert(sc.W.end(), row, row + ne0);
+                ++n_rows;
+            }
+        }
+    };
+    append_nonzero(B1, r1);
+    append_nonzero(B2, r2);
+    if (n_rows == 0) {
+        std::memset(dst, 0, (size_t) r_dst * (size_t) ne0 * sizeof(float));
+        return;
+    }
+    cov_fd_compress(dst, r_dst, ne0, sc.W.data(), n_rows, 0, /*shrink=*/ true, sc);
+}
 
 struct probe_result {
     std::vector<common_imatrix_probe> rows;
@@ -83,12 +619,20 @@ struct tensor_statistics {
 class IMatrixCollector {
 public:
     IMatrixCollector() = default;
+    ~IMatrixCollector() { stop_workers(); }
     void set_params(common_params params) { m_params = std::move(params); }
+    void start_workers(int n_threads);
+    void stop_workers();
+    void wait_workers();
+    void finish_ubatch();
     bool collect_imatrix(struct ggml_tensor * t, bool ask, void * user_data);
     void save_imatrix_legacy(int32_t ncall = -1) const;
     void save_imatrix(int32_t n_chunk = -1) const;
     bool load_imatrix(const char * file_name);
-    const std::unordered_map<std::string, Stats> & get_mstats() const { return m_stats; }
+    const std::unordered_map<std::string, Stats> & get_mstats() const {
+        const_cast<IMatrixCollector *>(this)->sync_and_finalize();
+        return m_stats;
+    }
     void set_n_layer_nextn(int32_t n_layer_nextn) { m_n_layer_nextn = n_layer_nextn; }
     int32_t get_n_layer_nextn() const { return m_n_layer_nextn; }
     int32_t get_chunk_size() const { return e_chunk_size(); }
@@ -96,6 +640,42 @@ public:
     void set_probe(probe_result probe) { m_probe = std::move(probe); m_has_probe = true; }
     const probe_result & get_loaded_probe() const { return m_loaded_probe; }
 private:
+    struct SrcKey {
+        const ggml_tensor * src1 = nullptr;
+        const ggml_tensor * ids  = nullptr;
+        int64_t ne02 = 0;
+        int64_t ne03 = 0;
+        bool is_mmid = false;
+        bool operator==(const SrcKey & o) const {
+            return src1 == o.src1 && ids == o.ids && ne02 == o.ne02 && ne03 == o.ne03 && is_mmid == o.is_mmid;
+        }
+    };
+    struct SrcKeyHash {
+        size_t operator()(const SrcKey & k) const noexcept {
+            size_t h = std::hash<const void *>{}(k.src1);
+            h ^= std::hash<const void *>{}(k.ids) + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+            h ^= std::hash<int64_t>{}(k.ne02)     + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+            h ^= std::hash<int64_t>{}(k.ne03)     + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+            h ^= (size_t) k.is_mmid;
+            return h;
+        }
+    };
+    struct CachedSrc {
+        std::string primary_wname;
+        std::shared_ptr<std::vector<char>> buf;
+        int64_t ne[4] = {};
+        size_t  nb[4] = {};
+        int64_t src0_ne2 = 1;
+        int64_t src0_ne3 = 1;
+    };
+
+    void worker_loop();
+    void enqueue_task(std::function<void()> fn);
+    std::shared_ptr<std::vector<char>> acquire_buf(size_t nbytes);
+    void sync_and_finalize();
+    void run_dense_collect(Stats * e_ptr, const std::string & wname, const char * data,
+            const int64_t ne[4], const size_t nb[4], int64_t src0_ne2, int64_t src0_ne3);
+
     std::unordered_map<std::string, Stats>  m_stats;
     common_params                           m_params;
     std::mutex                              m_mutex;
@@ -108,6 +688,26 @@ private:
     probe_result                            m_loaded_probe;
     std::vector<char>                       m_src1_data;
     std::vector<char>                       m_ids; // the expert ids from ggml_mul_mat_id
+
+    // Per-ubatch deduplication and alias tracking (accessed only on callback thread)
+    std::unordered_set<const ggml_tensor *> m_ubatch_nodes;
+    std::unordered_set<std::string>         m_ubatch_wnames;
+    std::unordered_map<SrcKey, CachedSrc, SrcKeyHash> m_ubatch_cache;
+    std::unordered_map<std::string, std::string>      m_pure_alias;
+    std::unordered_set<std::string>                   m_loaded_names;
+
+    // Persistent worker pool for parallel MUL_MAT_ID and async GPU MUL_MAT reductions
+    std::vector<std::thread>                m_workers;
+    std::mutex                              m_q_mutex;
+    std::condition_variable                 m_q_cv;
+    std::condition_variable                 m_done_cv;
+    std::deque<std::function<void()>>       m_tasks;
+    size_t                                  m_inflight = 0;
+    bool                                    m_stop = false;
+
+    std::mutex                              m_pool_mutex;
+    std::vector<std::vector<char> *>        m_buf_pool;
+
     int32_t e_chunk_size() const {
         return m_chunk_size > 0 ? m_chunk_size : m_params.n_ctx / m_params.n_parallel;
     }
@@ -579,6 +1179,207 @@ static int32_t rows_to_chunks(int64_t n_rows, int32_t chunk_size) {
     return (int32_t) ((n_rows + chunk_size / 2) / chunk_size);
 }
 
+static inline void acc_sum2_sum_f32(float * GGML_RESTRICT acc, float * GGML_RESTRICT act, const float * GGML_RESTRICT x, int64_t n) {
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+    if (imatrix_has_avx512f()) {
+        acc_sum2_sum_avx512(acc, act, x, n);
+        return;
+    }
+#endif
+    if (act) {
+        for (int64_t j = 0; j < n; ++j) {
+            const float v = x[j];
+            acc[j] += v * v;
+            act[j] += v;
+        }
+    } else {
+        for (int64_t j = 0; j < n; ++j) {
+            const float v = x[j];
+            acc[j] += v * v;
+        }
+    }
+}
+
+void IMatrixCollector::start_workers(int n_threads) {
+    if (!m_workers.empty()) { return; }
+    const int hw = (int) std::thread::hardware_concurrency();
+    const int n = std::max(1, std::min(n_threads > 0 ? n_threads : hw, std::max(1, hw)));
+    m_stop = false;
+    m_workers.reserve((size_t) n);
+    for (int i = 0; i < n; ++i) {
+        m_workers.emplace_back([this]() { worker_loop(); });
+    }
+}
+
+void IMatrixCollector::stop_workers() {
+    wait_workers();
+    m_ubatch_cache.clear();
+    m_ubatch_nodes.clear();
+    m_ubatch_wnames.clear();
+    if (!m_workers.empty()) {
+        {
+            std::lock_guard<std::mutex> lock(m_q_mutex);
+            m_stop = true;
+        }
+        m_q_cv.notify_all();
+        for (auto & w : m_workers) {
+            if (w.joinable()) { w.join(); }
+        }
+        m_workers.clear();
+    }
+    std::lock_guard<std::mutex> plock(m_pool_mutex);
+    for (auto * v : m_buf_pool) { delete v; }
+    m_buf_pool.clear();
+}
+
+void IMatrixCollector::worker_loop() {
+    for (;;) {
+        std::function<void()> fn;
+        {
+            std::unique_lock<std::mutex> lock(m_q_mutex);
+            m_q_cv.wait(lock, [this]() { return m_stop || !m_tasks.empty(); });
+            if (m_stop && m_tasks.empty()) { return; }
+            fn = std::move(m_tasks.front());
+            m_tasks.pop_front();
+        }
+        fn();
+        {
+            std::lock_guard<std::mutex> lock(m_q_mutex);
+            --m_inflight;
+        }
+        m_done_cv.notify_all();
+    }
+}
+
+void IMatrixCollector::enqueue_task(std::function<void()> fn) {
+    if (m_workers.empty()) {
+        fn();
+        return;
+    }
+    {
+        std::unique_lock<std::mutex> lock(m_q_mutex);
+        m_done_cv.wait(lock, [this]() { return m_inflight < 24; });
+        m_tasks.push_back(std::move(fn));
+        ++m_inflight;
+    }
+    m_q_cv.notify_one();
+}
+
+void IMatrixCollector::wait_workers() {
+    if (m_workers.empty()) { return; }
+    std::unique_lock<std::mutex> lock(m_q_mutex);
+    m_done_cv.wait(lock, [this]() { return m_tasks.empty() && m_inflight == 0; });
+}
+
+void IMatrixCollector::finish_ubatch() {
+    wait_workers();
+    m_ubatch_nodes.clear();
+    m_ubatch_wnames.clear();
+    m_ubatch_cache.clear();
+}
+
+std::shared_ptr<std::vector<char>> IMatrixCollector::acquire_buf(size_t nbytes) {
+    std::vector<char> * raw = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(m_pool_mutex);
+        if (!m_buf_pool.empty()) {
+            raw = m_buf_pool.back();
+            m_buf_pool.pop_back();
+        }
+    }
+    if (!raw) { raw = new std::vector<char>(); }
+    if (raw->size() < nbytes) { raw->resize(nbytes); }
+    return std::shared_ptr<std::vector<char>>(raw, [this](std::vector<char> * p) {
+        std::lock_guard<std::mutex> lock(m_pool_mutex);
+        if (m_buf_pool.size() < 32) {
+            m_buf_pool.push_back(p);
+        } else {
+            delete p;
+        }
+    });
+}
+
+void IMatrixCollector::sync_and_finalize() {
+    wait_workers();
+    // Canonicalize any un-orthogonalized low-count cov sketches before copying to aliases or saving
+    for (auto & kv : m_stats) {
+        auto & e = kv.second;
+        if (e.cov_rank <= 0 || e.cov.empty() || e.counts.empty()) { continue; }
+        const int64_t n_mat = (int64_t) e.counts.size();
+        const int64_t ne0   = (int64_t) e.values.size() / n_mat;
+        const size_t stride = (size_t) e.cov_rank * (size_t) ne0;
+        if (e.cov_orth.size() < (size_t) n_mat) { e.cov_orth.resize((size_t) n_mat, 0); }
+        CovFdScratch sc;
+        for (int64_t m_id = 0; m_id < n_mat; ++m_id) {
+            if (e.cov_orth[(size_t) m_id]) { continue; }
+            float * B = e.cov.data() + (size_t) m_id * stride;
+            sc.W.clear();
+            int n_rows = 0;
+            for (int i = 0; i < e.cov_rank; ++i) {
+                const float * bi = B + (size_t) i * (size_t) ne0;
+                if (cov_dot_f32(bi, bi, ne0) > 1e-24) {
+                    sc.W.insert(sc.W.end(), bi, bi + ne0);
+                    ++n_rows;
+                }
+            }
+            if (n_rows > 0) {
+                cov_fd_compress(B, e.cov_rank, ne0, sc.W.data(), n_rows, 0, /*shrink=*/ false, sc);
+            }
+            e.cov_orth[(size_t) m_id] = 1;
+        }
+    }
+    for (const auto & kv : m_pure_alias) {
+        auto it = m_stats.find(kv.second);
+        if (it != m_stats.end()) {
+            m_stats[kv.first] = it->second;
+        }
+    }
+}
+
+void IMatrixCollector::run_dense_collect(Stats * e_ptr, const std::string & wname, const char * data,
+        const int64_t ne[4], const size_t nb[4], int64_t src0_ne2, int64_t src0_ne3) {
+    auto & e = *e_ptr;
+    const int64_t n_mat = src0_ne2 * src0_ne3;
+    const int64_t ne0 = ne[0];
+    const bool has_act = !e.activations.empty();
+    std::vector<std::vector<const float *>> mat_rows;
+    if (e.cov_rank > 0) {
+        mat_rows.resize((size_t) n_mat);
+        for (int64_t m_id = 0; m_id < n_mat; ++m_id) {
+            mat_rows[(size_t) m_id].reserve((size_t) (ne[1] * ne[2] * ne[3] / n_mat));
+        }
+    }
+    for (int64_t i3 = 0; i3 < ne[3]; ++i3) {
+        for (int64_t i2 = 0; i2 < ne[2]; ++i2) {
+            const int64_t mat_id = (i3 % src0_ne3) * src0_ne2 + (i2 % src0_ne2);
+            float * acc = e.values.data() + mat_id * ne0;
+            float * act = has_act ? e.activations.data() + mat_id * ne0 : nullptr;
+            for (int64_t row = 0; row < ne[1]; ++row) {
+                const float * x = (const float *) (data + row * nb[1] + i2 * nb[2] + i3 * nb[3]);
+                acc_sum2_sum_f32(acc, act, x, ne0);
+                if (e.cov_rank > 0) {
+                    mat_rows[(size_t) mat_id].push_back(x);
+                }
+            }
+        }
+    }
+    if (e.cov_rank > 0) {
+        const size_t stride = (size_t) e.cov_rank * (size_t) ne0;
+        CovFdScratch sc;
+        for (int64_t m_id = 0; m_id < n_mat; ++m_id) {
+            if (!mat_rows[(size_t) m_id].empty()) {
+                cov_sketch_update(e.cov.data() + (size_t) m_id * stride, e.cov_rank, ne0,
+                        mat_rows[(size_t) m_id].data(), (int64_t) mat_rows[(size_t) m_id].size(),
+                        e.cov_orth[(size_t) m_id], sc);
+            }
+        }
+    }
+    if (!all_finite(e.values.data(), e.values.size())) {
+        LOG_ERR("%s: non-finite values detected in %s\n", __func__, wname.c_str());
+        exit(1);
+    }
+}
+
 bool IMatrixCollector::collect_imatrix(struct ggml_tensor * t, bool ask, void * user_data) {
     GGML_UNUSED(user_data);
 
@@ -591,29 +1392,114 @@ bool IMatrixCollector::collect_imatrix(struct ggml_tensor * t, bool ask, void * 
     // when ask is true, the scheduler wants to know if we are interested in data from this tensor
     // if we return true, a follow-up call will be made with ask=false in which we can do the actual collection
     if (ask) {
-        if (t->op == GGML_OP_MUL_MAT_ID) { return true; } // collect all indirect matrix multiplications
-        if (t->op != GGML_OP_MUL_MAT) { return false; }
-        // why are small batches ignored (<16 tokens)?
-        if (src1->ne[1] < 16 || src1->type != GGML_TYPE_F32) { return false; }
-        const bool is_output = wname == "output.weight" || wname == "token_embd.weight" || wname == "nextn.post_projection.weight";
-        const bool is_nextn  = wname == "nextn.pre_projection.weight";
-        if (!(wname.substr(0, 4) == "blk." || (m_params.process_output && is_output) || (m_params.load_mtp && is_nextn))) { return false; }
+        if (t->op == GGML_OP_MUL_MAT_ID) {
+            if (src0->ne[0] < 16) { return false; }
+        } else if (t->op == GGML_OP_MUL_MAT) {
+            // why are small batches ignored (<16 tokens)?
+            if (src1->ne[1] < 16 || src1->type != GGML_TYPE_F32 || src0->ne[0] < 16) { return false; }
+            const bool is_output = wname == "output.weight" || wname == "token_embd.weight" || wname == "nextn.post_projection.weight";
+            const bool is_nextn  = wname == "nextn.pre_projection.weight";
+            if (!(wname.substr(0, 4) == "blk." || (m_params.process_output && is_output) || (m_params.load_mtp && is_nextn))) { return false; }
+        } else {
+            return false;
+        }
+
+        // Detect ubatch boundary on reused graphs: each graph node t runs once per ubatch
+        if (m_ubatch_nodes.count(t)) {
+            finish_ubatch();
+        }
+        m_ubatch_nodes.insert(t);
+
+        const bool is_mmid = t->op == GGML_OP_MUL_MAT_ID;
+        if (is_mmid) {
+            // Drain background dense workers before CPU MoE starts so they do not
+            // oversubscribe the CPU cores running ggml-cpu MUL_MAT_ID.
+            wait_workers();
+        }
+        const SrcKey key{ src1, is_mmid ? t->src[2] : nullptr, src0->ne[2], src0->ne[3], is_mmid };
+        auto cit = m_ubatch_cache.find(key);
+        if (cit != m_ubatch_cache.end()) {
+            const auto & cached = cit->second;
+            const auto pit = m_pure_alias.find(wname);
+            const bool can_pure_alias =
+                m_loaded_names.count(wname) == 0 &&
+                (pit != m_pure_alias.end() ? pit->second == cached.primary_wname : m_stats.find(wname) == m_stats.end());
+            if (can_pure_alias) {
+                m_pure_alias[wname] = cached.primary_wname;
+                return false;
+            }
+            if (!is_mmid && cached.buf != nullptr) {
+                // Pre-loaded --in-file tensor sharing src1: reuse already-copied host buffer without GPU sync
+                if (m_ubatch_wnames.count(wname)) { wait_workers(); }
+                m_ubatch_wnames.insert(wname);
+                auto & e = m_stats[wname];
+                const int64_t n_mat = cached.src0_ne2 * cached.src0_ne3;
+                if (e.counts.size() > 1) {
+                    bool all_equal = true;
+                    for (size_t i = 1; i < e.counts.size(); ++i) {
+                        if (e.counts[0] != e.counts[i]) { all_equal = false; break; }
+                    }
+                    if (all_equal) { e.counts.resize(1); }
+                }
+                if (e.values.empty()) {
+                    e.activations.resize(cached.ne[0] * n_mat, 0);
+                    e.values.resize(cached.ne[0] * n_mat, 0);
+                    e.counts.resize(1, 0);
+                } else if (e.values.size() != (size_t)(cached.ne[0] * n_mat)) {
+                    LOG_ERR("%s: inconsistent size for %s (%d vs %d)\n",
+                        __func__, wname.c_str(), (int)e.values.size(), (int)(cached.ne[0] * n_mat));
+                    exit(1);
+                }
+                const int32_t cov_r = e.cov_rank > 0 ? e.cov_rank : m_params.cov_rank;
+                if (cov_r > 0 && e.cov.empty()) {
+                    e.cov_rank = cov_r;
+                    e.cov.resize((size_t) n_mat * (size_t) cov_r * (size_t) cached.ne[0], 0.0f);
+                    e.cov_orth.assign((size_t) n_mat, 0);
+                } else if (e.cov_rank > 0 && e.cov_orth.size() < (size_t) n_mat) {
+                    e.cov_orth.resize((size_t) n_mat, 0);
+                }
+                Stats * e_ptr = &e;
+                auto buf = cached.buf;
+                int64_t ne_copy[4]; size_t nb_copy[4];
+                std::memcpy(ne_copy, cached.ne, sizeof(ne_copy));
+                std::memcpy(nb_copy, cached.nb, sizeof(nb_copy));
+                const int64_t s02 = cached.src0_ne2, s03 = cached.src0_ne3;
+                enqueue_task([this, e_ptr, wname, buf, ne_copy, nb_copy, s02, s03]() {
+                    run_dense_collect(e_ptr, wname, buf->data(), ne_copy, nb_copy, s02, s03);
+                });
+                const int64_t nrows = cached.ne[1] * cached.ne[2] * cached.ne[3];
+                for (size_t i = 0; i < e.counts.size(); ++i) {
+                    e.counts[i] += nrows / n_mat;
+                    const int32_t n_chunk = rows_to_chunks(e.counts[i], chunk_size);
+                    if (n_chunk > m_last_chunk) {
+                        const int32_t chunk_step = n_chunk - m_last_chunk;
+                        m_last_chunk = n_chunk;
+                        if ((m_last_chunk % m_params.n_out_freq) / chunk_step == 0) {
+                            save_imatrix();
+                        }
+                        if (m_params.n_save_freq > 0 && (m_last_chunk % m_params.n_save_freq) / chunk_step == 0) {
+                            save_imatrix(m_last_chunk);
+                        }
+                    }
+                }
+                return false;
+            }
+        } else {
+            auto pit = m_pure_alias.find(wname);
+            if (pit != m_pure_alias.end()) {
+                wait_workers();
+                auto it = m_stats.find(pit->second);
+                if (it != m_stats.end()) { m_stats[wname] = it->second; }
+                m_pure_alias.erase(pit);
+            }
+        }
 
         return true;
     }
 
     std::lock_guard<std::mutex> lock(m_mutex);
 
-    // copy the data from the GPU memory if needed
     const bool is_host = ggml_backend_buffer_is_host(src1->buffer);
-
-    if (!is_host) {
-        const size_t src1_nbytes = ggml_nbytes(src1);
-        m_src1_data.resize(src1_nbytes);
-        ggml_backend_tensor_get(src1, m_src1_data.data(), 0, src1_nbytes);
-    }
-
-    const char * data = is_host ? (const char *) src1->data : m_src1_data.data();
     GGML_ASSERT(src1->nb[0] == ggml_element_size(src1));
 
     // this has been adapted to the new format of storing merged experts in a single 3d tensor
@@ -621,13 +1507,11 @@ bool IMatrixCollector::collect_imatrix(struct ggml_tensor * t, bool ask, void * 
     if (t->op == GGML_OP_MUL_MAT_ID) {
         //   ids  -> [n_experts_used, n_tokens]
         //   src1 -> [cols, n_expert_used, n_tokens]
+        wait_workers();
+
         const ggml_tensor * ids = t->src[2];
         const int64_t n_as = src0->ne[2];
         const int64_t n_ids = ids->ne[0];
-
-        // the top-k selected expert ids are stored in the ids tensor
-        // for simplicity, always copy ids to host, because it is small
-        // take into account that ids is not contiguous!
 
         GGML_ASSERT(ids->ne[1] == src1->ne[2]);
 
@@ -637,8 +1521,25 @@ bool IMatrixCollector::collect_imatrix(struct ggml_tensor * t, bool ask, void * 
             GGML_ASSERT(false);
         }
 
-        m_ids.resize(ggml_nbytes(ids));
-        ggml_backend_tensor_get(ids, m_ids.data(), 0, ggml_nbytes(ids));
+        const char * data = nullptr;
+        if (is_host) {
+            data = (const char *) src1->data;
+        } else {
+            const size_t src1_nbytes = ggml_nbytes(src1);
+            m_src1_data.resize(src1_nbytes);
+            ggml_backend_tensor_get(src1, m_src1_data.data(), 0, src1_nbytes);
+            data = m_src1_data.data();
+        }
+
+        const bool ids_is_host = ggml_backend_buffer_is_host(ids->buffer);
+        const char * ids_data = nullptr;
+        if (ids_is_host) {
+            ids_data = (const char *) ids->data;
+        } else {
+            m_ids.resize(ggml_nbytes(ids));
+            ggml_backend_tensor_get(ids, m_ids.data(), 0, ggml_nbytes(ids));
+            ids_data = m_ids.data();
+        }
 
         auto & e = m_stats[wname];
 
@@ -664,34 +1565,79 @@ bool IMatrixCollector::collect_imatrix(struct ggml_tensor * t, bool ask, void * 
         const int64_t ne0 = src1->ne[0];
         const int64_t n_tokens = src1->ne[2];
         const bool has_act = !e.activations.empty();
+        const int32_t cov_r = e.cov_rank > 0 ? e.cov_rank : m_params.cov_rank;
+        if (cov_r > 0 && e.cov.empty()) {
+            e.cov_rank = cov_r;
+            e.cov.resize((size_t) n_as * (size_t) cov_r * (size_t) ne0, 0.0f);
+            e.cov_orth.assign((size_t) n_as, 0);
+        } else if (e.cov_rank > 0 && e.cov_orth.size() < (size_t) n_as) {
+            e.cov_orth.resize((size_t) n_as, 0);
+        }
 
-        // single pass over the routing ids
-        std::vector<uint8_t> touched(n_as, 0);
+        // Bucket row pointers by expert in a single tight pass, then process experts in parallel
+        std::vector<std::vector<const float *>> expert_rows((size_t) n_as);
+        std::vector<int32_t> touched_list;
+        touched_list.reserve((size_t) n_as);
         for (int64_t idx = 0; idx < n_ids; ++idx) {
+            const int64_t i11 = idx % src1->ne[1];
+            const char * base_i11 = data + i11 * src1->nb[1];
             for (int64_t row = 0; row < n_tokens; ++row) {
-                const int32_t ex = *(const int32_t *) (m_ids.data() + row * ids->nb[1] + idx * ids->nb[0]);
+                const int32_t ex = *(const int32_t *) (ids_data + row * ids->nb[1] + idx * ids->nb[0]);
                 GGML_ASSERT(ex >= 0 && ex < n_as);  // sanity check
-                const int64_t i11 = idx % src1->ne[1];
-                const float * x = (const float *) (data + i11 * src1->nb[1] + row * src1->nb[2]);
-                float * acc = e.values.data() + ex * ne0;
-                float * act = has_act ? e.activations.data() + ex * ne0 : nullptr; // legacy imatrix tensors do not have activation sums
+                auto & vec = expert_rows[(size_t) ex];
+                if (vec.empty()) { touched_list.push_back(ex); }
+                vec.push_back((const float *) (base_i11 + row * src1->nb[2]));
+            }
+        }
 
-                e.counts[ex]++;
-                touched[ex] = 1;
-                for (int64_t j = 0; j < ne0; ++j) { acc[j] += x[j] * x[j]; }
-                if (act) {
-                    for (int64_t j = 0; j < ne0; ++j) { act[j] += x[j]; }
+        std::atomic<size_t> next_t{0};
+        std::atomic<bool>   had_non_finite{false};
+        const size_t n_touched = touched_list.size();
+        const size_t cov_stride = (size_t) e.cov_rank * (size_t) ne0;
+
+        auto process_experts = [&]() {
+            CovFdScratch sc;
+            for (;;) {
+                const size_t start = next_t.fetch_add(4, std::memory_order_relaxed);
+                if (start >= n_touched) { break; }
+                const size_t end = std::min(start + 4, n_touched);
+                for (size_t ti = start; ti < end; ++ti) {
+                    const int32_t ex = touched_list[ti];
+                    const auto & rows = expert_rows[(size_t) ex];
+                    float * acc = e.values.data() + (size_t) ex * (size_t) ne0;
+                    float * act = has_act ? e.activations.data() + (size_t) ex * (size_t) ne0 : nullptr;
+                    for (const float * x : rows) {
+                        acc_sum2_sum_f32(acc, act, x, ne0);
+                    }
+                    e.counts[(size_t) ex] += (int64_t) rows.size();
+                    if (e.cov_rank > 0) {
+                        cov_sketch_update(e.cov.data() + (size_t) ex * cov_stride, e.cov_rank, ne0,
+                                rows.data(), (int64_t) rows.size(), e.cov_orth[(size_t) ex], sc);
+                    }
+                    if (!all_finite(acc, (size_t) ne0)) {
+                        had_non_finite.store(true, std::memory_order_relaxed);
+                    }
                 }
             }
+        };
+
+        const size_t n_par = m_workers.empty() ? 0 : std::min<size_t>(m_workers.size(), (n_touched + 3) / 4);
+        if (n_par > 1) {
+            for (size_t w = 0; w < n_par; ++w) {
+                enqueue_task(process_experts);
+            }
+            wait_workers();
+        } else {
+            process_experts();
         }
 
-        // check for non-finite values, only checking experts that were routed to and touched
-        for (int64_t ex = 0; ex < n_as; ++ex) {
-            if (touched[ex] && !all_finite(e.values.data() + ex * ne0, ne0)) {
-                LOG_ERR("%s: non-finite values detected in %s\n", __func__, wname.c_str());
-                exit(1);
-            }
+        if (had_non_finite.load(std::memory_order_relaxed)) {
+            LOG_ERR("%s: non-finite values detected in %s\n", __func__, wname.c_str());
+            exit(1);
         }
+
+        const SrcKey key{ src1, ids, src0->ne[2], src0->ne[3], true };
+        m_ubatch_cache[key] = CachedSrc{ wname, nullptr, {}, {}, src0->ne[2], src0->ne[3] };
 
         for (int64_t ex = 0; ex < n_as; ++ex) {
             const int32_t n_chunk = rows_to_chunks(e.counts[ex], chunk_size);
@@ -707,6 +1653,9 @@ bool IMatrixCollector::collect_imatrix(struct ggml_tensor * t, bool ask, void * 
             }
         }
     } else {
+        if (m_ubatch_wnames.count(wname)) { wait_workers(); }
+        m_ubatch_wnames.insert(wname);
+
         auto & e = m_stats[wname];
         const int64_t n_mat = src0->ne[2] * src0->ne[3];
 
@@ -738,28 +1687,44 @@ bool IMatrixCollector::collect_imatrix(struct ggml_tensor * t, bool ask, void * 
             __func__, m_last_chunk, wname.c_str(), ggml_op_name(t->op), (int)src1->ne[0], (int)src1->ne[1], (int)src1->ne[2], (int)src1->type);
 
         const int64_t ne0 = src1->ne[0];
-        const bool has_act = !e.activations.empty();
-        for (int64_t i3 = 0; i3 < src1->ne[3]; ++i3) {
-            for (int64_t i2 = 0; i2 < src1->ne[2]; ++i2) {
-                // handle 3D+ tensors, but flatten 3D+ activations when model tensor is 2D
-                const int64_t mat_id = (i3 % src0->ne[3]) * src0->ne[2] + (i2 % src0->ne[2]);
-                float * acc = e.values.data() + mat_id * ne0;
-                float * act = has_act ? e.activations.data() + mat_id * ne0 : nullptr;
-                for (int64_t row = 0; row < src1->ne[1]; ++row) {
-                    const float * x = (const float *) (data + row * src1->nb[1] + i2 * src1->nb[2] + i3 * src1->nb[3]);
-                    for (int64_t j = 0; j < ne0; ++j) { acc[j] += x[j] * x[j]; }
-                    if (act) {
-                        for (int64_t j = 0; j < ne0; ++j) { act[j] += x[j]; }
-                    }
-                }
-            }
+        const int32_t cov_r = e.cov_rank > 0 ? e.cov_rank : m_params.cov_rank;
+        if (cov_r > 0 && e.cov.empty()) {
+            e.cov_rank = cov_r;
+            e.cov.resize((size_t) n_mat * (size_t) cov_r * (size_t) ne0, 0.0f);
+            e.cov_orth.assign((size_t) n_mat, 0);
+        } else if (e.cov_rank > 0 && e.cov_orth.size() < (size_t) n_mat) {
+            e.cov_orth.resize((size_t) n_mat, 0);
         }
 
-        // check for non-finite values
-        if (!all_finite(e.values.data(), e.values.size())) {
-            LOG_ERR("%s: non-finite values detected in %s\n", __func__, wname.c_str());
-            exit(1);
+        const size_t src1_nbytes = ggml_nbytes(src1);
+        auto buf = acquire_buf(src1_nbytes);
+        if (is_host) {
+            std::memcpy(buf->data(), src1->data, src1_nbytes);
+        } else {
+            ggml_backend_tensor_get(src1, buf->data(), 0, src1_nbytes);
         }
+
+        int64_t ne_copy[4] = { src1->ne[0], src1->ne[1], src1->ne[2], src1->ne[3] };
+        size_t  nb_copy[4] = { src1->nb[0], src1->nb[1], src1->nb[2], src1->nb[3] };
+        const int64_t s02 = src0->ne[2], s03 = src0->ne[3];
+
+        const SrcKey key{ src1, nullptr, s02, s03, false };
+        CachedSrc csrc;
+        csrc.primary_wname = wname;
+        if (!m_loaded_names.empty()) {
+            csrc.buf = buf;
+            std::memcpy(csrc.ne, ne_copy, sizeof(ne_copy));
+            std::memcpy(csrc.nb, nb_copy, sizeof(nb_copy));
+            csrc.src0_ne2 = s02;
+            csrc.src0_ne3 = s03;
+        }
+        m_ubatch_cache[key] = std::move(csrc);
+
+        Stats * e_ptr = &e;
+        enqueue_task([this, e_ptr, wname, buf, ne_copy, nb_copy, s02, s03]() {
+            run_dense_collect(e_ptr, wname, buf->data(), ne_copy, nb_copy, s02, s03);
+        });
+
         // only 1 count in practice, except when a tensor is used for both MUL_MAT_ID and MUL_MAT
         for (size_t i = 0; i < e.counts.size(); ++i) {
             e.counts[i] += ggml_nrows(src1) / n_mat;
@@ -781,6 +1746,7 @@ bool IMatrixCollector::collect_imatrix(struct ggml_tensor * t, bool ask, void * 
 }
 
 void IMatrixCollector::save_imatrix_legacy(int32_t ncall) const {
+    const_cast<IMatrixCollector *>(this)->sync_and_finalize();
     auto fname = m_params.out_file;
 
     if (ncall > 0) {
@@ -886,6 +1852,7 @@ void IMatrixCollector::save_imatrix_legacy(int32_t ncall) const {
 }
 
 void IMatrixCollector::save_imatrix(int32_t n_chunk) const {
+    const_cast<IMatrixCollector *>(this)->sync_and_finalize();
     auto fname = m_params.out_file;
     int8_t use_legacy_format = m_params.imat_dat;
 
@@ -934,7 +1901,10 @@ void IMatrixCollector::save_imatrix(int32_t n_chunk) const {
         data_size += GGML_PAD(ggml_tensor_overhead() + sizeof(float) * kv.second.activations.size(), GGML_MEM_ALIGN);
         data_size += GGML_PAD(ggml_tensor_overhead() + sizeof(float) * kv.second.values.size(), GGML_MEM_ALIGN);
         data_size += GGML_PAD(ggml_tensor_overhead() + sizeof(float) * kv.second.counts.size(), GGML_MEM_ALIGN);
-        data_size += GGML_PAD(ggml_tensor_overhead() + sizeof(float) * 10, GGML_MEM_ALIGN);
+        if (kv.second.cov_rank > 0 && !kv.second.cov.empty()) {
+            data_size += GGML_PAD(ggml_tensor_overhead() + sizeof(ggml_bf16_t) * kv.second.cov.size(), GGML_MEM_ALIGN);
+        }
+        data_size += GGML_PAD(ggml_tensor_overhead() + sizeof(float) * 12, GGML_MEM_ALIGN);
     }
 
     // deterministic tensor name order
@@ -1038,6 +2008,16 @@ void IMatrixCollector::save_imatrix(int32_t n_chunk) const {
                     ((float *) in_sum->data)[j] = (float) stat.activations[j];
                 }
                 gguf_add_tensor(ctx_gguf, in_sum);
+            }
+
+            if (stat.cov_rank > 0 && !stat.cov.empty()) {
+                const int64_t ne0 = nval / nmat;
+                if (stat.cov.size() == (size_t) nmat * (size_t) stat.cov_rank * (size_t) ne0) {
+                    struct ggml_tensor * in_cov = ggml_new_tensor_3d(ctx, GGML_TYPE_BF16, ne0, stat.cov_rank, nmat);
+                    ggml_format_name(in_cov, "%s.in_cov", name.c_str());
+                    ggml_fp32_to_bf16_row(stat.cov.data(), (ggml_bf16_t *) in_cov->data, (int64_t) stat.cov.size());
+                    gguf_add_tensor(ctx_gguf, in_cov);
+                }
             }
         } else {
             LOG_WRN("%s: no data for tensor %s\n", __func__, name.c_str());
@@ -1184,6 +2164,38 @@ bool IMatrixCollector::load_imatrix(const char * file_name) {
 
                 for (int64_t j = 0; j < nact; ++j) { e.activations[j] += entry.activations[j]; }
             } else { e.activations.clear(); }
+
+            if (entry.cov_rank > 0 && !entry.cov.empty() && (first_contribution || e.cov_rank > 0)) {
+                const int64_t ne0 = nval / ncounts;
+                const int32_t r_target = m_params.cov_rank > 0
+                    ? m_params.cov_rank
+                    : std::max(e.cov_rank, entry.cov_rank);
+                if (e.cov.empty()) {
+                    e.cov_rank = r_target;
+                    e.cov.assign((size_t) ncounts * (size_t) r_target * (size_t) ne0, 0.0f);
+                    for (int64_t m_id = 0; m_id < ncounts; ++m_id) {
+                        cov_sketch_merge(
+                                e.cov.data() + (size_t) m_id * (size_t) r_target * (size_t) ne0, r_target,
+                                nullptr, 0,
+                                entry.cov.data() + (size_t) m_id * (size_t) entry.cov_rank * (size_t) ne0, entry.cov_rank,
+                                ne0);
+                    }
+                } else {
+                    std::vector<float> merged((size_t) ncounts * (size_t) r_target * (size_t) ne0, 0.0f);
+                    for (int64_t m_id = 0; m_id < ncounts; ++m_id) {
+                        cov_sketch_merge(
+                                merged.data() + (size_t) m_id * (size_t) r_target * (size_t) ne0, r_target,
+                                e.cov.data() + (size_t) m_id * (size_t) e.cov_rank * (size_t) ne0, e.cov_rank,
+                                entry.cov.data() + (size_t) m_id * (size_t) entry.cov_rank * (size_t) ne0, entry.cov_rank,
+                                ne0);
+                    }
+                    e.cov = std::move(merged);
+                    e.cov_rank = r_target;
+                }
+            } else {
+                e.cov.clear();
+                e.cov_rank = 0;
+            }
         }
     }
 
@@ -1199,6 +2211,7 @@ bool IMatrixCollector::load_imatrix(const char * file_name) {
     // Calculate the last chunk count
     int64_t max_count = 0;
     for (const auto & stats : m_stats) {
+        m_loaded_names.insert(stats.first);
         for (int64_t count : stats.second.counts) {
             if (count > max_count) {
                 max_count = count;
@@ -1595,6 +2608,7 @@ static bool compute_imatrix(llama_context * ctx, const common_params & params, c
 
                 return false;
             }
+            g_collector.finish_ubatch();
 
             if (nextn && !nextn->decode(ctx, batch)) {
                 return false;
@@ -2011,6 +3025,11 @@ static bool probe_tensors(llama_context * ctx, const common_params & params, int
 
             const int64_t n_per_row = mt->ne[0];
             const float * imatrix = nullptr;
+            const float * acts_ptr = nullptr;
+            const float * cov_ptr = nullptr;
+            int32_t cov_r = 0;
+            std::vector<float> acts_norm;
+            std::vector<float> cov_norm;
             const auto it = mstats.find(name);
             if (it != mstats.end() && !it->second.counts.empty() && !it->second.values.empty()) {
                 const Stats & e = it->second;
@@ -2026,6 +3045,33 @@ static bool probe_tensors(llama_context * ctx, const common_params & params, int
 
                 if (weights.size() == size_t(mt->ne[0]*mt->ne[2]*mt->ne[3])) {
                     imatrix = weights.data();
+                    if (e.activations.size() == weights.size()) {
+                        acts_norm.assign(e.activations.size(), 0.0f);
+                        for (size_t j = 0; j < ncounts; ++j) {
+                            const float count = (float) e.counts[j];
+                            if (count > 0.0f) {
+                                for (size_t i = 0; i < ne0; ++i) {
+                                    acts_norm[j*ne0 + i] = e.activations[j*ne0 + i] / count;
+                                }
+                            }
+                        }
+                        acts_ptr = acts_norm.data();
+                    }
+                    if (e.cov_rank > 0 && e.cov.size() == weights.size() * (size_t) e.cov_rank) {
+                        cov_norm.assign(e.cov.size(), 0.0f);
+                        const size_t slice_elems = (size_t) e.cov_rank * ne0;
+                        for (size_t j = 0; j < ncounts; ++j) {
+                            const float count = (float) e.counts[j];
+                            if (count > 0.0f) {
+                                const float inv_sqrt = 1.0f / std::sqrt(count);
+                                for (size_t i = 0; i < slice_elems; ++i) {
+                                    cov_norm[j*slice_elems + i] = e.cov[j*slice_elems + i] * inv_sqrt;
+                                }
+                            }
+                        }
+                        cov_ptr = cov_norm.data();
+                        cov_r   = e.cov_rank;
+                    }
                 } else if (name != "token_embd.weight" && name != "per_layer_token_embd.weight") {
                     LOG_ERR("%s: imatrix size %zu is different from tensor size %" PRId64 " for %s\n",
                         __func__, weights.size(), mt->ne[0]*mt->ne[2]*mt->ne[3], name.c_str());
@@ -2091,8 +3137,11 @@ static bool probe_tensors(llama_context * ctx, const common_params & params, int
                 parallel_for((int) jobs.size(), workers, [&](int job) {
                     const int64_t r0 = jobs[job].first;
                     const int64_t r1 = jobs[job].second;
-                    const float * imat = imatrix ? imatrix + (r0/rows_per_expert)*n_per_row : nullptr;
-                    ggml_quantize_chunk(type, f32.data(), quantized.data(), (r0 - row0)*n_per_row, r1 - r0, n_per_row, imat);
+                    const int64_t ex = r0 / rows_per_expert;
+                    const float * imat = imatrix  ? imatrix  + ex * n_per_row : nullptr;
+                    const float * act  = acts_ptr ? acts_ptr + ex * n_per_row : nullptr;
+                    const float * cov  = cov_ptr  ? cov_ptr  + ex * (int64_t) cov_r * n_per_row : nullptr;
+                    ggml_quantize_chunk_with_hessian(type, f32.data(), quantized.data(), (r0 - row0)*n_per_row, r1 - r0, n_per_row, imat, act, cov, cov_r);
                 });
 
                 for (const uint8_t b : quantized) { hash = (hash ^ b) * 0x100000001b3ull; }
@@ -2437,6 +3486,9 @@ int main(int argc, char ** argv) {
 
         params.n_parallel = n_seq;
         params.n_ctx      = n_kv;
+        if (n_seq > 1) {
+            params.kv_unified = true;
+        }
 
         params.n_batch = std::min(params.n_batch, n_kv);
     }
@@ -2578,7 +3630,14 @@ int main(int argc, char ** argv) {
     params.warmup = false;
 
     // init
+    const bool skip_logits = !probe_only && !params.compute_ppl && !params.process_output && !params.load_mtp;
+    if (skip_logits) {
+        llama_set_next_context_skip_logits(true);
+    }
     auto llama_init = common_init_from_params(params);
+    if (skip_logits) {
+        llama_set_next_context_skip_logits(false);
+    }
 
     auto * model = llama_init->model();
     auto * ctx   = llama_init->context();
@@ -2586,6 +3645,12 @@ int main(int argc, char ** argv) {
     if (model == nullptr || ctx == nullptr) {
         LOG_ERR("%s : failed to init\n", __func__);
         return 1;
+    }
+
+    if (!probe_only) {
+        llama_set_moe_cache_capture_act(ctx, true);
+        const int n_work = params.cpuparams_batch.n_threads > 0 ? params.cpuparams_batch.n_threads : params.cpuparams.n_threads;
+        g_collector.start_workers(n_work);
     }
 
     const int n_ctx_train = llama_model_n_ctx_train(model);
