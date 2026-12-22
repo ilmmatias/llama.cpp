@@ -2623,9 +2623,15 @@ private:
         return output_ptr != nullptr;
     }
 
-    bool ensure_routes(size_t size) {
+    bool ensure_routes(size_t size, size_t preserve_bytes = 0) {
         if (route_size >= size) {
             return true;
+        }
+        const size_t copy_bytes = route_ptr != nullptr ? std::min(preserve_bytes, route_size) : 0;
+        std::vector<uint8_t> saved;
+        if (copy_bytes > 0) {
+            saved.resize(copy_bytes);
+            memcpy(saved.data(), route_ptr, copy_bytes);
         }
         if (route_buffer != nullptr) {
             ggml_backend_buffer_free(route_buffer);
@@ -4509,8 +4515,14 @@ private:
 
         const bool hits_f16 = prefill_hits_f16;
         int64_t chunk_tokens = prefill_hits_chunk_tokens(n_ids, hits_f16);
+        if (capture_act) {
+            // Keeping F32 act [ffn_dim, n_ids, chunk] alive as a graph output uses much more VRAM
+            // than F16 down_out; cap chunk_tokens to 256 (~40 MiB at ffn_dim=4096, n_ids=10).
+            chunk_tokens = std::min<int64_t>(chunk_tokens, 256);
+        }
         const size_t hit_ids_bytes = total_routes * sizeof(int32_t);
-        if (!ensure_routes(hit_ids_bytes)) {
+        const size_t init_routes_bytes = want_misses ? (GGML_PAD(hit_ids_bytes, 64) + hit_ids_bytes) : hit_ids_bytes;
+        if (!ensure_routes(init_routes_bytes)) {
             return false;
         }
         auto * pinned_hit_slot_ids = (int32_t *) route_ptr;
@@ -4615,11 +4627,17 @@ private:
         const size_t miss_ids_bytes  = miss_routes * sizeof(int32_t);
         const size_t hit_row_bytes     = hits_f16 ? (size_t) layer.output_dim * sizeof(uint16_t) : output_row_bytes;
         const size_t hit_out_bytes     = has_hits ? total_routes * hit_row_bytes : 0;
-        const size_t total_out_bytes   = hit_out_bytes + miss_routes * output_row_bytes;
+        const size_t out_end_bytes     = hit_out_bytes + miss_routes * output_row_bytes;
+        const size_t act_row_bytes     = (size_t) layer.ffn_dim * sizeof(float);
+        const size_t hit_act_byte_base  = want_act ? GGML_PAD(out_end_bytes, 64) : 0;
+        const size_t hit_act_bytes      = (want_act && has_hits) ? total_routes * act_row_bytes : 0;
+        const size_t miss_act_byte_base = want_act ? GGML_PAD(hit_act_byte_base + hit_act_bytes, 64) : 0;
+        const size_t miss_act_bytes     = want_act ? miss_routes * act_row_bytes : 0;
+        const size_t total_out_bytes    = want_act ? (miss_act_byte_base + miss_act_bytes) : out_end_bytes;
 
         if (!ensure_input(x_total_bytes) ||
             !ensure_output(total_out_bytes) ||
-            (need_miss_ring && !ensure_routes(miss_ids_offset + miss_ids_bytes))) {
+            (need_miss_ring && !ensure_routes(miss_ids_offset + miss_ids_bytes, hit_ids_bytes))) {
             return false;
         }
         pinned_hit_slot_ids = (int32_t *) route_ptr;
