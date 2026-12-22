@@ -1,0 +1,1409 @@
+#include "imatrix-hip.h"
+
+#ifdef IMATRIX_USE_HIP
+
+#include <hip/hip_runtime.h>
+#include <rocblas/rocblas.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <vector>
+
+namespace {
+
+constexpr int    FD_MAX_R        = 32;
+constexpr int    FD_MAX_N        = 2 * FD_MAX_R; // 64
+constexpr int    FD_THREADS      = 256;
+constexpr size_t VRAM_HEADROOM_B = 1ULL << 30;   // keep >= 1 GiB free for compute buffers
+
+static inline bool hip_ok(hipError_t err, const char * what) {
+    if (err != hipSuccess) {
+        std::fprintf(stderr, "imatrix-hip: %s failed: %s\n", what, hipGetErrorString(err));
+        return false;
+    }
+    return true;
+}
+
+static inline bool blas_ok(rocblas_status st, const char * what) {
+    if (st != rocblas_status_success) {
+        std::fprintf(stderr, "imatrix-hip: rocBLAS %s failed (%d)\n", what, (int) st);
+        return false;
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Dense sum2 + sum1 accumulation (zero atomics, coalesced across ne0)
+// ---------------------------------------------------------------------------
+__global__ void k_imatrix_dense_sum2(
+        const char * __restrict__ src1,
+        float * __restrict__ values,
+        float * __restrict__ activations,
+        int64_t ne0, int64_t ne1, int64_t ne2, int64_t ne3,
+        size_t nb1, size_t nb2, size_t nb3,
+        int64_t src0_ne2, int64_t src0_ne3) {
+    const int64_t j = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (j >= ne0) { return; }
+
+    const int64_t mat_id = blockIdx.y;
+    const int64_t m2 = mat_id % src0_ne2;
+    const int64_t m3 = mat_id / src0_ne2;
+
+    float s2 = 0.0f;
+    float s1 = 0.0f;
+    for (int64_t i3 = m3; i3 < ne3; i3 += src0_ne3) {
+        const char * p3 = src1 + (size_t) i3 * nb3;
+        for (int64_t i2 = m2; i2 < ne2; i2 += src0_ne2) {
+            const char * p2 = p3 + (size_t) i2 * nb2;
+            for (int64_t r = 0; r < ne1; ++r) {
+                const float v = ((const float *) (p2 + (size_t) r * nb1))[j];
+                s2 = fmaf(v, v, s2);
+                s1 += v;
+            }
+        }
+    }
+
+    const size_t off = (size_t) mat_id * (size_t) ne0 + (size_t) j;
+    values[off] += s2;
+    if (activations) {
+        activations[off] += s1;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// MoE CSR bucketing by expert ID (ids [n_ids, n_tokens])
+// ---------------------------------------------------------------------------
+__global__ void k_imatrix_moe_count(
+        const char * __restrict__ ids,
+        int32_t * __restrict__ ex_counts,
+        int64_t * __restrict__ total_counts,
+        int64_t n_as, int64_t n_ids, int64_t n_tokens,
+        size_t ids_nb0, size_t ids_nb1) {
+    const int64_t tid = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t total = n_ids * n_tokens;
+    if (tid >= total) { return; }
+
+    const int64_t idx = tid / n_tokens;
+    const int64_t row = tid - idx * n_tokens;
+    const int32_t ex  = *(const int32_t *) (ids + (size_t) row * ids_nb1 + (size_t) idx * ids_nb0);
+    if (ex >= 0 && ex < n_as) {
+        atomicAdd(&ex_counts[ex], 1);
+        atomicAdd((unsigned long long *) &total_counts[ex], 1ULL);
+    }
+}
+
+__global__ void k_imatrix_moe_prefix(
+        const int32_t * __restrict__ ex_counts,
+        int32_t * __restrict__ ex_offsets,
+        int32_t * __restrict__ ex_cursor,
+        int32_t * __restrict__ max_count_out,
+        int64_t n_as) {
+    if (threadIdx.x != 0) { return; }
+    int32_t sum = 0;
+    int32_t mx  = 0;
+    for (int64_t i = 0; i < n_as; ++i) {
+        const int32_t c = ex_counts[i];
+        ex_offsets[i] = sum;
+        ex_cursor[i]  = sum;
+        sum += c;
+        if (c > mx) { mx = c; }
+    }
+    ex_offsets[n_as] = sum;
+    *max_count_out   = mx;
+}
+
+__global__ void k_imatrix_moe_scatter(
+        const char * __restrict__ ids,
+        int32_t * __restrict__ ex_cursor,
+        uint32_t * __restrict__ ex_rows,
+        int64_t n_as, int64_t n_ids, int64_t n_tokens, int64_t ne11,
+        size_t ids_nb0, size_t ids_nb1) {
+    const int64_t tid = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t total = n_ids * n_tokens;
+    if (tid >= total) { return; }
+
+    const int64_t idx = tid / n_tokens;
+    const int64_t row = tid - idx * n_tokens;
+    const int32_t ex  = *(const int32_t *) (ids + (size_t) row * ids_nb1 + (size_t) idx * ids_nb0);
+    if (ex >= 0 && ex < n_as) {
+        const int32_t pos = atomicAdd(&ex_cursor[ex], 1);
+        const uint32_t i11 = (uint32_t) (idx % ne11);
+        ex_rows[pos] = i11 * (uint32_t) n_tokens + (uint32_t) row;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// MoE sum2 + sum1 accumulation (zero atomics, coalesced across ne0)
+// ---------------------------------------------------------------------------
+__global__ void k_imatrix_moe_sum2(
+        const char * __restrict__ src1,
+        const int32_t * __restrict__ ex_offsets,
+        const uint32_t * __restrict__ ex_rows,
+        float * __restrict__ values,
+        float * __restrict__ activations,
+        int64_t ne0, int64_t n_tokens, size_t nb11, size_t nb12) {
+    const int64_t j  = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t ex = blockIdx.y;
+    if (j >= ne0) { return; }
+
+    const int32_t start = ex_offsets[ex];
+    const int32_t end   = ex_offsets[ex + 1];
+    if (start >= end) { return; }
+
+    float s2 = 0.0f;
+    float s1 = 0.0f;
+    const uint32_t n_tok_u = (uint32_t) n_tokens;
+    for (int32_t p = start; p < end; ++p) {
+        const uint32_t code = ex_rows[p];
+        const uint32_t i11  = code / n_tok_u;
+        const uint32_t row  = code - i11 * n_tok_u;
+        const float v = ((const float *) (src1 + (size_t) i11 * nb11 + (size_t) row * nb12))[j];
+        s2 = fmaf(v, v, s2);
+        s1 += v;
+    }
+
+    const size_t off = (size_t) ex * (size_t) ne0 + (size_t) j;
+    values[off] += s2;
+    if (activations) {
+        activations[off] += s1;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Batched Frequent Directions using rocBLAS strided batched SGEMM + LDS Jacobi
+//   Step 1: k_imatrix_pack_W  -> packs [B_existing (r rows) ; incoming (<=r rows)] into W [batch_cnt, 2r, ne0]
+//   Step 2: rocblas_sgemm_strided_batched -> G [batch_cnt, 2r, 2r] = W * W^T
+//   Step 3: k_imatrix_jacobi_c -> eigendecomp G [2r, 2r] in LDS -> C [batch_cnt, r, 2r]
+//   Step 4: rocblas_sgemm_strided_batched -> B [batch_cnt, r, ne0] = C * W
+// ---------------------------------------------------------------------------
+__device__ __forceinline__ const float * fetch_row_ptr(
+        const char * src1,
+        bool is_moe,
+        const uint32_t * ex_rows,
+        int32_t row_idx,
+        int64_t n_tokens, size_t nb11, size_t nb12,
+        int64_t mat_id, int64_t ne1, int64_t ne2,
+        size_t nb1, size_t nb2, size_t nb3,
+        int64_t src0_ne2, int64_t src0_ne3) {
+    if (is_moe) {
+        const uint32_t code = ex_rows[row_idx];
+        const uint32_t n_tok_u = (uint32_t) n_tokens;
+        const uint32_t i11 = code / n_tok_u;
+        const uint32_t row = code - i11 * n_tok_u;
+        return (const float *) (src1 + (size_t) i11 * nb11 + (size_t) row * nb12);
+    } else {
+        const int64_t m2 = mat_id % src0_ne2;
+        const int64_t m3 = mat_id / src0_ne2;
+        const int64_t n2_per_mat = (ne2 - m2 + src0_ne2 - 1) / src0_ne2;
+        const int64_t r  = row_idx % ne1;
+        const int64_t q  = row_idx / ne1;
+        const int64_t k2 = q % n2_per_mat;
+        const int64_t k3 = q / n2_per_mat;
+        const int64_t i2 = m2 + k2 * src0_ne2;
+        const int64_t i3 = m3 + k3 * src0_ne3;
+        return (const float *) (src1 + (size_t) i3 * nb3 + (size_t) i2 * nb2 + (size_t) r * nb1);
+    }
+}
+
+// Packs B [r, ne0] into W[0..r-1] and incoming slice [off..off+r-1] into W[r..2r-1] (zero-padded).
+// If active_ids != nullptr, batch slot `ex` corresponds to expert `real_ex = active_ids[ex]`.
+// Grid: ((ne0 + 255) / 256, n_batch, 1) -> 100% coalesced across ne0, all active experts/chunks in parallel!
+__global__ void k_imatrix_pack_W(
+        const char * __restrict__ src1,
+        const float * __restrict__ B_all,
+        float * __restrict__ W_all,
+        int32_t * __restrict__ active_rows_out,
+        const int32_t * __restrict__ active_ids,
+        int32_t r, int64_t ne0, int64_t n_batch,
+        int32_t off, bool include_B, bool is_moe,
+        // MoE
+        const int32_t * __restrict__ ex_offsets,
+        const uint32_t * __restrict__ ex_rows,
+        int64_t n_tokens, size_t nb11, size_t nb12,
+        // Dense
+        int64_t ne1, int64_t ne2, int64_t ne3,
+        size_t nb1, size_t nb2, size_t nb3,
+        int64_t src0_ne2, int64_t src0_ne3,
+        int32_t dense_chunk_rows, int32_t dense_total_rows) {
+    const int64_t j  = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t ex = blockIdx.y;
+    if (ex >= n_batch || j >= ne0) { return; }
+
+    const int64_t real_ex = active_ids ? (int64_t) active_ids[ex] : ex;
+
+    int32_t start = 0;
+    int32_t m     = 0;
+    int64_t dense_mat_id = real_ex;
+    if (is_moe) {
+        start = ex_offsets[real_ex];
+        m     = ex_offsets[real_ex + 1] - start;
+    } else if (dense_chunk_rows > 0) {
+        dense_mat_id = 0;
+        start = (int32_t) ex * dense_chunk_rows;
+        m     = dense_total_rows - start;
+        if (m > dense_chunk_rows) { m = dense_chunk_rows; }
+    } else {
+        const int64_t m2 = ex % src0_ne2;
+        const int64_t m3 = ex / src0_ne2;
+        const int64_t n2_per_mat = (ne2 - m2 + src0_ne2 - 1) / src0_ne2;
+        const int64_t n3_per_mat = (ne3 - m3 + src0_ne3 - 1) / src0_ne3;
+        m = (int32_t) (ne1 * n2_per_mat * n3_per_mat);
+    }
+
+    const int32_t take_max = include_B ? r : (2 * r);
+    const int32_t rem      = (m > off) ? (m - off) : 0;
+    const int32_t take     = (rem < take_max) ? rem : take_max;
+    const int32_t n2       = 2 * r;
+
+    if (j == 0) {
+        active_rows_out[ex] = take; // 0 means no incoming rows in this round -> preserve B untouched
+    }
+
+    const float * B = B_all + (size_t) real_ex * (size_t) r * (size_t) ne0;
+    float * W       = W_all + (size_t) ex * (size_t) n2 * (size_t) ne0;
+
+    if (take <= 0) {
+        // Still copy B into W[0..r-1] and zero W[r..2r-1] so B = C * W with C = [I, 0] is a no-op!
+        for (int i = 0; i < r; ++i) {
+            W[(size_t) i * (size_t) ne0 + (size_t) j] = include_B ? B[(size_t) i * (size_t) ne0 + (size_t) j] : 0.0f;
+        }
+        for (int i = r; i < n2; ++i) {
+            W[(size_t) i * (size_t) ne0 + (size_t) j] = 0.0f;
+        }
+        return;
+    }
+
+    int row_out = 0;
+    if (include_B) {
+        for (int i = 0; i < r; ++i) {
+            W[(size_t) i * (size_t) ne0 + (size_t) j] = B[(size_t) i * (size_t) ne0 + (size_t) j];
+        }
+        row_out = r;
+    }
+
+    for (int t = 0; t < take; ++t) {
+        const float * x = fetch_row_ptr(
+                src1, is_moe, ex_rows, start + off + t, n_tokens, nb11, nb12,
+                dense_mat_id, ne1, ne2, nb1, nb2, nb3, src0_ne2, src0_ne3);
+        W[(size_t) (row_out + t) * (size_t) ne0 + (size_t) j] = x[j];
+    }
+    for (int i = row_out + take; i < n2; ++i) {
+        W[(size_t) i * (size_t) ne0 + (size_t) j] = 0.0f;
+    }
+}
+
+// Scatter compacted B_tmp [n_batch, r, ne0] back into B_all [active_ids[ex], r, ne0] (100% coalesced across ne0).
+__global__ void k_imatrix_scatter_B(
+        const float * __restrict__ B_tmp,
+        float * __restrict__ B_all,
+        const int32_t * __restrict__ active_ids,
+        int32_t r, int64_t ne0, int64_t n_batch) {
+    const int64_t j  = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t ex = blockIdx.y;
+    if (ex >= n_batch || j >= ne0) { return; }
+
+    const int64_t real_ex = (int64_t) active_ids[ex];
+    const float * src = B_tmp + (size_t) ex      * (size_t) r * (size_t) ne0;
+    float * dst       = B_all + (size_t) real_ex * (size_t) r * (size_t) ne0;
+    for (int i = 0; i < r; ++i) {
+        dst[(size_t) i * (size_t) ne0 + (size_t) j] = src[(size_t) i * (size_t) ne0 + (size_t) j];
+    }
+}
+
+// Level-1 MoE tree pack: job k packs job_len[k] (<= 2r) rows from ex_rows[job_start[k]..] into W[k, 0..2r-1].
+__global__ void k_imatrix_pack_W_moe_leaves(
+        const char * __restrict__ src1,
+        const uint32_t * __restrict__ ex_rows,
+        const int32_t * __restrict__ job_start,
+        const int32_t * __restrict__ job_len,
+        float * __restrict__ W_all,
+        int32_t * __restrict__ active_rows_out,
+        int32_t r, int64_t ne0, int64_t n_jobs,
+        int64_t n_tokens, size_t nb11, size_t nb12) {
+    const int64_t j = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t k = blockIdx.y;
+    if (k >= n_jobs || j >= ne0) { return; }
+
+    const int32_t start = job_start[k];
+    const int32_t len   = job_len[k];
+    const int32_t n2    = 2 * r;
+    if (j == 0) { active_rows_out[k] = len; }
+
+    float * W = W_all + (size_t) k * (size_t) n2 * (size_t) ne0;
+    const uint32_t n_tok_u = (uint32_t) n_tokens;
+    for (int t = 0; t < len; ++t) {
+        const uint32_t code = ex_rows[start + t];
+        const uint32_t i11  = code / n_tok_u;
+        const uint32_t row  = code - i11 * n_tok_u;
+        const float * x = (const float *) (src1 + (size_t) i11 * nb11 + (size_t) row * nb12);
+        W[(size_t) t * (size_t) ne0 + (size_t) j] = x[j];
+    }
+    for (int t = len; t < n2; ++t) {
+        W[(size_t) t * (size_t) ne0 + (size_t) j] = 0.0f;
+    }
+}
+
+// Tree merge pack: job k packs two r-row chunks B_in[left_chunk[k]] and B_in[right_chunk[k]] into W[k, 0..2r-1].
+__global__ void k_imatrix_pack_W_moe_merge(
+        const float * __restrict__ B_in,
+        const int32_t * __restrict__ left_chunk,
+        const int32_t * __restrict__ right_chunk,
+        float * __restrict__ W_all,
+        int32_t * __restrict__ active_rows_out,
+        int32_t r, int64_t ne0, int64_t n_jobs) {
+    const int64_t j = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t k = blockIdx.y;
+    if (k >= n_jobs || j >= ne0) { return; }
+
+    const int32_t n2 = 2 * r;
+    if (j == 0) { active_rows_out[k] = n2; }
+
+    const float * srcL = B_in  + (size_t) left_chunk[k]  * (size_t) r  * (size_t) ne0;
+    const float * srcR = B_in  + (size_t) right_chunk[k] * (size_t) r  * (size_t) ne0;
+    float * W          = W_all + (size_t) k              * (size_t) n2 * (size_t) ne0;
+    for (int i = 0; i < r; ++i) {
+        W[(size_t) i       * (size_t) ne0 + (size_t) j] = srcL[(size_t) i * (size_t) ne0 + (size_t) j];
+        W[(size_t) (r + i) * (size_t) ne0 + (size_t) j] = srcR[(size_t) i * (size_t) ne0 + (size_t) j];
+    }
+}
+
+// Copy r-row chunks: B_in[src_chunk[k]] -> B_out[dst_chunk[k]] (for odd/singleton chunks in MoE tree).
+__global__ void k_imatrix_copy_chunks(
+        const float * __restrict__ B_in,
+        float * __restrict__ B_out,
+        const int32_t * __restrict__ src_chunk,
+        const int32_t * __restrict__ dst_chunk,
+        int32_t r, int64_t ne0, int64_t n_copies) {
+    const int64_t j = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t k = blockIdx.y;
+    if (k >= n_copies || j >= ne0) { return; }
+
+    const float * src = B_in  + (size_t) src_chunk[k] * (size_t) r * (size_t) ne0;
+    float * dst       = B_out + (size_t) dst_chunk[k] * (size_t) r * (size_t) ne0;
+    for (int i = 0; i < r; ++i) {
+        dst[(size_t) i * (size_t) ne0 + (size_t) j] = src[(size_t) i * (size_t) ne0 + (size_t) j];
+    }
+}
+
+// Final MoE tree fold pack: slot k packs B_cov[active_ids[k]] into W[k, 0..r-1] and B_leaf[leaf_chunk[k]] into W[k, r..2r-1].
+__global__ void k_imatrix_pack_W_moe_fold(
+        const float * __restrict__ B_cov,
+        const float * __restrict__ B_leaf,
+        const int32_t * __restrict__ active_ids,
+        const int32_t * __restrict__ leaf_chunk,
+        float * __restrict__ W_all,
+        int32_t * __restrict__ active_rows_out,
+        int32_t r, int64_t ne0, int64_t n_act) {
+    const int64_t j = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t k = blockIdx.y;
+    if (k >= n_act || j >= ne0) { return; }
+
+    const int32_t n2 = 2 * r;
+    if (j == 0) { active_rows_out[k] = r; }
+
+    const int64_t real_ex = active_ids ? (int64_t) active_ids[k] : k;
+    const int64_t leaf_id = leaf_chunk ? (int64_t) leaf_chunk[k] : k;
+    const float * cov  = B_cov  + (size_t) real_ex * (size_t) r  * (size_t) ne0;
+    const float * leaf = B_leaf + (size_t) leaf_id * (size_t) r  * (size_t) ne0;
+    float * W          = W_all  + (size_t) k       * (size_t) n2 * (size_t) ne0;
+    for (int i = 0; i < r; ++i) {
+        W[(size_t) i       * (size_t) ne0 + (size_t) j] = cov[(size_t) i * (size_t) ne0 + (size_t) j];
+        W[(size_t) (r + i) * (size_t) ne0 + (size_t) j] = leaf[(size_t) i * (size_t) ne0 + (size_t) j];
+    }
+}
+
+// Parallel round-robin Jacobi eigendecomp of G [n2 x n2] -> writes shrunk projection C [r x n2] (row-major).
+// Only 33 KB LDS -> high occupancy, 6 sweeps w/ 1e-4f tol -> converges in ~3-4 sweeps (~0.15ms for 512 experts!).
+__global__ __launch_bounds__(FD_THREADS, 2)
+void k_imatrix_jacobi_c(
+        const float * __restrict__ G_all,
+        const int32_t * __restrict__ active_rows,
+        const int32_t * __restrict__ active_ids,
+        float * __restrict__ C_all,
+        uint8_t * __restrict__ cov_orth_all,
+        int32_t r, int64_t n_batch) {
+    const int64_t ex = blockIdx.x;
+    if (ex >= n_batch) { return; }
+    const int64_t real_ex = active_ids ? (int64_t) active_ids[ex] : ex;
+
+    const int n2 = 2 * r;
+    const int tid = threadIdx.x;
+    float * C_out = C_all + (size_t) ex * (size_t) r * (size_t) n2;
+
+    // Fast path: no incoming rows in this round -> C = [I_r, 0] preserves B untouched!
+    if (active_rows[ex] <= 0) {
+        for (int idx = tid; idx < r * n2; idx += FD_THREADS) {
+            const int k = idx / n2;
+            const int a = idx - k * n2;
+            C_out[idx] = (k == a) ? 1.0f : 0.0f;
+        }
+        return;
+    }
+
+    const float * G_in = G_all + (size_t) ex * (size_t) n2 * (size_t) n2;
+
+    __shared__ float s_G[FD_MAX_N][FD_MAX_N + 1];
+    __shared__ float s_V[FD_MAX_N][FD_MAX_N + 1];
+    __shared__ float s_evals[FD_MAX_N];
+    __shared__ int   s_order[FD_MAX_N];
+    __shared__ int   s_idx[FD_MAX_N];
+    __shared__ int   s_p[FD_MAX_R];
+    __shared__ int   s_q[FD_MAX_R];
+    __shared__ float s_c[FD_MAX_R];
+    __shared__ float s_s[FD_MAX_R];
+    __shared__ int   s_converged;
+
+    for (int idx = tid; idx < n2 * n2; idx += FD_THREADS) {
+        const int ri = idx / n2;
+        const int ci = idx - ri * n2;
+        s_G[ri][ci] = G_in[idx];
+        s_V[ri][ci] = (ri == ci) ? 1.0f : 0.0f;
+    }
+    if (tid < n2) { s_idx[tid] = tid; }
+    __syncthreads();
+
+    const int n_pairs = n2 >> 1; // n2 = 2*r is always even
+    float diag_scale = 0.0f;
+    if (tid == 0) {
+        for (int i = 0; i < n2; ++i) {
+            diag_scale = fmaxf(diag_scale, fabsf(s_G[i][i]));
+        }
+        s_evals[0] = diag_scale;
+    }
+    __syncthreads();
+    diag_scale = s_evals[0];
+
+    // If zero matrix, write C = 0
+    if (diag_scale <= 1e-24f) {
+        for (int idx = tid; idx < r * n2; idx += FD_THREADS) { C_out[idx] = 0.0f; }
+        if (tid == 0 && cov_orth_all) { cov_orth_all[real_ex] = 1; }
+        return;
+    }
+
+    // Quadratic convergence: 1e-4f off-diagonal tol gives ~1e-8 eigenvalue precision in 3-4 sweeps
+    const float eps_tol = 1e-4f * diag_scale;
+
+    for (int sweep = 0; sweep < 6; ++sweep) {
+        if (tid == 0) { s_converged = 1; }
+        __syncthreads();
+
+        for (int rnd = 0; rnd < n2 - 1; ++rnd) {
+            if (tid < n_pairs) {
+                int p = s_idx[tid];
+                int q = s_idx[n2 - 1 - tid];
+                if (p > q) { int tmp = p; p = q; q = tmp; }
+                s_p[tid] = p;
+                s_q[tid] = q;
+                const float gpq = s_G[p][q];
+                if (fabsf(gpq) > eps_tol) {
+                    s_converged = 0;
+                    const float gpp = s_G[p][p];
+                    const float gqq = s_G[q][q];
+                    const float tau = (gqq - gpp) / (2.0f * gpq);
+                    const float t   = (tau >= 0.0f)
+                        ? (1.0f / (tau + sqrtf(1.0f + tau * tau)))
+                        : (-1.0f / (-tau + sqrtf(1.0f + tau * tau)));
+                    const float c = rsqrtf(1.0f + t * t);
+                    s_c[tid] = c;
+                    s_s[tid] = t * c;
+                } else {
+                    s_c[tid] = 1.0f;
+                    s_s[tid] = 0.0f;
+                }
+            }
+            __syncthreads();
+
+            const int total_rc = n_pairs * n2;
+            for (int work = tid; work < total_rc; work += FD_THREADS) {
+                const int k   = work / n2;
+                const int col = work - k * n2;
+                const float s = s_s[k];
+                if (s == 0.0f) { continue; }
+                const float c = s_c[k];
+                const int   p = s_p[k];
+                const int   q = s_q[k];
+                const float gp = s_G[p][col];
+                const float gq = s_G[q][col];
+                s_G[p][col] = c * gp - s * gq;
+                s_G[q][col] = s * gp + c * gq;
+            }
+            __syncthreads();
+
+            for (int work = tid; work < total_rc; work += FD_THREADS) {
+                const int k   = work / n2;
+                const int row = work - k * n2;
+                const float s = s_s[k];
+                if (s == 0.0f) { continue; }
+                const float c = s_c[k];
+                const int   p = s_p[k];
+                const int   q = s_q[k];
+                const float gp = s_G[row][p];
+                const float gq = s_G[row][q];
+                s_G[row][p] = c * gp - s * gq;
+                s_G[row][q] = s * gp + c * gq;
+
+                const float vp = s_V[row][p];
+                const float vq = s_V[row][q];
+                s_V[row][p] = c * vp - s * vq;
+                s_V[row][q] = s * vp + c * vq;
+            }
+            __syncthreads();
+
+            if (tid == 0 && n2 > 2) {
+                const int last = s_idx[n2 - 1];
+                for (int i = n2 - 1; i > 1; --i) { s_idx[i] = s_idx[i - 1]; }
+                s_idx[1] = last;
+            }
+            __syncthreads();
+        }
+
+        if (s_converged) { break; }
+    }
+
+    // Sort eigenvalues descending on thread 0
+    if (tid == 0) {
+        for (int i = 0; i < n2; ++i) {
+            s_evals[i] = s_G[i][i];
+            s_order[i] = i;
+        }
+        for (int i = 1; i < n2; ++i) {
+            const int key   = s_order[i];
+            const float val = s_evals[key];
+            int j = i - 1;
+            while (j >= 0 && s_evals[s_order[j]] < val) {
+                s_order[j + 1] = s_order[j];
+                --j;
+            }
+            s_order[j + 1] = key;
+        }
+        if (cov_orth_all) { cov_orth_all[real_ex] = 1; }
+    }
+    __syncthreads();
+
+    const float max_eval = (s_evals[s_order[0]] > 0.0f) ? s_evals[s_order[0]] : 0.0f;
+    const float delta    = (s_evals[s_order[r]] > 0.0f) ? s_evals[s_order[r]] : 0.0f;
+
+    // Write C_out [r, n2] in parallel across all 256 threads
+    for (int idx = tid; idx < r * n2; idx += FD_THREADS) {
+        const int k   = idx / n2;
+        const int a   = idx - k * n2;
+        const int eig = s_order[k];
+        const float lam        = s_evals[eig];
+        const float lam_shrunk = lam - delta;
+        if (lam > 1e-24f && lam_shrunk > 1e-12f * max_eval) {
+            C_out[idx] = sqrtf(lam_shrunk / lam) * s_V[a][eig];
+        } else {
+            C_out[idx] = 0.0f;
+        }
+    }
+}
+
+} // namespace
+
+struct IMatrixGpuState {
+    hipStream_t    stream        = nullptr;
+    rocblas_handle blas          = nullptr;
+
+    int32_t *      d_ex_counts   = nullptr;
+    int32_t *      d_ex_offsets  = nullptr;
+    int32_t *      d_ex_cursor   = nullptr;
+    int32_t *      d_max_count   = nullptr;
+    int32_t *      d_active_ids  = nullptr;
+    int64_t        cap_as        = 0;
+    std::vector<int32_t> h_ex_counts;
+    std::vector<int32_t> h_active_ids;
+
+    uint32_t *     d_ex_rows     = nullptr;
+    int64_t        cap_rows      = 0;
+
+    float *        d_W_scratch   = nullptr;
+    size_t         cap_W_floats  = 0;
+
+    float *        d_G_scratch   = nullptr;
+    size_t         cap_G_floats  = 0;
+    float *        d_C_scratch   = nullptr;
+    size_t         cap_C_floats  = 0;
+    int32_t *      d_active_rows = nullptr;
+    size_t         cap_active    = 0;
+
+    float *        d_tree_B1     = nullptr;
+    size_t         cap_tree_B1   = 0;
+    float *        d_tree_B2     = nullptr;
+    size_t         cap_tree_B2   = 0;
+
+    int32_t *      d_job_a       = nullptr;
+    int32_t *      d_job_b       = nullptr;
+    size_t         cap_jobs      = 0;
+    std::vector<int32_t> h_ex_offsets;
+    std::vector<int32_t> h_job_a;
+    std::vector<int32_t> h_job_b;
+    std::vector<int32_t> h_copy_src;
+    std::vector<int32_t> h_copy_dst;
+
+    bool           profile       = false;
+    double         t_dense_s2_ms = 0.0;
+    double         t_dense_fd_ms = 0.0;
+    double         t_moe_s2_ms   = 0.0;
+    double         t_moe_fd_ms   = 0.0;
+    int            n_dense_calls = 0;
+    int            n_moe_calls   = 0;
+
+    static double now_ms() {
+        using clk = std::chrono::steady_clock;
+        return std::chrono::duration<double, std::milli>(clk::now().time_since_epoch()).count();
+    }
+
+    bool ensure_moe_scratch(int64_t n_as, int64_t total_rows) {
+        if (n_as > cap_as) {
+            if (d_ex_counts)  { (void) hipFree(d_ex_counts);  d_ex_counts  = nullptr; }
+            if (d_ex_offsets) { (void) hipFree(d_ex_offsets); d_ex_offsets = nullptr; }
+            if (d_ex_cursor)  { (void) hipFree(d_ex_cursor);  d_ex_cursor  = nullptr; }
+            if (d_max_count)  { (void) hipFree(d_max_count);  d_max_count  = nullptr; }
+            if (d_active_ids) { (void) hipFree(d_active_ids); d_active_ids = nullptr; }
+            cap_as = 0;
+            if (!hip_ok(hipMalloc(&d_ex_counts,  (size_t) n_as * sizeof(int32_t)),       "malloc ex_counts") ||
+                !hip_ok(hipMalloc(&d_ex_offsets, (size_t) (n_as + 1) * sizeof(int32_t)), "malloc ex_offsets") ||
+                !hip_ok(hipMalloc(&d_ex_cursor,  (size_t) n_as * sizeof(int32_t)),       "malloc ex_cursor") ||
+                !hip_ok(hipMalloc(&d_max_count,  sizeof(int32_t)),                       "malloc max_count") ||
+                !hip_ok(hipMalloc(&d_active_ids, (size_t) n_as * sizeof(int32_t)),       "malloc active_ids")) {
+                return false;
+            }
+            h_ex_counts.resize((size_t) n_as);
+            h_active_ids.reserve((size_t) n_as);
+            cap_as = n_as;
+        }
+        if (total_rows > cap_rows) {
+            if (d_ex_rows) { (void) hipFree(d_ex_rows); d_ex_rows = nullptr; }
+            cap_rows = 0;
+            if (!hip_ok(hipMalloc(&d_ex_rows, (size_t) total_rows * sizeof(uint32_t)), "malloc ex_rows")) {
+                return false;
+            }
+            cap_rows = total_rows;
+        }
+        return true;
+    }
+
+    bool ensure_fd_scratch(int64_t n_batch, int32_t r, int64_t ne0) {
+        const int64_t n2 = 2 * r;
+        const size_t need_W = (size_t) n_batch * (size_t) n2 * (size_t) ne0;
+        const size_t need_G = (size_t) n_batch * (size_t) n2 * (size_t) n2;
+        const size_t need_C = (size_t) n_batch * (size_t) r  * (size_t) n2;
+        const size_t need_A = (size_t) n_batch;
+
+        if (need_W > cap_W_floats) {
+            size_t free_b = 0, total_b = 0;
+            if (hipMemGetInfo(&free_b, &total_b) != hipSuccess) { return false; }
+            size_t scratch_hr = 2ULL << 30;
+            if (const char * env_hr = std::getenv("IMATRIX_HIP_HEADROOM_MB")) {
+                scratch_hr = (size_t) std::strtoull(env_hr, nullptr, 10) << 20;
+            }
+            const size_t need_b = need_W * sizeof(float);
+            if (free_b + cap_W_floats * sizeof(float) <= need_b + scratch_hr) { return false; }
+            if (d_W_scratch) { (void) hipFree(d_W_scratch); d_W_scratch = nullptr; cap_W_floats = 0; }
+            if (!hip_ok(hipMalloc(&d_W_scratch, need_b), "malloc W_scratch")) { return false; }
+            cap_W_floats = need_W;
+        }
+        if (need_G > cap_G_floats) {
+            if (d_G_scratch) { (void) hipFree(d_G_scratch); d_G_scratch = nullptr; cap_G_floats = 0; }
+            if (!hip_ok(hipMalloc(&d_G_scratch, need_G * sizeof(float)), "malloc G_scratch")) { return false; }
+            cap_G_floats = need_G;
+        }
+        if (need_C > cap_C_floats) {
+            if (d_C_scratch) { (void) hipFree(d_C_scratch); d_C_scratch = nullptr; cap_C_floats = 0; }
+            if (!hip_ok(hipMalloc(&d_C_scratch, need_C * sizeof(float)), "malloc C_scratch")) { return false; }
+            cap_C_floats = need_C;
+        }
+        if (need_A > cap_active) {
+            if (d_active_rows) { (void) hipFree(d_active_rows); d_active_rows = nullptr; cap_active = 0; }
+            if (!hip_ok(hipMalloc(&d_active_rows, need_A * sizeof(int32_t)), "malloc active_rows")) { return false; }
+            cap_active = need_A;
+        }
+        return true;
+    }
+
+    bool ensure_tree_scratch(size_t b1_floats, size_t b2_floats) {
+        if (b1_floats > cap_tree_B1) {
+            if (d_tree_B1) { (void) hipFree(d_tree_B1); d_tree_B1 = nullptr; cap_tree_B1 = 0; }
+            if (!hip_ok(hipMalloc(&d_tree_B1, b1_floats * sizeof(float)), "malloc tree_B1")) { return false; }
+            cap_tree_B1 = b1_floats;
+        }
+        if (b2_floats > cap_tree_B2) {
+            if (d_tree_B2) { (void) hipFree(d_tree_B2); d_tree_B2 = nullptr; cap_tree_B2 = 0; }
+            if (!hip_ok(hipMalloc(&d_tree_B2, b2_floats * sizeof(float)), "malloc tree_B2")) { return false; }
+            cap_tree_B2 = b2_floats;
+        }
+        return true;
+    }
+
+    bool ensure_job_scratch(size_t n_jobs) {
+        if (n_jobs > cap_jobs) {
+            if (d_job_a) { (void) hipFree(d_job_a); d_job_a = nullptr; }
+            if (d_job_b) { (void) hipFree(d_job_b); d_job_b = nullptr; }
+            cap_jobs = 0;
+            if (!hip_ok(hipMalloc(&d_job_a, n_jobs * sizeof(int32_t)), "malloc job_a") ||
+                !hip_ok(hipMalloc(&d_job_b, n_jobs * sizeof(int32_t)), "malloc job_b")) {
+                return false;
+            }
+            cap_jobs = n_jobs;
+        }
+        return true;
+    }
+
+    // Steps 2-4 of FD given d_W_scratch [n_batch, 2r, ne0] and d_active_rows [n_batch] already populated.
+    bool run_fd_core(
+            float * B_out, uint8_t * orth_all, const int32_t * active_ids,
+            int32_t r, int64_t ne0, int64_t n_batch) {
+        const int32_t n2 = 2 * r;
+        const float alpha = 1.0f;
+        const float beta  = 0.0f;
+
+        if (!blas_ok(rocblas_sgemm_strided_batched(
+                blas,
+                rocblas_operation_transpose, rocblas_operation_none,
+                n2, n2, (rocblas_int) ne0,
+                &alpha,
+                d_W_scratch, (rocblas_int) ne0, (rocblas_stride) n2 * (rocblas_stride) ne0,
+                d_W_scratch, (rocblas_int) ne0, (rocblas_stride) n2 * (rocblas_stride) ne0,
+                &beta,
+                d_G_scratch, n2, (rocblas_stride) n2 * (rocblas_stride) n2,
+                (rocblas_int) n_batch), "Gram sgemm")) {
+            return false;
+        }
+
+        hipLaunchKernelGGL(
+                k_imatrix_jacobi_c, dim3((unsigned) n_batch, 1, 1), dim3(FD_THREADS, 1, 1), 0, stream,
+                d_G_scratch, d_active_rows, active_ids, d_C_scratch, orth_all, r, n_batch);
+
+        if (!blas_ok(rocblas_sgemm_strided_batched(
+                blas,
+                rocblas_operation_none, rocblas_operation_none,
+                (rocblas_int) ne0, r, n2,
+                &alpha,
+                d_W_scratch, (rocblas_int) ne0, (rocblas_stride) n2 * (rocblas_stride) ne0,
+                d_C_scratch, n2,                (rocblas_stride) r  * (rocblas_stride) n2,
+                &beta,
+                B_out,       (rocblas_int) ne0, (rocblas_stride) r  * (rocblas_stride) ne0,
+                (rocblas_int) n_batch), "Project sgemm")) {
+            return false;
+        }
+        return true;
+    }
+
+    // Runs one rocBLAS + Jacobi Frequent Directions compress step on n_batch matrices in parallel.
+    // If active_ids != nullptr, reads B from B_in[active_ids[ex]] and writes output to B_out[ex] (caller scatters).
+    bool run_fd_step(
+            const char * src1, const float * B_in, float * B_out, uint8_t * orth_all,
+            const int32_t * active_ids,
+            int32_t r, int64_t ne0, int64_t n_batch,
+            int32_t off, bool include_B, bool is_moe,
+            const int32_t * ex_offsets, const uint32_t * ex_rows,
+            int64_t n_tokens, size_t nb11, size_t nb12,
+            int64_t ne1, int64_t ne2, int64_t ne3,
+            size_t nb1, size_t nb2, size_t nb3,
+            int64_t src0_ne2, int64_t src0_ne3,
+            int32_t dense_chunk_rows, int32_t dense_total_rows) {
+        const int32_t n2 = 2 * r;
+        const float alpha = 1.0f;
+        const float beta  = 0.0f;
+
+        // 1. Pack W [n_batch, n2, ne0]
+        hipLaunchKernelGGL(
+                k_imatrix_pack_W,
+                dim3((unsigned) ((ne0 + 255) / 256), (unsigned) n_batch, 1), dim3(256, 1, 1), 0, stream,
+                src1, B_in, d_W_scratch, d_active_rows, active_ids,
+                r, ne0, n_batch, off, include_B, is_moe,
+                ex_offsets, ex_rows, n_tokens, nb11, nb12,
+                ne1, ne2, ne3, nb1, nb2, nb3, src0_ne2, src0_ne3,
+                dense_chunk_rows, dense_total_rows);
+
+        // 2. G [n_batch, n2, n2] = W * W^T via rocBLAS strided batched SGEMM
+        // Row-major W [n2, ne0] == col-major W_c [ne0, n2]; G_c = W_c^T * W_c [n2, n2] (symmetric)
+        if (!blas_ok(rocblas_sgemm_strided_batched(
+                blas,
+                rocblas_operation_transpose, rocblas_operation_none,
+                n2, n2, (rocblas_int) ne0,
+                &alpha,
+                d_W_scratch, (rocblas_int) ne0, (rocblas_stride) n2 * (rocblas_stride) ne0,
+                d_W_scratch, (rocblas_int) ne0, (rocblas_stride) n2 * (rocblas_stride) ne0,
+                &beta,
+                d_G_scratch, n2, (rocblas_stride) n2 * (rocblas_stride) n2,
+                (rocblas_int) n_batch), "Gram sgemm")) {
+            return false;
+        }
+
+        // 3. Batched LDS Jacobi eigendecomp -> C [n_batch, r, n2] (row-major)
+        hipLaunchKernelGGL(
+                k_imatrix_jacobi_c, dim3((unsigned) n_batch, 1, 1), dim3(FD_THREADS, 1, 1), 0, stream,
+                d_G_scratch, d_active_rows, active_ids, d_C_scratch, orth_all, r, n_batch);
+
+        // 4. B_out [n_batch, r, ne0] = C [n_batch, r, n2] * W [n_batch, n2, ne0]
+        // Row-major B = C * W  <=>  col-major B_c [ne0, r] = W_c [ne0, n2] * C_c [n2, r]
+        if (!blas_ok(rocblas_sgemm_strided_batched(
+                blas,
+                rocblas_operation_none, rocblas_operation_none,
+                (rocblas_int) ne0, r, n2,
+                &alpha,
+                d_W_scratch, (rocblas_int) ne0, (rocblas_stride) n2 * (rocblas_stride) ne0,
+                d_C_scratch, n2,                (rocblas_stride) r  * (rocblas_stride) n2,
+                &beta,
+                B_out,       (rocblas_int) ne0, (rocblas_stride) r  * (rocblas_stride) ne0,
+                (rocblas_int) n_batch), "Project sgemm")) {
+            return false;
+        }
+
+        return true;
+    }
+};
+
+IMatrixGpuState * imatrix_hip_create() {
+    int count = 0;
+    if (hipGetDeviceCount(&count) != hipSuccess || count <= 0) {
+        return nullptr;
+    }
+    auto * st = new IMatrixGpuState();
+    const char * prof = std::getenv("IMATRIX_HIP_PROFILE");
+    st->profile = prof && prof[0] != '\0' && prof[0] != '0';
+    if (!hip_ok(hipStreamCreateWithFlags(&st->stream, hipStreamNonBlocking), "stream create")) {
+        delete st;
+        return nullptr;
+    }
+    if (!blas_ok(rocblas_create_handle(&st->blas), "create_handle") ||
+        !blas_ok(rocblas_set_stream(st->blas, st->stream), "set_stream")) {
+        imatrix_hip_destroy(st);
+        return nullptr;
+    }
+    return st;
+}
+
+void imatrix_hip_destroy(IMatrixGpuState * st) {
+    if (!st) { return; }
+    if (st->stream)        { (void) hipStreamSynchronize(st->stream); }
+    if (st->profile) {
+        std::fprintf(stderr, "[imatrix-hip] TOTAL dense=%d (s2=%.1fms fd=%.1fms) moe=%d (s2=%.1fms fd=%.1fms)\n",
+                st->n_dense_calls, st->t_dense_s2_ms, st->t_dense_fd_ms,
+                st->n_moe_calls, st->t_moe_s2_ms, st->t_moe_fd_ms);
+    }
+    if (st->blas)          { (void) rocblas_destroy_handle(st->blas); }
+    if (st->stream)        { (void) hipStreamDestroy(st->stream); }
+    if (st->d_ex_counts)   { (void) hipFree(st->d_ex_counts); }
+    if (st->d_ex_offsets)  { (void) hipFree(st->d_ex_offsets); }
+    if (st->d_ex_cursor)   { (void) hipFree(st->d_ex_cursor); }
+    if (st->d_max_count)   { (void) hipFree(st->d_max_count); }
+    if (st->d_active_ids)  { (void) hipFree(st->d_active_ids); }
+    if (st->d_ex_rows)     { (void) hipFree(st->d_ex_rows); }
+    if (st->d_W_scratch)   { (void) hipFree(st->d_W_scratch); }
+    if (st->d_G_scratch)   { (void) hipFree(st->d_G_scratch); }
+    if (st->d_C_scratch)   { (void) hipFree(st->d_C_scratch); }
+    if (st->d_active_rows) { (void) hipFree(st->d_active_rows); }
+    if (st->d_tree_B1)     { (void) hipFree(st->d_tree_B1); }
+    if (st->d_tree_B2)     { (void) hipFree(st->d_tree_B2); }
+    if (st->d_job_a)       { (void) hipFree(st->d_job_a); }
+    if (st->d_job_b)       { (void) hipFree(st->d_job_b); }
+    delete st;
+}
+
+bool imatrix_hip_init_tensor(
+        IMatrixGpuState * st,
+        IMatrixGpuTensor & gt,
+        int64_t n_as, int64_t ne0, int32_t cov_rank, bool has_act,
+        const float * h_values, const float * h_activations,
+        const float * h_cov, const uint8_t * h_cov_orth, const int64_t * h_counts) {
+    if (!st || cov_rank > FD_MAX_R || n_as <= 0 || ne0 <= 0) {
+        return false;
+    }
+
+    const size_t val_bytes  = (size_t) n_as * (size_t) ne0 * sizeof(float);
+    const size_t act_bytes  = has_act ? val_bytes : 0;
+    const size_t cov_bytes  = cov_rank > 0 ? (size_t) n_as * (size_t) cov_rank * (size_t) ne0 * sizeof(float) : 0;
+    const size_t orth_bytes = cov_rank > 0 ? (size_t) n_as * sizeof(uint8_t) : 0;
+    const size_t cnt_bytes  = (size_t) n_as * sizeof(int64_t);
+    const size_t total_need = val_bytes + act_bytes + cov_bytes + orth_bytes + cnt_bytes;
+
+    size_t headroom_b = VRAM_HEADROOM_B;
+    if (const char * env_hr = std::getenv("IMATRIX_HIP_HEADROOM_MB")) {
+        headroom_b = (size_t) std::strtoull(env_hr, nullptr, 10) << 20;
+    }
+    size_t free_b = 0, total_b = 0;
+    if (hipMemGetInfo(&free_b, &total_b) != hipSuccess || free_b <= total_need + headroom_b) {
+        return false;
+    }
+
+    gt.n_as     = n_as;
+    gt.ne0      = ne0;
+    gt.cov_rank = cov_rank;
+    gt.has_act  = has_act;
+
+    if (!hip_ok(hipMalloc(&gt.d_values, val_bytes), "malloc d_values") ||
+        (has_act && !hip_ok(hipMalloc(&gt.d_activations, act_bytes), "malloc d_activations")) ||
+        (cov_rank > 0 && !hip_ok(hipMalloc(&gt.d_cov, cov_bytes), "malloc d_cov")) ||
+        (cov_rank > 0 && !hip_ok(hipMalloc(&gt.d_cov_orth, orth_bytes), "malloc d_cov_orth")) ||
+        !hip_ok(hipMalloc(&gt.d_counts, cnt_bytes), "malloc d_counts")) {
+        imatrix_hip_free_tensor(gt);
+        return false;
+    }
+
+    auto copy_or_zero = [&](void * dst, const void * src, size_t nbytes) -> bool {
+        if (src) {
+            return hip_ok(hipMemcpyAsync(dst, src, nbytes, hipMemcpyHostToDevice, st->stream), "H2D init");
+        }
+        return hip_ok(hipMemsetAsync(dst, 0, nbytes, st->stream), "memset init");
+    };
+
+    if (!copy_or_zero(gt.d_values, h_values, val_bytes) ||
+        (has_act && !copy_or_zero(gt.d_activations, h_activations, act_bytes)) ||
+        (cov_rank > 0 && !copy_or_zero(gt.d_cov, h_cov, cov_bytes)) ||
+        (cov_rank > 0 && !copy_or_zero(gt.d_cov_orth, h_cov_orth, orth_bytes)) ||
+        !copy_or_zero(gt.d_counts, h_counts, cnt_bytes)) {
+        imatrix_hip_free_tensor(gt);
+        return false;
+    }
+
+    (void) hipStreamSynchronize(st->stream);
+    return true;
+}
+
+void imatrix_hip_free_tensor(IMatrixGpuTensor & gt) {
+    if (gt.d_values)      { (void) hipFree(gt.d_values);      gt.d_values      = nullptr; }
+    if (gt.d_activations) { (void) hipFree(gt.d_activations); gt.d_activations = nullptr; }
+    if (gt.d_cov)         { (void) hipFree(gt.d_cov);         gt.d_cov         = nullptr; }
+    if (gt.d_cov_orth)    { (void) hipFree(gt.d_cov_orth);    gt.d_cov_orth    = nullptr; }
+    if (gt.d_counts)      { (void) hipFree(gt.d_counts);      gt.d_counts      = nullptr; }
+    gt.n_as = 0; gt.ne0 = 0; gt.cov_rank = 0; gt.has_act = false;
+}
+
+bool imatrix_hip_collect_dense(
+        IMatrixGpuState * st,
+        IMatrixGpuTensor & gt,
+        const void * d_src1,
+        const int64_t ne[4], const size_t nb[4],
+        int64_t src0_ne2, int64_t src0_ne3) {
+    if (!st || !gt.d_values || gt.cov_rank > FD_MAX_R) {
+        return false;
+    }
+
+    const int64_t n_mat = src0_ne2 * src0_ne3;
+    const dim3 grid((unsigned) ((gt.ne0 + 255) / 256), (unsigned) n_mat, 1);
+    const dim3 block(256, 1, 1);
+
+    const double t0 = st->profile ? IMatrixGpuState::now_ms() : 0.0;
+    hipLaunchKernelGGL(
+            k_imatrix_dense_sum2, grid, block, 0, st->stream,
+            (const char *) d_src1, gt.d_values, gt.d_activations,
+            gt.ne0, ne[1], ne[2], ne[3], nb[1], nb[2], nb[3], src0_ne2, src0_ne3);
+    if (st->profile) {
+        (void) hipStreamSynchronize(st->stream);
+        st->t_dense_s2_ms += IMatrixGpuState::now_ms() - t0;
+    }
+    const double t1 = st->profile ? IMatrixGpuState::now_ms() : 0.0;
+
+    if (gt.cov_rank > 0) {
+        const int32_t r  = gt.cov_rank;
+        const int32_t n2 = 2 * r;
+        const int64_t m_total = ne[1] * ne[2] * ne[3];
+
+        if (n_mat == 1 && m_total > n2) {
+            // Parallel FD reduction tree: each level compresses 2*r rows -> r rows in 1 batched GEMM + Jacobi!
+            const int64_t p1 = (m_total + n2 - 1) / n2;
+            const int64_t m1 = p1 * r;
+            const int64_t p2 = (m1 + n2 - 1) / n2;
+            const int64_t m2 = p2 * r;
+
+            if (!st->ensure_fd_scratch(p1, r, gt.ne0) ||
+                !st->ensure_tree_scratch((size_t) m1 * (size_t) gt.ne0, (size_t) m2 * (size_t) gt.ne0)) {
+                (void) hipStreamSynchronize(st->stream);
+                return false;
+            }
+
+            // Level 1: p1 batches of 2*r rows -> d_tree_B1 [p1 * r, ne0] (1 single step!)
+            if (!st->run_fd_step(
+                    (const char *) d_src1, st->d_tree_B1, st->d_tree_B1, nullptr, nullptr,
+                    r, gt.ne0, p1, /*off=*/ 0, /*include_B=*/ false, /*is_moe=*/ false,
+                    nullptr, nullptr, 0, 0, 0,
+                    ne[1], ne[2], ne[3], nb[1], nb[2], nb[3], src0_ne2, src0_ne3,
+                    n2, (int32_t) m_total)) {
+                return false;
+            }
+
+            // Repeatedly halve p_cur -> p_cur/2 until <= 4*r rows remain, then fold into gt.d_cov
+            const size_t row_bytes = (size_t) gt.ne0 * sizeof(float);
+            float * cur_src = st->d_tree_B1;
+            float * cur_dst = st->d_tree_B2;
+            int64_t cur_m   = m1;
+
+            while (cur_m > 2 * n2) {
+                const int64_t p_next = (cur_m + n2 - 1) / n2;
+                if (!st->run_fd_step(
+                        (const char *) cur_src, cur_dst, cur_dst, nullptr, nullptr,
+                        r, gt.ne0, p_next, /*off=*/ 0, /*include_B=*/ false, /*is_moe=*/ false,
+                        nullptr, nullptr, 0, 0, 0,
+                        cur_m, 1, 1, row_bytes, row_bytes * (size_t) cur_m, row_bytes * (size_t) cur_m, 1, 1,
+                        n2, (int32_t) cur_m)) {
+                    return false;
+                }
+                cur_m = p_next * r;
+                std::swap(cur_src, cur_dst);
+            }
+
+            // Final fold of <= 4*r rows into gt.d_cov (at most 4 steps of r rows!)
+            for (int32_t off = 0; off < (int32_t) cur_m; off += r) {
+                if (!st->run_fd_step(
+                        (const char *) cur_src, gt.d_cov, gt.d_cov, gt.d_cov_orth, nullptr,
+                        r, gt.ne0, 1, off, /*include_B=*/ true, /*is_moe=*/ false,
+                        nullptr, nullptr, 0, 0, 0,
+                        cur_m, 1, 1, row_bytes, row_bytes * (size_t) cur_m, row_bytes * (size_t) cur_m, 1, 1,
+                        0, 0)) {
+                    return false;
+                }
+            }
+        } else {
+            if (!st->ensure_fd_scratch(n_mat, r, gt.ne0)) {
+                (void) hipStreamSynchronize(st->stream);
+                return false;
+            }
+            const int64_t m_per_mat = m_total / n_mat;
+            for (int32_t off = 0; off < (int32_t) m_per_mat; off += r) {
+                if (!st->run_fd_step(
+                        (const char *) d_src1, gt.d_cov, gt.d_cov, gt.d_cov_orth, nullptr,
+                        r, gt.ne0, n_mat, off, /*include_B=*/ true, /*is_moe=*/ false,
+                        nullptr, nullptr, 0, 0, 0,
+                        ne[1], ne[2], ne[3], nb[1], nb[2], nb[3], src0_ne2, src0_ne3,
+                        0, 0)) {
+                    return false;
+                }
+            }
+        }
+    }
+
+    const bool ok = hip_ok(hipStreamSynchronize(st->stream), "dense sync");
+    if (st->profile) {
+        st->t_dense_fd_ms += IMatrixGpuState::now_ms() - t1;
+        if ((++st->n_dense_calls % 50) == 0) {
+            std::fprintf(stderr, "[imatrix-hip] dense=%d (s2=%.1fms fd=%.1fms) moe=%d (s2=%.1fms fd=%.1fms)\n",
+                    st->n_dense_calls, st->t_dense_s2_ms, st->t_dense_fd_ms,
+                    st->n_moe_calls, st->t_moe_s2_ms, st->t_moe_fd_ms);
+        }
+    }
+    return ok;
+}
+
+bool imatrix_hip_collect_moe(
+        IMatrixGpuState * st,
+        IMatrixGpuTensor & gt,
+        const void * d_src1, int64_t ne11, int64_t n_tokens, size_t nb11, size_t nb12,
+        const void * d_ids, int64_t n_ids, size_t ids_nb0, size_t ids_nb1) {
+    if (!st || !gt.d_values || gt.cov_rank > FD_MAX_R) {
+        return false;
+    }
+
+    const int64_t total_rows = n_ids * n_tokens;
+    if (!st->ensure_moe_scratch(gt.n_as, total_rows)) {
+        return false;
+    }
+
+    if (gt.cov_rank > 0) {
+        if (!st->ensure_fd_scratch(gt.n_as, gt.cov_rank, gt.ne0)) {
+            return false;
+        }
+    }
+
+    if (!hip_ok(hipMemsetAsync(st->d_ex_counts, 0, (size_t) gt.n_as * sizeof(int32_t), st->stream), "memset ex_counts")) {
+        return false;
+    }
+
+    const double t0 = st->profile ? IMatrixGpuState::now_ms() : 0.0;
+    const unsigned blk_rows = (unsigned) ((total_rows + 255) / 256);
+    hipLaunchKernelGGL(
+            k_imatrix_moe_count, dim3(blk_rows, 1, 1), dim3(256, 1, 1), 0, st->stream,
+            (const char *) d_ids, st->d_ex_counts, gt.d_counts,
+            gt.n_as, n_ids, n_tokens, ids_nb0, ids_nb1);
+
+    hipLaunchKernelGGL(
+            k_imatrix_moe_prefix, dim3(1, 1, 1), dim3(1, 1, 1), 0, st->stream,
+            st->d_ex_counts, st->d_ex_offsets, st->d_ex_cursor, st->d_max_count, gt.n_as);
+
+    hipLaunchKernelGGL(
+            k_imatrix_moe_scatter, dim3(blk_rows, 1, 1), dim3(256, 1, 1), 0, st->stream,
+            (const char *) d_ids, st->d_ex_cursor, st->d_ex_rows,
+            gt.n_as, n_ids, n_tokens, ne11, ids_nb0, ids_nb1);
+
+    hipLaunchKernelGGL(
+            k_imatrix_moe_sum2,
+            dim3((unsigned) ((gt.ne0 + 255) / 256), (unsigned) gt.n_as, 1), dim3(256, 1, 1), 0, st->stream,
+            (const char *) d_src1, st->d_ex_offsets, st->d_ex_rows,
+            gt.d_values, gt.d_activations, gt.ne0, n_tokens, nb11, nb12);
+
+    int32_t max_rows_per_expert = 0;
+    if (gt.cov_rank > 0) {
+        if (!hip_ok(hipMemcpyAsync(st->h_ex_counts.data(), st->d_ex_counts, (size_t) gt.n_as * sizeof(int32_t), hipMemcpyDeviceToHost, st->stream), "D2H ex_counts") ||
+            !hip_ok(hipStreamSynchronize(st->stream), "moe sum2 sync")) {
+            return false;
+        }
+        for (int64_t ex = 0; ex < gt.n_as; ++ex) {
+            if (st->h_ex_counts[ex] > max_rows_per_expert) {
+                max_rows_per_expert = st->h_ex_counts[ex];
+            }
+        }
+    } else if (st->profile) {
+        (void) hipStreamSynchronize(st->stream);
+    }
+
+    if (st->profile) {
+        st->t_moe_s2_ms += IMatrixGpuState::now_ms() - t0;
+    }
+    const double t1 = st->profile ? IMatrixGpuState::now_ms() : 0.0;
+
+    if (gt.cov_rank > 0 && max_rows_per_expert > 0) {
+        const int32_t r  = gt.cov_rank;
+        const int32_t n2 = 2 * r;
+        bool used_tree = false;
+
+        if (max_rows_per_expert > n2) {
+            // Parallel MoE FD reduction tree: O(log(max_rows / 2r)) batched launches instead of O(max_rows / r) sequential rounds!
+            st->h_ex_offsets.resize((size_t) gt.n_as + 1);
+            int32_t running = 0;
+            for (int64_t ex = 0; ex < gt.n_as; ++ex) {
+                st->h_ex_offsets[ex] = running;
+                running += st->h_ex_counts[ex];
+            }
+            st->h_ex_offsets[gt.n_as] = running;
+
+            st->h_job_a.clear();
+            st->h_job_b.clear();
+            std::vector<std::vector<int32_t>> ex_chunks((size_t) gt.n_as);
+            for (int64_t ex = 0; ex < gt.n_as; ++ex) {
+                const int32_t cnt = st->h_ex_counts[ex];
+                if (cnt <= 0) { continue; }
+                const int32_t start = st->h_ex_offsets[ex];
+                for (int32_t off = 0; off < cnt; off += n2) {
+                    const int32_t cid = (int32_t) st->h_job_a.size();
+                    st->h_job_a.push_back(start + off);
+                    st->h_job_b.push_back(std::min(n2, cnt - off));
+                    ex_chunks[ex].push_back(cid);
+                }
+            }
+
+            const int64_t n_leaves = (int64_t) st->h_job_a.size();
+            const size_t  b1_need  = (size_t) std::max<int64_t>(n_leaves, gt.n_as) * (size_t) r * (size_t) gt.ne0;
+            const size_t  b2_need  = (size_t) std::max<int64_t>((n_leaves + 1) / 2 + gt.n_as, gt.n_as) * (size_t) r * (size_t) gt.ne0;
+
+            if (n_leaves > 0 &&
+                st->ensure_fd_scratch(n_leaves, r, gt.ne0) &&
+                st->ensure_tree_scratch(b1_need, b2_need) &&
+                st->ensure_job_scratch((size_t) std::max<int64_t>(n_leaves, gt.n_as))) {
+                used_tree = true;
+
+                // Level 1: compress all leaf chunks across all 512 experts in 1 single batched step!
+                if (!hip_ok(hipMemcpyAsync(st->d_job_a, st->h_job_a.data(), (size_t) n_leaves * sizeof(int32_t), hipMemcpyHostToDevice, st->stream), "H2D leaf start") ||
+                    !hip_ok(hipMemcpyAsync(st->d_job_b, st->h_job_b.data(), (size_t) n_leaves * sizeof(int32_t), hipMemcpyHostToDevice, st->stream), "H2D leaf len")) {
+                    return false;
+                }
+                hipLaunchKernelGGL(
+                        k_imatrix_pack_W_moe_leaves,
+                        dim3((unsigned) ((gt.ne0 + 255) / 256), (unsigned) n_leaves, 1), dim3(256, 1, 1), 0, st->stream,
+                        (const char *) d_src1, st->d_ex_rows, st->d_job_a, st->d_job_b,
+                        st->d_W_scratch, st->d_active_rows,
+                        r, gt.ne0, n_leaves, n_tokens, nb11, nb12);
+                if (!st->run_fd_core(st->d_tree_B1, nullptr, nullptr, r, gt.ne0, n_leaves)) {
+                    return false;
+                }
+
+                // Tree merge levels until every expert has <= 1 chunk
+                float * cur_src = st->d_tree_B1;
+                float * cur_dst = st->d_tree_B2;
+                std::vector<std::vector<int32_t>> next_chunks((size_t) gt.n_as);
+
+                for (;;) {
+                    bool need_merge = false;
+                    for (int64_t ex = 0; ex < gt.n_as; ++ex) {
+                        if (ex_chunks[ex].size() > 1) { need_merge = true; break; }
+                    }
+                    if (!need_merge) { break; }
+
+                    st->h_job_a.clear();
+                    st->h_job_b.clear();
+                    st->h_copy_src.clear();
+                    st->h_copy_dst.clear();
+                    for (int64_t ex = 0; ex < gt.n_as; ++ex) { next_chunks[ex].clear(); }
+
+                    // Pass 1: schedule all pair merges into cur_dst[0 .. n_merges-1]
+                    for (int64_t ex = 0; ex < gt.n_as; ++ex) {
+                        const auto & ch = ex_chunks[ex];
+                        const size_t n_pairs = ch.size() / 2;
+                        for (size_t p = 0; p < n_pairs; ++p) {
+                            const int32_t dst_id = (int32_t) st->h_job_a.size();
+                            st->h_job_a.push_back(ch[2 * p]);
+                            st->h_job_b.push_back(ch[2 * p + 1]);
+                            next_chunks[ex].push_back(dst_id);
+                        }
+                    }
+                    const int64_t n_merges = (int64_t) st->h_job_a.size();
+
+                    // Pass 2: schedule all odd/singleton passthrough copies into cur_dst[n_merges ..]
+                    for (int64_t ex = 0; ex < gt.n_as; ++ex) {
+                        const auto & ch = ex_chunks[ex];
+                        if ((ch.size() & 1) != 0) {
+                            const int32_t dst_id = (int32_t) (n_merges + (int64_t) st->h_copy_src.size());
+                            st->h_copy_src.push_back(ch.back());
+                            st->h_copy_dst.push_back(dst_id);
+                            next_chunks[ex].push_back(dst_id);
+                        }
+                    }
+                    const int64_t n_copies = (int64_t) st->h_copy_src.size();
+
+                    if (n_merges > 0) {
+                        if (!hip_ok(hipMemcpyAsync(st->d_job_a, st->h_job_a.data(), (size_t) n_merges * sizeof(int32_t), hipMemcpyHostToDevice, st->stream), "H2D merge L") ||
+                            !hip_ok(hipMemcpyAsync(st->d_job_b, st->h_job_b.data(), (size_t) n_merges * sizeof(int32_t), hipMemcpyHostToDevice, st->stream), "H2D merge R")) {
+                            return false;
+                        }
+                        hipLaunchKernelGGL(
+                                k_imatrix_pack_W_moe_merge,
+                                dim3((unsigned) ((gt.ne0 + 255) / 256), (unsigned) n_merges, 1), dim3(256, 1, 1), 0, st->stream,
+                                cur_src, st->d_job_a, st->d_job_b, st->d_W_scratch, st->d_active_rows,
+                                r, gt.ne0, n_merges);
+                        if (!st->run_fd_core(cur_dst, nullptr, nullptr, r, gt.ne0, n_merges)) {
+                            return false;
+                        }
+                    }
+                    if (n_copies > 0) {
+                        if (!hip_ok(hipMemcpyAsync(st->d_job_a, st->h_copy_src.data(), (size_t) n_copies * sizeof(int32_t), hipMemcpyHostToDevice, st->stream), "H2D copy src") ||
+                            !hip_ok(hipMemcpyAsync(st->d_job_b, st->h_copy_dst.data(), (size_t) n_copies * sizeof(int32_t), hipMemcpyHostToDevice, st->stream), "H2D copy dst")) {
+                            return false;
+                        }
+                        hipLaunchKernelGGL(
+                                k_imatrix_copy_chunks,
+                                dim3((unsigned) ((gt.ne0 + 255) / 256), (unsigned) n_copies, 1), dim3(256, 1, 1), 0, st->stream,
+                                cur_src, cur_dst, st->d_job_a, st->d_job_b, r, gt.ne0, n_copies);
+                    }
+
+                    ex_chunks.swap(next_chunks);
+                    std::swap(cur_src, cur_dst);
+                }
+
+                // Final fold: 1 batched FD step folding each active expert's single chunk in cur_src into gt.d_cov!
+                st->h_active_ids.clear();
+                st->h_job_a.clear();
+                for (int64_t ex = 0; ex < gt.n_as; ++ex) {
+                    if (!ex_chunks[ex].empty()) {
+                        st->h_active_ids.push_back((int32_t) ex);
+                        st->h_job_a.push_back(ex_chunks[ex][0]);
+                    }
+                }
+                const int64_t n_act = (int64_t) st->h_active_ids.size();
+                if (n_act > 0) {
+                    if (!hip_ok(hipMemcpyAsync(st->d_job_a, st->h_job_a.data(), (size_t) n_act * sizeof(int32_t), hipMemcpyHostToDevice, st->stream), "H2D fold leaf")) {
+                        return false;
+                    }
+                    const int32_t * d_ids = nullptr;
+                    if (n_act < gt.n_as) {
+                        if (!hip_ok(hipMemcpyAsync(st->d_active_ids, st->h_active_ids.data(), (size_t) n_act * sizeof(int32_t), hipMemcpyHostToDevice, st->stream), "H2D fold ids")) {
+                            return false;
+                        }
+                        d_ids = st->d_active_ids;
+                    }
+                    hipLaunchKernelGGL(
+                            k_imatrix_pack_W_moe_fold,
+                            dim3((unsigned) ((gt.ne0 + 255) / 256), (unsigned) n_act, 1), dim3(256, 1, 1), 0, st->stream,
+                            gt.d_cov, cur_src, d_ids, st->d_job_a, st->d_W_scratch, st->d_active_rows,
+                            r, gt.ne0, n_act);
+                    if (n_act == gt.n_as) {
+                        if (!st->run_fd_core(gt.d_cov, gt.d_cov_orth, nullptr, r, gt.ne0, n_act)) {
+                            return false;
+                        }
+                    } else {
+                        if (!st->run_fd_core(cur_dst, gt.d_cov_orth, d_ids, r, gt.ne0, n_act)) {
+                            return false;
+                        }
+                        hipLaunchKernelGGL(
+                                k_imatrix_scatter_B,
+                                dim3((unsigned) ((gt.ne0 + 255) / 256), (unsigned) n_act, 1), dim3(256, 1, 1), 0, st->stream,
+                                cur_dst, gt.d_cov, d_ids, r, gt.ne0, n_act);
+                    }
+                }
+            }
+        }
+
+        if (!used_tree) {
+            for (int32_t off = 0; off < max_rows_per_expert; off += r) {
+                st->h_active_ids.clear();
+                for (int64_t ex = 0; ex < gt.n_as; ++ex) {
+                    if (st->h_ex_counts[ex] > off) {
+                        st->h_active_ids.push_back((int32_t) ex);
+                    }
+                }
+                const int64_t n_act = (int64_t) st->h_active_ids.size();
+                if (n_act <= 0) { break; }
+
+                if (n_act == gt.n_as) {
+                    if (!st->run_fd_step(
+                            (const char *) d_src1, gt.d_cov, gt.d_cov, gt.d_cov_orth, nullptr,
+                            r, gt.ne0, gt.n_as, off, /*include_B=*/ true, /*is_moe=*/ true,
+                            st->d_ex_offsets, st->d_ex_rows, n_tokens, nb11, nb12,
+                            0, 0, 0, 0, 0, 0, 1, 1,
+                            0, 0)) {
+                        return false;
+                    }
+                } else {
+                    const size_t need_tmp = (size_t) n_act * (size_t) r * (size_t) gt.ne0;
+                    if (!st->ensure_tree_scratch(need_tmp, 0) ||
+                        !hip_ok(hipMemcpyAsync(st->d_active_ids, st->h_active_ids.data(), (size_t) n_act * sizeof(int32_t), hipMemcpyHostToDevice, st->stream), "H2D active_ids")) {
+                        return false;
+                    }
+                    if (!st->run_fd_step(
+                            (const char *) d_src1, gt.d_cov, st->d_tree_B1, gt.d_cov_orth, st->d_active_ids,
+                            r, gt.ne0, n_act, off, /*include_B=*/ true, /*is_moe=*/ true,
+                            st->d_ex_offsets, st->d_ex_rows, n_tokens, nb11, nb12,
+                            0, 0, 0, 0, 0, 0, 1, 1,
+                            0, 0)) {
+                        return false;
+                    }
+                    hipLaunchKernelGGL(
+                            k_imatrix_scatter_B,
+                            dim3((unsigned) ((gt.ne0 + 255) / 256), (unsigned) n_act, 1), dim3(256, 1, 1), 0, st->stream,
+                            st->d_tree_B1, gt.d_cov, st->d_active_ids, r, gt.ne0, n_act);
+                }
+            }
+        }
+    }
+
+    const bool ok = hip_ok(hipStreamSynchronize(st->stream), "moe sync");
+    if (st->profile) {
+        st->t_moe_fd_ms += IMatrixGpuState::now_ms() - t1;
+        if ((++st->n_moe_calls % 20) == 0) {
+            std::fprintf(stderr, "[imatrix-hip] dense=%d (s2=%.1fms fd=%.1fms) moe=%d (s2=%.1fms fd=%.1fms)\n",
+                    st->n_dense_calls, st->t_dense_s2_ms, st->t_dense_fd_ms,
+                    st->n_moe_calls, st->t_moe_s2_ms, st->t_moe_fd_ms);
+        }
+    }
+    return ok;
+}
+
+void imatrix_hip_download_tensor(
+        IMatrixGpuState * st,
+        const IMatrixGpuTensor & gt,
+        float * h_values, float * h_activations,
+        float * h_cov, uint8_t * h_cov_orth, int64_t * h_counts) {
+    if (!st || !gt.d_values) { return; }
+    const size_t val_bytes = (size_t) gt.n_as * (size_t) gt.ne0 * sizeof(float);
+    if (h_values) {
+        (void) hip_ok(hipMemcpyAsync(h_values, gt.d_values, val_bytes, hipMemcpyDeviceToHost, st->stream), "D2H values");
+    }
+    if (h_activations && gt.d_activations) {
+        (void) hip_ok(hipMemcpyAsync(h_activations, gt.d_activations, val_bytes, hipMemcpyDeviceToHost, st->stream), "D2H activations");
+    }
+    if (h_cov && gt.d_cov && gt.cov_rank > 0) {
+        const size_t cov_bytes = (size_t) gt.n_as * (size_t) gt.cov_rank * (size_t) gt.ne0 * sizeof(float);
+        (void) hip_ok(hipMemcpyAsync(h_cov, gt.d_cov, cov_bytes, hipMemcpyDeviceToHost, st->stream), "D2H cov");
+    }
+    if (h_cov_orth && gt.d_cov_orth && gt.cov_rank > 0) {
+        (void) hip_ok(hipMemcpyAsync(h_cov_orth, gt.d_cov_orth, (size_t) gt.n_as * sizeof(uint8_t), hipMemcpyDeviceToHost, st->stream), "D2H cov_orth");
+    }
+    if (h_counts && gt.d_counts) {
+        (void) hip_ok(hipMemcpyAsync(h_counts, gt.d_counts, (size_t) gt.n_as * sizeof(int64_t), hipMemcpyDeviceToHost, st->stream), "D2H counts");
+    }
+    (void) hipStreamSynchronize(st->stream);
+}
+
+#endif // IMATRIX_USE_HIP

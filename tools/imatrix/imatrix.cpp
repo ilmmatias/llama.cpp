@@ -4,6 +4,7 @@
 #include "common.h"
 #include "ggml-cpp.h"
 #include "gguf.h"
+#include "imatrix-hip.h"
 #include "imatrix-loader.h"
 #include "log.h"
 #include "speculative.h"
@@ -618,8 +619,25 @@ struct tensor_statistics {
 
 class IMatrixCollector {
 public:
-    IMatrixCollector() = default;
-    ~IMatrixCollector() { stop_workers(); }
+    IMatrixCollector() {
+#ifdef IMATRIX_USE_HIP
+        const char * no_gpu = std::getenv("IMATRIX_NO_GPU");
+        if (!no_gpu || no_gpu[0] == '\0' || no_gpu[0] == '0') {
+            m_gpu = imatrix_hip_create();
+        }
+#endif
+    }
+    ~IMatrixCollector() {
+        stop_workers();
+#ifdef IMATRIX_USE_HIP
+        for (auto & kv : m_gpu_stats) {
+            imatrix_hip_free_tensor(kv.second);
+        }
+        m_gpu_stats.clear();
+        imatrix_hip_destroy(m_gpu);
+        m_gpu = nullptr;
+#endif
+    }
     void set_params(common_params params) { m_params = std::move(params); }
     void start_workers(int n_threads);
     void stop_workers();
@@ -714,6 +732,37 @@ private:
 
     std::mutex                              m_pool_mutex;
     std::vector<std::vector<char> *>        m_buf_pool;
+
+#ifdef IMATRIX_USE_HIP
+    IMatrixGpuState *                                 m_gpu = nullptr;
+    std::unordered_map<std::string, IMatrixGpuTensor> m_gpu_stats;
+    std::unordered_set<std::string>                   m_gpu_failed;
+
+    IMatrixGpuTensor * try_get_gpu_tensor(const std::string & wname, Stats & e, int64_t n_as, int64_t ne0, bool is_moe) {
+        if (!m_gpu || m_gpu_failed.count(wname) || e.cov_rank > 32) {
+            return nullptr;
+        }
+        auto it = m_gpu_stats.find(wname);
+        if (it != m_gpu_stats.end()) {
+            return &it->second;
+        }
+        IMatrixGpuTensor gt;
+        gt.track_counts_on_gpu = is_moe;
+        const bool ok = imatrix_hip_init_tensor(
+                m_gpu, gt, n_as, ne0, e.cov_rank, !e.activations.empty(),
+                e.values.data(),
+                e.activations.empty() ? nullptr : e.activations.data(),
+                e.cov.empty() ? nullptr : e.cov.data(),
+                e.cov_orth.empty() ? nullptr : e.cov_orth.data(),
+                (is_moe && e.counts.size() == (size_t) n_as) ? e.counts.data() : nullptr);
+        if (!ok) {
+            m_gpu_failed.insert(wname);
+            return nullptr;
+        }
+        auto res = m_gpu_stats.emplace(wname, gt);
+        return &res.first->second;
+    }
+#endif
 
     int32_t e_chunk_size() const {
         return m_chunk_size > 0 ? m_chunk_size : m_params.n_ctx / m_params.n_parallel;
@@ -1333,6 +1382,27 @@ std::shared_ptr<std::vector<char>> IMatrixCollector::acquire_buf(size_t nbytes) 
 
 void IMatrixCollector::sync_and_finalize() {
     wait_workers();
+#ifdef IMATRIX_USE_HIP
+    if (m_gpu && !m_gpu_stats.empty()) {
+        for (const auto & kv : m_gpu_stats) {
+            auto sit = m_stats.find(kv.first);
+            if (sit == m_stats.end()) { continue; }
+            auto & e = sit->second;
+            const auto & gt = kv.second;
+            imatrix_hip_download_tensor(
+                    m_gpu, gt,
+                    e.values.data(),
+                    e.activations.empty() ? nullptr : e.activations.data(),
+                    e.cov.empty() ? nullptr : e.cov.data(),
+                    e.cov_orth.empty() ? nullptr : e.cov_orth.data(),
+                    (gt.track_counts_on_gpu && e.counts.size() == (size_t) gt.n_as) ? e.counts.data() : nullptr);
+            if (!all_finite(e.values.data(), e.values.size())) {
+                LOG_ERR("%s: non-finite values detected in %s (GPU)\n", __func__, kv.first.c_str());
+                exit(1);
+            }
+        }
+    }
+#endif
     // Canonicalize any un-orthogonalized low-count cov sketches before copying to aliases or saving
     for (auto & kv : m_stats) {
         auto & e = kv.second;
@@ -1551,6 +1621,52 @@ bool IMatrixCollector::collect_imatrix(struct ggml_tensor * t, bool ask, void * 
             GGML_ASSERT(false);
         }
 
+        auto & e = m_stats[wname];
+
+        if (e.counts.size() == 1 && n_as > 1) {
+            // broadcast, when loading an old imatrix
+            e.counts.resize(n_as, e.counts[0]);
+        }
+        if (e.values.empty()) {
+            e.activations.resize(src1->ne[0]*n_as, 0);
+            e.values.resize(src1->ne[0]*n_as, 0);
+            e.counts.resize(n_as, 0);
+        }
+        else if (e.values.size() != (size_t)src1->ne[0]*n_as) {
+            LOG_ERR("%s: inconsistent size for %s (%d vs %d)\n", __func__, wname.c_str(), (int)e.values.size(), (int)(src1->ne[0]*n_as));
+            exit(1); //GGML_ABORT("fatal error");
+        }
+        else if (e.counts.size() != (size_t)n_as) {
+            LOG_ERR("%s: inconsistent expert count for %s (%d vs %d)\n", __func__, wname.c_str(), (int)e.counts.size(), (int)n_as);
+            exit(1); //GGML_ABORT("fatal error");
+        }
+        LOG_DBGV(2, "%s[%d]: %32s, %s, %5d x %5d, %d\n", __func__, m_last_chunk, wname.c_str(), ggml_op_name(t->op), (int)src1->ne[0], (int)src1->ne[2], (int)src1->type);
+
+        const int64_t ne0 = src1->ne[0];
+        const int64_t n_tokens = src1->ne[2];
+        const bool has_act = !e.activations.empty();
+        const int32_t cov_r = e.cov_rank > 0 ? e.cov_rank : m_params.cov_rank;
+        if (cov_r > 0 && e.cov.empty()) {
+            e.cov_rank = cov_r;
+            e.cov.resize((size_t) n_as * (size_t) cov_r * (size_t) ne0, 0.0f);
+            e.cov_orth.assign((size_t) n_as, 0);
+        } else if (e.cov_rank > 0 && e.cov_orth.size() < (size_t) n_as) {
+            e.cov_orth.resize((size_t) n_as, 0);
+        }
+
+#ifdef IMATRIX_USE_HIP
+        if (!is_host && !ggml_backend_buffer_is_host(ids->buffer)) {
+            if (IMatrixGpuTensor * gt = try_get_gpu_tensor(wname, e, n_as, ne0, /*is_moe=*/ true)) {
+                if (imatrix_hip_collect_moe(m_gpu, *gt, src1->data, src1->ne[1], n_tokens, src1->nb[1], src1->nb[2],
+                                            ids->data, n_ids, ids->nb[0], ids->nb[1])) {
+                    const SrcKey key{ src1, ids, src0->ne[2], src0->ne[3], true };
+                    m_ubatch_cache[key] = CachedSrc{ wname, nullptr, {}, {}, src0->ne[2], src0->ne[3] };
+                    return true;
+                }
+            }
+        }
+#endif
+
         const bool mmid_on_host = is_host || ggml_backend_buffer_is_host(t->buffer);
         const bool async_moe    = !mmid_on_host && !m_workers.empty();
 
@@ -1603,39 +1719,6 @@ bool IMatrixCollector::collect_imatrix(struct ggml_tensor * t, bool ask, void * 
                 ggml_backend_tensor_get(ids, m_ids.data(), 0, ggml_nbytes(ids));
                 ids_data = m_ids.data();
             }
-        }
-
-        auto & e = m_stats[wname];
-
-        if (e.counts.size() == 1 && n_as > 1) {
-            // broadcast, when loading an old imatrix
-            e.counts.resize(n_as, e.counts[0]);
-        }
-        if (e.values.empty()) {
-            e.activations.resize(src1->ne[0]*n_as, 0);
-            e.values.resize(src1->ne[0]*n_as, 0);
-            e.counts.resize(n_as, 0);
-        }
-        else if (e.values.size() != (size_t)src1->ne[0]*n_as) {
-            LOG_ERR("%s: inconsistent size for %s (%d vs %d)\n", __func__, wname.c_str(), (int)e.values.size(), (int)(src1->ne[0]*n_as));
-            exit(1); //GGML_ABORT("fatal error");
-        }
-        else if (e.counts.size() != (size_t)n_as) {
-            LOG_ERR("%s: inconsistent expert count for %s (%d vs %d)\n", __func__, wname.c_str(), (int)e.counts.size(), (int)n_as);
-            exit(1); //GGML_ABORT("fatal error");
-        }
-        LOG_DBGV(2, "%s[%d]: %32s, %s, %5d x %5d, %d\n", __func__, m_last_chunk, wname.c_str(), ggml_op_name(t->op), (int)src1->ne[0], (int)src1->ne[2], (int)src1->type);
-
-        const int64_t ne0 = src1->ne[0];
-        const int64_t n_tokens = src1->ne[2];
-        const bool has_act = !e.activations.empty();
-        const int32_t cov_r = e.cov_rank > 0 ? e.cov_rank : m_params.cov_rank;
-        if (cov_r > 0 && e.cov.empty()) {
-            e.cov_rank = cov_r;
-            e.cov.resize((size_t) n_as * (size_t) cov_r * (size_t) ne0, 0.0f);
-            e.cov_orth.assign((size_t) n_as, 0);
-        } else if (e.cov_rank > 0 && e.cov_orth.size() < (size_t) n_as) {
-            e.cov_orth.resize((size_t) n_as, 0);
         }
 
         struct MoEBatch {
@@ -1779,6 +1862,34 @@ bool IMatrixCollector::collect_imatrix(struct ggml_tensor * t, bool ask, void * 
         } else if (e.cov_rank > 0 && e.cov_orth.size() < (size_t) n_mat) {
             e.cov_orth.resize((size_t) n_mat, 0);
         }
+
+#ifdef IMATRIX_USE_HIP
+        if (!is_host) {
+            if (IMatrixGpuTensor * gt = try_get_gpu_tensor(wname, e, n_mat, ne0, /*is_moe=*/ false)) {
+                if (imatrix_hip_collect_dense(m_gpu, *gt, src1->data, src1->ne, src1->nb, src0->ne[2], src0->ne[3])) {
+                    const SrcKey key{ src1, nullptr, src0->ne[2], src0->ne[3], false };
+                    CachedSrc csrc;
+                    csrc.primary_wname = wname;
+                    m_ubatch_cache[key] = std::move(csrc);
+                    for (size_t i = 0; i < e.counts.size(); ++i) {
+                        e.counts[i] += ggml_nrows(src1) / n_mat;
+                        const int32_t n_chunk = rows_to_chunks(e.counts[i], chunk_size);
+                        if (n_chunk > m_last_chunk) {
+                            const int32_t chunk_step = n_chunk - m_last_chunk;
+                            m_last_chunk = n_chunk;
+                            if ((m_last_chunk % m_params.n_out_freq) / chunk_step == 0) {
+                                save_imatrix();
+                            }
+                            if (m_params.n_save_freq > 0 && (m_last_chunk % m_params.n_save_freq) / chunk_step == 0) {
+                                save_imatrix(m_last_chunk);
+                            }
+                        }
+                    }
+                    return true;
+                }
+            }
+        }
+#endif
 
         const size_t src1_nbytes = ggml_nbytes(src1);
         auto buf = acquire_buf(src1_nbytes);
