@@ -3696,7 +3696,30 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
 
         metadata[i].requires_imatrix = tensor_requires_imatrix(tensor->name, metadata[i].target_type, ftype);
 
-        if (params->imatrix) { metadata[i].remapped_imatrix_name = remap_imatrix(tensor->name, mapped); }
+        if (params->imatrix) {
+            std::string rname = remap_imatrix(tensor->name, mapped);
+            if (values_data && !values_data->count(rname)) {
+                auto try_replace = [&](const char * from, const char * to) -> bool {
+                    const size_t pos = rname.find(from);
+                    if (pos == std::string::npos) { return false; }
+                    std::string alt = rname;
+                    alt.replace(pos, std::strlen(from), to);
+                    if (values_data->count(alt)) { rname = std::move(alt); return true; }
+                    return false;
+                };
+                if (!try_replace("ffn_gate_up_exps.",  "ffn_up_exps.") &&
+                    !try_replace("ffn_gate_up_exps.",  "ffn_gate_exps.") &&
+                    !try_replace("ffn_gate_up_shexp.", "ffn_up_shexp.") &&
+                    !try_replace("ffn_gate_up_shexp.", "ffn_gate_shexp.") &&
+                    !try_replace("ffn_up_exps.",       "ffn_gate_up_exps.") &&
+                    !try_replace("ffn_gate_exps.",     "ffn_gate_up_exps.") &&
+                    !try_replace("ffn_up_shexp.",      "ffn_gate_up_shexp.") &&
+                    !try_replace("ffn_gate_shexp.",    "ffn_gate_up_shexp.")) {
+                    (void) 0;
+                }
+            }
+            metadata[i].remapped_imatrix_name = std::move(rname);
+        }
         else if (metadata[i].allows_quantization && metadata[i].requires_imatrix) {
             if (params->dry_run) { will_require_imatrix = true; }
             else {
