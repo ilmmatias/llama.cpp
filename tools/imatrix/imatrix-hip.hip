@@ -2,8 +2,44 @@
 
 #ifdef IMATRIX_USE_HIP
 
+#ifdef IMATRIX_USE_CUDA
+#include <cuda_runtime.h>
+#include <cublas_v2.h>
+
+#define hipError_t                cudaError_t
+#define hipSuccess                cudaSuccess
+#define hipStream_t               cudaStream_t
+#define hipStreamNonBlocking      cudaStreamNonBlocking
+#define hipMemcpyDeviceToHost     cudaMemcpyDeviceToHost
+#define hipMemcpyHostToDevice     cudaMemcpyHostToDevice
+#define hipGetErrorString         cudaGetErrorString
+#define hipGetDeviceCount         cudaGetDeviceCount
+#define hipMemGetInfo             cudaMemGetInfo
+#define hipMalloc                 cudaMalloc
+#define hipFree                   cudaFree
+#define hipMemcpyAsync            cudaMemcpyAsync
+#define hipMemsetAsync            cudaMemsetAsync
+#define hipStreamCreateWithFlags  cudaStreamCreateWithFlags
+#define hipStreamDestroy          cudaStreamDestroy
+#define hipStreamSynchronize      cudaStreamSynchronize
+#define hipLaunchKernelGGL(fn, grid, block, shmem, stream, ...) \
+    fn<<<grid, block, shmem, stream>>>(__VA_ARGS__)
+
+#define rocblas_handle                cublasHandle_t
+#define rocblas_status                cublasStatus_t
+#define rocblas_status_success        CUBLAS_STATUS_SUCCESS
+#define rocblas_int                   int
+#define rocblas_stride                long long int
+#define rocblas_operation_none        CUBLAS_OP_N
+#define rocblas_operation_transpose   CUBLAS_OP_T
+#define rocblas_create_handle         cublasCreate
+#define rocblas_destroy_handle        cublasDestroy
+#define rocblas_set_stream            cublasSetStream
+#define rocblas_sgemm_strided_batched cublasSgemmStridedBatched
+#else
 #include <hip/hip_runtime.h>
 #include <rocblas/rocblas.h>
+#endif
 
 #include <algorithm>
 #include <chrono>
