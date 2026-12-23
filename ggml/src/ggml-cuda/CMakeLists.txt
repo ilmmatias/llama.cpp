@@ -131,6 +131,7 @@ if (CUDAToolkit_FOUND)
             message(FATAL_ERROR "GGML_CUDA_RTC requires CUDA::nvrtc and CUDA::cuda_driver")
         endif()
         list(APPEND GGML_SOURCES_CUDA fusion-rtc.cpp)
+        set_source_files_properties(fusion-rtc.cpp PROPERTIES LANGUAGE CUDA)
     endif()
 
     ggml_add_backend_library(ggml-cuda

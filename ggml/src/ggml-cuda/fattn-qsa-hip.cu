@@ -800,8 +800,8 @@ static __device__ __forceinline__ void decode_load_vec_h2(
             const half2 dh2_local = __half2half2(__float2half_rn(znq_scale_cuda(hdr & 0xffu)));
             memcpy(&dh2_u, &dh2_local, sizeof(dh2_u));
         }
-        hdr   = __shfl(hdr,   lane & ~(SUB_DIV - 1), 32);
-        dh2_u = __shfl(dh2_u, lane & ~(SUB_DIV - 1), 32);
+        hdr   = ggml_cuda_shfl(hdr,   lane & ~(SUB_DIV - 1), 32);
+        dh2_u = ggml_cuda_shfl(dh2_u, lane & ~(SUB_DIV - 1), 32);
         half2 dh2;
         memcpy(&dh2, &dh2_u, sizeof(dh2));
         const uint32_t * qs_u32 = reinterpret_cast<const uint32_t *>(bp + 4);
