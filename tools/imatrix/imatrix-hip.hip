@@ -14,6 +14,13 @@
 #define hipMemcpyHostToDevice     cudaMemcpyHostToDevice
 #define hipGetErrorString         cudaGetErrorString
 #define hipGetDeviceCount         cudaGetDeviceCount
+#define hipGetDevice              cudaGetDevice
+#define hipSetDevice              cudaSetDevice
+#define hipGetLastError           cudaGetLastError
+#define hipPointerAttribute_t     cudaPointerAttributes
+#define hipPointerGetAttributes   cudaPointerGetAttributes
+#define hipMemoryTypeDevice       cudaMemoryTypeDevice
+#define hipMemcpyPeerAsync        cudaMemcpyPeerAsync
 #define hipMemGetInfo             cudaMemGetInfo
 #define hipMalloc                 cudaMalloc
 #define hipFree                   cudaFree
@@ -69,6 +76,39 @@ static inline bool blas_ok(rocblas_status st, const char * what) {
         return false;
     }
     return true;
+}
+
+struct DeviceGuard {
+    int  prev_dev = -1;
+    bool switched = false;
+
+    explicit DeviceGuard(int target_dev) {
+        if (target_dev >= 0 && hipGetDevice(&prev_dev) == hipSuccess && prev_dev != target_dev) {
+            if (hipSetDevice(target_dev) == hipSuccess) {
+                switched = true;
+            }
+        }
+    }
+
+    ~DeviceGuard() {
+        if (switched && prev_dev >= 0) {
+            (void) hipSetDevice(prev_dev);
+        }
+    }
+};
+
+static inline int get_ptr_device(const void * ptr) {
+    if (!ptr) { return -1; }
+    hipPointerAttribute_t attr{};
+    const hipError_t err = hipPointerGetAttributes(&attr, ptr);
+    if (err != hipSuccess) {
+        (void) hipGetLastError();
+        return -1;
+    }
+    if (attr.type != hipMemoryTypeDevice || attr.device < 0) {
+        return -1;
+    }
+    return attr.device;
 }
 
 // ---------------------------------------------------------------------------
@@ -639,7 +679,9 @@ void k_imatrix_jacobi_c(
 
 } // namespace
 
-struct IMatrixGpuState {
+struct IMatrixGpuDev {
+    int            device_id     = -1;
+    bool           initialized   = false;
     hipStream_t    stream        = nullptr;
     rocblas_handle blas          = nullptr;
 
@@ -654,6 +696,9 @@ struct IMatrixGpuState {
 
     uint32_t *     d_ex_rows     = nullptr;
     int64_t        cap_rows      = 0;
+
+    char *         d_ids_copy    = nullptr;
+    size_t         cap_ids_bytes = 0;
 
     float *        d_W_scratch   = nullptr;
     size_t         cap_W_floats  = 0;
@@ -679,17 +724,53 @@ struct IMatrixGpuState {
     std::vector<int32_t> h_copy_src;
     std::vector<int32_t> h_copy_dst;
 
-    bool           profile       = false;
-    double         t_dense_s2_ms = 0.0;
-    double         t_dense_fd_ms = 0.0;
-    double         t_moe_s2_ms   = 0.0;
-    double         t_moe_fd_ms   = 0.0;
-    int            n_dense_calls = 0;
-    int            n_moe_calls   = 0;
+    bool init(int dev_id) {
+        if (initialized) { return true; }
+        device_id = dev_id;
+        DeviceGuard dg(dev_id);
+        if (!hip_ok(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking), "stream create")) {
+            return false;
+        }
+        if (!blas_ok(rocblas_create_handle(&blas), "create_handle") ||
+            !blas_ok(rocblas_set_stream(blas, stream), "set_stream")) {
+            destroy();
+            return false;
+        }
+        initialized = true;
+        return true;
+    }
 
-    static double now_ms() {
-        using clk = std::chrono::steady_clock;
-        return std::chrono::duration<double, std::milli>(clk::now().time_since_epoch()).count();
+    void destroy() {
+        if (device_id < 0) { return; }
+        DeviceGuard dg(device_id);
+        if (stream)        { (void) hipStreamSynchronize(stream); }
+        if (blas)          { (void) rocblas_destroy_handle(blas); blas = nullptr; }
+        if (stream)        { (void) hipStreamDestroy(stream);     stream = nullptr; }
+        if (d_ex_counts)   { (void) hipFree(d_ex_counts);   d_ex_counts   = nullptr; }
+        if (d_ex_offsets)  { (void) hipFree(d_ex_offsets);  d_ex_offsets  = nullptr; }
+        if (d_ex_cursor)   { (void) hipFree(d_ex_cursor);   d_ex_cursor   = nullptr; }
+        if (d_max_count)   { (void) hipFree(d_max_count);   d_max_count   = nullptr; }
+        if (d_active_ids)  { (void) hipFree(d_active_ids);  d_active_ids  = nullptr; }
+        if (d_ex_rows)     { (void) hipFree(d_ex_rows);     d_ex_rows     = nullptr; }
+        if (d_ids_copy)    { (void) hipFree(d_ids_copy);    d_ids_copy    = nullptr; }
+        if (d_W_scratch)   { (void) hipFree(d_W_scratch);   d_W_scratch   = nullptr; }
+        if (d_G_scratch)   { (void) hipFree(d_G_scratch);   d_G_scratch   = nullptr; }
+        if (d_C_scratch)   { (void) hipFree(d_C_scratch);   d_C_scratch   = nullptr; }
+        if (d_active_rows) { (void) hipFree(d_active_rows); d_active_rows = nullptr; }
+        if (d_tree_B1)     { (void) hipFree(d_tree_B1);     d_tree_B1     = nullptr; }
+        if (d_tree_B2)     { (void) hipFree(d_tree_B2);     d_tree_B2     = nullptr; }
+        if (d_job_a)       { (void) hipFree(d_job_a);       d_job_a       = nullptr; }
+        if (d_job_b)       { (void) hipFree(d_job_b);       d_job_b       = nullptr; }
+        initialized = false;
+    }
+
+    bool ensure_ids_copy(size_t nbytes) {
+        if (nbytes > cap_ids_bytes) {
+            if (d_ids_copy) { (void) hipFree(d_ids_copy); d_ids_copy = nullptr; cap_ids_bytes = 0; }
+            if (!hip_ok(hipMalloc(&d_ids_copy, nbytes), "malloc ids_copy")) { return false; }
+            cap_ids_bytes = nbytes;
+        }
+        return true;
     }
 
     bool ensure_moe_scratch(int64_t n_as, int64_t total_rows) {
@@ -894,60 +975,76 @@ struct IMatrixGpuState {
     }
 };
 
+struct IMatrixGpuState {
+    int                        n_devices     = 0;
+    std::vector<IMatrixGpuDev> devs;
+
+    bool                       profile       = false;
+    double                     t_dense_s2_ms = 0.0;
+    double                     t_dense_fd_ms = 0.0;
+    double                     t_moe_s2_ms   = 0.0;
+    double                     t_moe_fd_ms   = 0.0;
+    int                        n_dense_calls = 0;
+    int                        n_moe_calls   = 0;
+
+    static double now_ms() {
+        using clk = std::chrono::steady_clock;
+        return std::chrono::duration<double, std::milli>(clk::now().time_since_epoch()).count();
+    }
+
+    IMatrixGpuDev * get_dev(int dev_id) {
+        if (dev_id < 0 || dev_id >= n_devices) { return nullptr; }
+        if (!devs[dev_id].initialized && !devs[dev_id].init(dev_id)) {
+            return nullptr;
+        }
+        return &devs[dev_id];
+    }
+};
+
 IMatrixGpuState * imatrix_hip_create() {
     int count = 0;
     if (hipGetDeviceCount(&count) != hipSuccess || count <= 0) {
         return nullptr;
     }
     auto * st = new IMatrixGpuState();
+    st->n_devices = count;
+    st->devs.resize((size_t) count);
     const char * prof = std::getenv("IMATRIX_HIP_PROFILE");
     st->profile = prof && prof[0] != '\0' && prof[0] != '0';
-    if (!hip_ok(hipStreamCreateWithFlags(&st->stream, hipStreamNonBlocking), "stream create")) {
-        delete st;
-        return nullptr;
-    }
-    if (!blas_ok(rocblas_create_handle(&st->blas), "create_handle") ||
-        !blas_ok(rocblas_set_stream(st->blas, st->stream), "set_stream")) {
-        imatrix_hip_destroy(st);
-        return nullptr;
-    }
     return st;
 }
 
 void imatrix_hip_destroy(IMatrixGpuState * st) {
     if (!st) { return; }
-    if (st->stream)        { (void) hipStreamSynchronize(st->stream); }
+    for (auto & d : st->devs) {
+        d.destroy();
+    }
     if (st->profile) {
         std::fprintf(stderr, "[imatrix-hip] TOTAL dense=%d (s2=%.1fms fd=%.1fms) moe=%d (s2=%.1fms fd=%.1fms)\n",
                 st->n_dense_calls, st->t_dense_s2_ms, st->t_dense_fd_ms,
                 st->n_moe_calls, st->t_moe_s2_ms, st->t_moe_fd_ms);
     }
-    if (st->blas)          { (void) rocblas_destroy_handle(st->blas); }
-    if (st->stream)        { (void) hipStreamDestroy(st->stream); }
-    if (st->d_ex_counts)   { (void) hipFree(st->d_ex_counts); }
-    if (st->d_ex_offsets)  { (void) hipFree(st->d_ex_offsets); }
-    if (st->d_ex_cursor)   { (void) hipFree(st->d_ex_cursor); }
-    if (st->d_max_count)   { (void) hipFree(st->d_max_count); }
-    if (st->d_active_ids)  { (void) hipFree(st->d_active_ids); }
-    if (st->d_ex_rows)     { (void) hipFree(st->d_ex_rows); }
-    if (st->d_W_scratch)   { (void) hipFree(st->d_W_scratch); }
-    if (st->d_G_scratch)   { (void) hipFree(st->d_G_scratch); }
-    if (st->d_C_scratch)   { (void) hipFree(st->d_C_scratch); }
-    if (st->d_active_rows) { (void) hipFree(st->d_active_rows); }
-    if (st->d_tree_B1)     { (void) hipFree(st->d_tree_B1); }
-    if (st->d_tree_B2)     { (void) hipFree(st->d_tree_B2); }
-    if (st->d_job_a)       { (void) hipFree(st->d_job_a); }
-    if (st->d_job_b)       { (void) hipFree(st->d_job_b); }
     delete st;
 }
 
 bool imatrix_hip_init_tensor(
         IMatrixGpuState * st,
         IMatrixGpuTensor & gt,
+        const void * d_src1_ptr,
         int64_t n_as, int64_t ne0, int32_t cov_rank, bool has_act,
         const float * h_values, const float * h_activations,
         const float * h_cov, const uint8_t * h_cov_orth, const int64_t * h_counts) {
     if (!st || cov_rank > FD_MAX_R || n_as <= 0 || ne0 <= 0) {
+        return false;
+    }
+
+    const int dev_id = get_ptr_device(d_src1_ptr);
+    if (dev_id < 0 || dev_id >= st->n_devices) {
+        return false;
+    }
+    DeviceGuard dg(dev_id);
+    IMatrixGpuDev * dev = st->get_dev(dev_id);
+    if (!dev) {
         return false;
     }
 
@@ -967,10 +1064,11 @@ bool imatrix_hip_init_tensor(
         return false;
     }
 
-    gt.n_as     = n_as;
-    gt.ne0      = ne0;
-    gt.cov_rank = cov_rank;
-    gt.has_act  = has_act;
+    gt.n_as      = n_as;
+    gt.ne0       = ne0;
+    gt.cov_rank  = cov_rank;
+    gt.device_id = dev_id;
+    gt.has_act   = has_act;
 
     if (!hip_ok(hipMalloc(&gt.d_values, val_bytes), "malloc d_values") ||
         (has_act && !hip_ok(hipMalloc(&gt.d_activations, act_bytes), "malloc d_activations")) ||
@@ -983,9 +1081,9 @@ bool imatrix_hip_init_tensor(
 
     auto copy_or_zero = [&](void * dst, const void * src, size_t nbytes) -> bool {
         if (src) {
-            return hip_ok(hipMemcpyAsync(dst, src, nbytes, hipMemcpyHostToDevice, st->stream), "H2D init");
+            return hip_ok(hipMemcpyAsync(dst, src, nbytes, hipMemcpyHostToDevice, dev->stream), "H2D init");
         }
-        return hip_ok(hipMemsetAsync(dst, 0, nbytes, st->stream), "memset init");
+        return hip_ok(hipMemsetAsync(dst, 0, nbytes, dev->stream), "memset init");
     };
 
     if (!copy_or_zero(gt.d_values, h_values, val_bytes) ||
@@ -997,17 +1095,18 @@ bool imatrix_hip_init_tensor(
         return false;
     }
 
-    (void) hipStreamSynchronize(st->stream);
+    (void) hipStreamSynchronize(dev->stream);
     return true;
 }
 
 void imatrix_hip_free_tensor(IMatrixGpuTensor & gt) {
+    DeviceGuard dg(gt.device_id);
     if (gt.d_values)      { (void) hipFree(gt.d_values);      gt.d_values      = nullptr; }
     if (gt.d_activations) { (void) hipFree(gt.d_activations); gt.d_activations = nullptr; }
     if (gt.d_cov)         { (void) hipFree(gt.d_cov);         gt.d_cov         = nullptr; }
     if (gt.d_cov_orth)    { (void) hipFree(gt.d_cov_orth);    gt.d_cov_orth    = nullptr; }
     if (gt.d_counts)      { (void) hipFree(gt.d_counts);      gt.d_counts      = nullptr; }
-    gt.n_as = 0; gt.ne0 = 0; gt.cov_rank = 0; gt.has_act = false;
+    gt.n_as = 0; gt.ne0 = 0; gt.cov_rank = 0; gt.device_id = -1; gt.has_act = false;
 }
 
 bool imatrix_hip_collect_dense(
@@ -1016,7 +1115,15 @@ bool imatrix_hip_collect_dense(
         const void * d_src1,
         const int64_t ne[4], const size_t nb[4],
         int64_t src0_ne2, int64_t src0_ne3) {
-    if (!st || !gt.d_values || gt.cov_rank > FD_MAX_R) {
+    if (!st || !gt.d_values || gt.cov_rank > FD_MAX_R || gt.device_id < 0) {
+        return false;
+    }
+    if (get_ptr_device(d_src1) != gt.device_id) {
+        return false;
+    }
+    DeviceGuard dg(gt.device_id);
+    IMatrixGpuDev * dev = st->get_dev(gt.device_id);
+    if (!dev) {
         return false;
     }
 
@@ -1026,11 +1133,11 @@ bool imatrix_hip_collect_dense(
 
     const double t0 = st->profile ? IMatrixGpuState::now_ms() : 0.0;
     hipLaunchKernelGGL(
-            k_imatrix_dense_sum2, grid, block, 0, st->stream,
+            k_imatrix_dense_sum2, grid, block, 0, dev->stream,
             (const char *) d_src1, gt.d_values, gt.d_activations,
             gt.ne0, ne[1], ne[2], ne[3], nb[1], nb[2], nb[3], src0_ne2, src0_ne3);
     if (st->profile) {
-        (void) hipStreamSynchronize(st->stream);
+        (void) hipStreamSynchronize(dev->stream);
         st->t_dense_s2_ms += IMatrixGpuState::now_ms() - t0;
     }
     const double t1 = st->profile ? IMatrixGpuState::now_ms() : 0.0;
@@ -1047,15 +1154,15 @@ bool imatrix_hip_collect_dense(
             const int64_t p2 = (m1 + n2 - 1) / n2;
             const int64_t m2 = p2 * r;
 
-            if (!st->ensure_fd_scratch(p1, r, gt.ne0) ||
-                !st->ensure_tree_scratch((size_t) m1 * (size_t) gt.ne0, (size_t) m2 * (size_t) gt.ne0)) {
-                (void) hipStreamSynchronize(st->stream);
+            if (!dev->ensure_fd_scratch(p1, r, gt.ne0) ||
+                !dev->ensure_tree_scratch((size_t) m1 * (size_t) gt.ne0, (size_t) m2 * (size_t) gt.ne0)) {
+                (void) hipStreamSynchronize(dev->stream);
                 return false;
             }
 
             // Level 1: p1 batches of 2*r rows -> d_tree_B1 [p1 * r, ne0] (1 single step!)
-            if (!st->run_fd_step(
-                    (const char *) d_src1, st->d_tree_B1, st->d_tree_B1, nullptr, nullptr,
+            if (!dev->run_fd_step(
+                    (const char *) d_src1, dev->d_tree_B1, dev->d_tree_B1, nullptr, nullptr,
                     r, gt.ne0, p1, /*off=*/ 0, /*include_B=*/ false, /*is_moe=*/ false,
                     nullptr, nullptr, 0, 0, 0,
                     ne[1], ne[2], ne[3], nb[1], nb[2], nb[3], src0_ne2, src0_ne3,
@@ -1065,13 +1172,13 @@ bool imatrix_hip_collect_dense(
 
             // Repeatedly halve p_cur -> p_cur/2 until <= 4*r rows remain, then fold into gt.d_cov
             const size_t row_bytes = (size_t) gt.ne0 * sizeof(float);
-            float * cur_src = st->d_tree_B1;
-            float * cur_dst = st->d_tree_B2;
+            float * cur_src = dev->d_tree_B1;
+            float * cur_dst = dev->d_tree_B2;
             int64_t cur_m   = m1;
 
             while (cur_m > 2 * n2) {
                 const int64_t p_next = (cur_m + n2 - 1) / n2;
-                if (!st->run_fd_step(
+                if (!dev->run_fd_step(
                         (const char *) cur_src, cur_dst, cur_dst, nullptr, nullptr,
                         r, gt.ne0, p_next, /*off=*/ 0, /*include_B=*/ false, /*is_moe=*/ false,
                         nullptr, nullptr, 0, 0, 0,
@@ -1085,7 +1192,7 @@ bool imatrix_hip_collect_dense(
 
             // Final fold of <= 4*r rows into gt.d_cov (at most 4 steps of r rows!)
             for (int32_t off = 0; off < (int32_t) cur_m; off += r) {
-                if (!st->run_fd_step(
+                if (!dev->run_fd_step(
                         (const char *) cur_src, gt.d_cov, gt.d_cov, gt.d_cov_orth, nullptr,
                         r, gt.ne0, 1, off, /*include_B=*/ true, /*is_moe=*/ false,
                         nullptr, nullptr, 0, 0, 0,
@@ -1095,13 +1202,13 @@ bool imatrix_hip_collect_dense(
                 }
             }
         } else {
-            if (!st->ensure_fd_scratch(n_mat, r, gt.ne0)) {
-                (void) hipStreamSynchronize(st->stream);
+            if (!dev->ensure_fd_scratch(n_mat, r, gt.ne0)) {
+                (void) hipStreamSynchronize(dev->stream);
                 return false;
             }
             const int64_t m_per_mat = m_total / n_mat;
             for (int32_t off = 0; off < (int32_t) m_per_mat; off += r) {
-                if (!st->run_fd_step(
+                if (!dev->run_fd_step(
                         (const char *) d_src1, gt.d_cov, gt.d_cov, gt.d_cov_orth, nullptr,
                         r, gt.ne0, n_mat, off, /*include_B=*/ true, /*is_moe=*/ false,
                         nullptr, nullptr, 0, 0, 0,
@@ -1113,7 +1220,7 @@ bool imatrix_hip_collect_dense(
         }
     }
 
-    const bool ok = hip_ok(hipStreamSynchronize(st->stream), "dense sync");
+    const bool ok = hip_ok(hipStreamSynchronize(dev->stream), "dense sync");
     if (st->profile) {
         st->t_dense_fd_ms += IMatrixGpuState::now_ms() - t1;
         if ((++st->n_dense_calls % 50) == 0) {
@@ -1130,60 +1237,84 @@ bool imatrix_hip_collect_moe(
         IMatrixGpuTensor & gt,
         const void * d_src1, int64_t ne11, int64_t n_tokens, size_t nb11, size_t nb12,
         const void * d_ids, int64_t n_ids, size_t ids_nb0, size_t ids_nb1) {
-    if (!st || !gt.d_values || gt.cov_rank > FD_MAX_R) {
+    if (!st || !gt.d_values || gt.cov_rank > FD_MAX_R || gt.device_id < 0) {
+        return false;
+    }
+    if (get_ptr_device(d_src1) != gt.device_id) {
+        return false;
+    }
+    const int ids_dev = get_ptr_device(d_ids);
+    if (ids_dev < 0) {
+        return false;
+    }
+    DeviceGuard dg(gt.device_id);
+    IMatrixGpuDev * dev = st->get_dev(gt.device_id);
+    if (!dev) {
         return false;
     }
 
     const int64_t total_rows = n_ids * n_tokens;
-    if (!st->ensure_moe_scratch(gt.n_as, total_rows)) {
+    if (!dev->ensure_moe_scratch(gt.n_as, total_rows)) {
         return false;
     }
 
+    const void * d_ids_local = d_ids;
+    if (ids_dev != gt.device_id) {
+        const size_t ids_bytes = (n_tokens > 0 && n_ids > 0)
+            ? ((size_t) (n_tokens - 1) * ids_nb1 + (size_t) (n_ids - 1) * ids_nb0 + sizeof(int32_t))
+            : sizeof(int32_t);
+        if (!dev->ensure_ids_copy(ids_bytes) ||
+            !hip_ok(hipMemcpyPeerAsync(dev->d_ids_copy, gt.device_id, d_ids, ids_dev, ids_bytes, dev->stream), "peer copy ids")) {
+            return false;
+        }
+        d_ids_local = dev->d_ids_copy;
+    }
+
     if (gt.cov_rank > 0) {
-        if (!st->ensure_fd_scratch(gt.n_as, gt.cov_rank, gt.ne0)) {
+        if (!dev->ensure_fd_scratch(gt.n_as, gt.cov_rank, gt.ne0)) {
             return false;
         }
     }
 
-    if (!hip_ok(hipMemsetAsync(st->d_ex_counts, 0, (size_t) gt.n_as * sizeof(int32_t), st->stream), "memset ex_counts")) {
+    if (!hip_ok(hipMemsetAsync(dev->d_ex_counts, 0, (size_t) gt.n_as * sizeof(int32_t), dev->stream), "memset ex_counts")) {
         return false;
     }
 
     const double t0 = st->profile ? IMatrixGpuState::now_ms() : 0.0;
     const unsigned blk_rows = (unsigned) ((total_rows + 255) / 256);
     hipLaunchKernelGGL(
-            k_imatrix_moe_count, dim3(blk_rows, 1, 1), dim3(256, 1, 1), 0, st->stream,
-            (const char *) d_ids, st->d_ex_counts, gt.d_counts,
+            k_imatrix_moe_count, dim3(blk_rows, 1, 1), dim3(256, 1, 1), 0, dev->stream,
+            (const char *) d_ids_local, dev->d_ex_counts, gt.d_counts,
             gt.n_as, n_ids, n_tokens, ids_nb0, ids_nb1);
 
     hipLaunchKernelGGL(
-            k_imatrix_moe_prefix, dim3(1, 1, 1), dim3(1, 1, 1), 0, st->stream,
-            st->d_ex_counts, st->d_ex_offsets, st->d_ex_cursor, st->d_max_count, gt.n_as);
+            k_imatrix_moe_prefix, dim3(1, 1, 1), dim3(1, 1, 1), 0, dev->stream,
+            dev->d_ex_counts, dev->d_ex_offsets, dev->d_ex_cursor, dev->d_max_count, gt.n_as);
 
     hipLaunchKernelGGL(
-            k_imatrix_moe_scatter, dim3(blk_rows, 1, 1), dim3(256, 1, 1), 0, st->stream,
-            (const char *) d_ids, st->d_ex_cursor, st->d_ex_rows,
+            k_imatrix_moe_scatter, dim3(blk_rows, 1, 1), dim3(256, 1, 1), 0, dev->stream,
+            (const char *) d_ids_local, dev->d_ex_cursor, dev->d_ex_rows,
             gt.n_as, n_ids, n_tokens, ne11, ids_nb0, ids_nb1);
 
     hipLaunchKernelGGL(
             k_imatrix_moe_sum2,
-            dim3((unsigned) ((gt.ne0 + 255) / 256), (unsigned) gt.n_as, 1), dim3(256, 1, 1), 0, st->stream,
-            (const char *) d_src1, st->d_ex_offsets, st->d_ex_rows,
+            dim3((unsigned) ((gt.ne0 + 255) / 256), (unsigned) gt.n_as, 1), dim3(256, 1, 1), 0, dev->stream,
+            (const char *) d_src1, dev->d_ex_offsets, dev->d_ex_rows,
             gt.d_values, gt.d_activations, gt.ne0, n_tokens, nb11, nb12);
 
     int32_t max_rows_per_expert = 0;
     if (gt.cov_rank > 0) {
-        if (!hip_ok(hipMemcpyAsync(st->h_ex_counts.data(), st->d_ex_counts, (size_t) gt.n_as * sizeof(int32_t), hipMemcpyDeviceToHost, st->stream), "D2H ex_counts") ||
-            !hip_ok(hipStreamSynchronize(st->stream), "moe sum2 sync")) {
+        if (!hip_ok(hipMemcpyAsync(dev->h_ex_counts.data(), dev->d_ex_counts, (size_t) gt.n_as * sizeof(int32_t), hipMemcpyDeviceToHost, dev->stream), "D2H ex_counts") ||
+            !hip_ok(hipStreamSynchronize(dev->stream), "moe sum2 sync")) {
             return false;
         }
         for (int64_t ex = 0; ex < gt.n_as; ++ex) {
-            if (st->h_ex_counts[ex] > max_rows_per_expert) {
-                max_rows_per_expert = st->h_ex_counts[ex];
+            if (dev->h_ex_counts[ex] > max_rows_per_expert) {
+                max_rows_per_expert = dev->h_ex_counts[ex];
             }
         }
     } else if (st->profile) {
-        (void) hipStreamSynchronize(st->stream);
+        (void) hipStreamSynchronize(dev->stream);
     }
 
     if (st->profile) {
@@ -1198,57 +1329,57 @@ bool imatrix_hip_collect_moe(
 
         if (max_rows_per_expert > n2) {
             // Parallel MoE FD reduction tree: O(log(max_rows / 2r)) batched launches instead of O(max_rows / r) sequential rounds!
-            st->h_ex_offsets.resize((size_t) gt.n_as + 1);
+            dev->h_ex_offsets.resize((size_t) gt.n_as + 1);
             int32_t running = 0;
             for (int64_t ex = 0; ex < gt.n_as; ++ex) {
-                st->h_ex_offsets[ex] = running;
-                running += st->h_ex_counts[ex];
+                dev->h_ex_offsets[ex] = running;
+                running += dev->h_ex_counts[ex];
             }
-            st->h_ex_offsets[gt.n_as] = running;
+            dev->h_ex_offsets[gt.n_as] = running;
 
-            st->h_job_a.clear();
-            st->h_job_b.clear();
+            dev->h_job_a.clear();
+            dev->h_job_b.clear();
             std::vector<std::vector<int32_t>> ex_chunks((size_t) gt.n_as);
             for (int64_t ex = 0; ex < gt.n_as; ++ex) {
-                const int32_t cnt = st->h_ex_counts[ex];
+                const int32_t cnt = dev->h_ex_counts[ex];
                 if (cnt <= 0) { continue; }
-                const int32_t start = st->h_ex_offsets[ex];
+                const int32_t start = dev->h_ex_offsets[ex];
                 for (int32_t off = 0; off < cnt; off += n2) {
-                    const int32_t cid = (int32_t) st->h_job_a.size();
-                    st->h_job_a.push_back(start + off);
-                    st->h_job_b.push_back(std::min(n2, cnt - off));
+                    const int32_t cid = (int32_t) dev->h_job_a.size();
+                    dev->h_job_a.push_back(start + off);
+                    dev->h_job_b.push_back(std::min(n2, cnt - off));
                     ex_chunks[ex].push_back(cid);
                 }
             }
 
-            const int64_t n_leaves = (int64_t) st->h_job_a.size();
+            const int64_t n_leaves = (int64_t) dev->h_job_a.size();
             const size_t  b1_need  = (size_t) std::max<int64_t>(n_leaves, gt.n_as) * (size_t) r * (size_t) gt.ne0;
             const size_t  b2_need  = (size_t) std::max<int64_t>((n_leaves + 1) / 2 + gt.n_as, gt.n_as) * (size_t) r * (size_t) gt.ne0;
 
             if (n_leaves > 0 &&
-                st->ensure_fd_scratch(n_leaves, r, gt.ne0) &&
-                st->ensure_tree_scratch(b1_need, b2_need) &&
-                st->ensure_job_scratch((size_t) std::max<int64_t>(n_leaves, gt.n_as))) {
+                dev->ensure_fd_scratch(n_leaves, r, gt.ne0) &&
+                dev->ensure_tree_scratch(b1_need, b2_need) &&
+                dev->ensure_job_scratch((size_t) std::max<int64_t>(n_leaves, gt.n_as))) {
                 used_tree = true;
 
                 // Level 1: compress all leaf chunks across all 512 experts in 1 single batched step!
-                if (!hip_ok(hipMemcpyAsync(st->d_job_a, st->h_job_a.data(), (size_t) n_leaves * sizeof(int32_t), hipMemcpyHostToDevice, st->stream), "H2D leaf start") ||
-                    !hip_ok(hipMemcpyAsync(st->d_job_b, st->h_job_b.data(), (size_t) n_leaves * sizeof(int32_t), hipMemcpyHostToDevice, st->stream), "H2D leaf len")) {
+                if (!hip_ok(hipMemcpyAsync(dev->d_job_a, dev->h_job_a.data(), (size_t) n_leaves * sizeof(int32_t), hipMemcpyHostToDevice, dev->stream), "H2D leaf start") ||
+                    !hip_ok(hipMemcpyAsync(dev->d_job_b, dev->h_job_b.data(), (size_t) n_leaves * sizeof(int32_t), hipMemcpyHostToDevice, dev->stream), "H2D leaf len")) {
                     return false;
                 }
                 hipLaunchKernelGGL(
                         k_imatrix_pack_W_moe_leaves,
-                        dim3((unsigned) ((gt.ne0 + 255) / 256), (unsigned) n_leaves, 1), dim3(256, 1, 1), 0, st->stream,
-                        (const char *) d_src1, st->d_ex_rows, st->d_job_a, st->d_job_b,
-                        st->d_W_scratch, st->d_active_rows,
+                        dim3((unsigned) ((gt.ne0 + 255) / 256), (unsigned) n_leaves, 1), dim3(256, 1, 1), 0, dev->stream,
+                        (const char *) d_src1, dev->d_ex_rows, dev->d_job_a, dev->d_job_b,
+                        dev->d_W_scratch, dev->d_active_rows,
                         r, gt.ne0, n_leaves, n_tokens, nb11, nb12);
-                if (!st->run_fd_core(st->d_tree_B1, nullptr, nullptr, r, gt.ne0, n_leaves)) {
+                if (!dev->run_fd_core(dev->d_tree_B1, nullptr, nullptr, r, gt.ne0, n_leaves)) {
                     return false;
                 }
 
                 // Tree merge levels until every expert has <= 1 chunk
-                float * cur_src = st->d_tree_B1;
-                float * cur_dst = st->d_tree_B2;
+                float * cur_src = dev->d_tree_B1;
+                float * cur_dst = dev->d_tree_B2;
                 std::vector<std::vector<int32_t>> next_chunks((size_t) gt.n_as);
 
                 for (;;) {
@@ -1258,10 +1389,10 @@ bool imatrix_hip_collect_moe(
                     }
                     if (!need_merge) { break; }
 
-                    st->h_job_a.clear();
-                    st->h_job_b.clear();
-                    st->h_copy_src.clear();
-                    st->h_copy_dst.clear();
+                    dev->h_job_a.clear();
+                    dev->h_job_b.clear();
+                    dev->h_copy_src.clear();
+                    dev->h_copy_dst.clear();
                     for (int64_t ex = 0; ex < gt.n_as; ++ex) { next_chunks[ex].clear(); }
 
                     // Pass 1: schedule all pair merges into cur_dst[0 .. n_merges-1]
@@ -1269,49 +1400,49 @@ bool imatrix_hip_collect_moe(
                         const auto & ch = ex_chunks[ex];
                         const size_t n_pairs = ch.size() / 2;
                         for (size_t p = 0; p < n_pairs; ++p) {
-                            const int32_t dst_id = (int32_t) st->h_job_a.size();
-                            st->h_job_a.push_back(ch[2 * p]);
-                            st->h_job_b.push_back(ch[2 * p + 1]);
+                            const int32_t dst_id = (int32_t) dev->h_job_a.size();
+                            dev->h_job_a.push_back(ch[2 * p]);
+                            dev->h_job_b.push_back(ch[2 * p + 1]);
                             next_chunks[ex].push_back(dst_id);
                         }
                     }
-                    const int64_t n_merges = (int64_t) st->h_job_a.size();
+                    const int64_t n_merges = (int64_t) dev->h_job_a.size();
 
                     // Pass 2: schedule all odd/singleton passthrough copies into cur_dst[n_merges ..]
                     for (int64_t ex = 0; ex < gt.n_as; ++ex) {
                         const auto & ch = ex_chunks[ex];
                         if ((ch.size() & 1) != 0) {
-                            const int32_t dst_id = (int32_t) (n_merges + (int64_t) st->h_copy_src.size());
-                            st->h_copy_src.push_back(ch.back());
-                            st->h_copy_dst.push_back(dst_id);
+                            const int32_t dst_id = (int32_t) (n_merges + (int64_t) dev->h_copy_src.size());
+                            dev->h_copy_src.push_back(ch.back());
+                            dev->h_copy_dst.push_back(dst_id);
                             next_chunks[ex].push_back(dst_id);
                         }
                     }
-                    const int64_t n_copies = (int64_t) st->h_copy_src.size();
+                    const int64_t n_copies = (int64_t) dev->h_copy_src.size();
 
                     if (n_merges > 0) {
-                        if (!hip_ok(hipMemcpyAsync(st->d_job_a, st->h_job_a.data(), (size_t) n_merges * sizeof(int32_t), hipMemcpyHostToDevice, st->stream), "H2D merge L") ||
-                            !hip_ok(hipMemcpyAsync(st->d_job_b, st->h_job_b.data(), (size_t) n_merges * sizeof(int32_t), hipMemcpyHostToDevice, st->stream), "H2D merge R")) {
+                        if (!hip_ok(hipMemcpyAsync(dev->d_job_a, dev->h_job_a.data(), (size_t) n_merges * sizeof(int32_t), hipMemcpyHostToDevice, dev->stream), "H2D merge L") ||
+                            !hip_ok(hipMemcpyAsync(dev->d_job_b, dev->h_job_b.data(), (size_t) n_merges * sizeof(int32_t), hipMemcpyHostToDevice, dev->stream), "H2D merge R")) {
                             return false;
                         }
                         hipLaunchKernelGGL(
                                 k_imatrix_pack_W_moe_merge,
-                                dim3((unsigned) ((gt.ne0 + 255) / 256), (unsigned) n_merges, 1), dim3(256, 1, 1), 0, st->stream,
-                                cur_src, st->d_job_a, st->d_job_b, st->d_W_scratch, st->d_active_rows,
+                                dim3((unsigned) ((gt.ne0 + 255) / 256), (unsigned) n_merges, 1), dim3(256, 1, 1), 0, dev->stream,
+                                cur_src, dev->d_job_a, dev->d_job_b, dev->d_W_scratch, dev->d_active_rows,
                                 r, gt.ne0, n_merges);
-                        if (!st->run_fd_core(cur_dst, nullptr, nullptr, r, gt.ne0, n_merges)) {
+                        if (!dev->run_fd_core(cur_dst, nullptr, nullptr, r, gt.ne0, n_merges)) {
                             return false;
                         }
                     }
                     if (n_copies > 0) {
-                        if (!hip_ok(hipMemcpyAsync(st->d_job_a, st->h_copy_src.data(), (size_t) n_copies * sizeof(int32_t), hipMemcpyHostToDevice, st->stream), "H2D copy src") ||
-                            !hip_ok(hipMemcpyAsync(st->d_job_b, st->h_copy_dst.data(), (size_t) n_copies * sizeof(int32_t), hipMemcpyHostToDevice, st->stream), "H2D copy dst")) {
+                        if (!hip_ok(hipMemcpyAsync(dev->d_job_a, dev->h_copy_src.data(), (size_t) n_copies * sizeof(int32_t), hipMemcpyHostToDevice, dev->stream), "H2D copy src") ||
+                            !hip_ok(hipMemcpyAsync(dev->d_job_b, dev->h_copy_dst.data(), (size_t) n_copies * sizeof(int32_t), hipMemcpyHostToDevice, dev->stream), "H2D copy dst")) {
                             return false;
                         }
                         hipLaunchKernelGGL(
                                 k_imatrix_copy_chunks,
-                                dim3((unsigned) ((gt.ne0 + 255) / 256), (unsigned) n_copies, 1), dim3(256, 1, 1), 0, st->stream,
-                                cur_src, cur_dst, st->d_job_a, st->d_job_b, r, gt.ne0, n_copies);
+                                dim3((unsigned) ((gt.ne0 + 255) / 256), (unsigned) n_copies, 1), dim3(256, 1, 1), 0, dev->stream,
+                                cur_src, cur_dst, dev->d_job_a, dev->d_job_b, r, gt.ne0, n_copies);
                     }
 
                     ex_chunks.swap(next_chunks);
@@ -1319,43 +1450,43 @@ bool imatrix_hip_collect_moe(
                 }
 
                 // Final fold: 1 batched FD step folding each active expert's single chunk in cur_src into gt.d_cov!
-                st->h_active_ids.clear();
-                st->h_job_a.clear();
+                dev->h_active_ids.clear();
+                dev->h_job_a.clear();
                 for (int64_t ex = 0; ex < gt.n_as; ++ex) {
                     if (!ex_chunks[ex].empty()) {
-                        st->h_active_ids.push_back((int32_t) ex);
-                        st->h_job_a.push_back(ex_chunks[ex][0]);
+                        dev->h_active_ids.push_back((int32_t) ex);
+                        dev->h_job_a.push_back(ex_chunks[ex][0]);
                     }
                 }
-                const int64_t n_act = (int64_t) st->h_active_ids.size();
+                const int64_t n_act = (int64_t) dev->h_active_ids.size();
                 if (n_act > 0) {
-                    if (!hip_ok(hipMemcpyAsync(st->d_job_a, st->h_job_a.data(), (size_t) n_act * sizeof(int32_t), hipMemcpyHostToDevice, st->stream), "H2D fold leaf")) {
+                    if (!hip_ok(hipMemcpyAsync(dev->d_job_a, dev->h_job_a.data(), (size_t) n_act * sizeof(int32_t), hipMemcpyHostToDevice, dev->stream), "H2D fold leaf")) {
                         return false;
                     }
-                    const int32_t * d_ids = nullptr;
+                    const int32_t * d_act = nullptr;
                     if (n_act < gt.n_as) {
-                        if (!hip_ok(hipMemcpyAsync(st->d_active_ids, st->h_active_ids.data(), (size_t) n_act * sizeof(int32_t), hipMemcpyHostToDevice, st->stream), "H2D fold ids")) {
+                        if (!hip_ok(hipMemcpyAsync(dev->d_active_ids, dev->h_active_ids.data(), (size_t) n_act * sizeof(int32_t), hipMemcpyHostToDevice, dev->stream), "H2D fold ids")) {
                             return false;
                         }
-                        d_ids = st->d_active_ids;
+                        d_act = dev->d_active_ids;
                     }
                     hipLaunchKernelGGL(
                             k_imatrix_pack_W_moe_fold,
-                            dim3((unsigned) ((gt.ne0 + 255) / 256), (unsigned) n_act, 1), dim3(256, 1, 1), 0, st->stream,
-                            gt.d_cov, cur_src, d_ids, st->d_job_a, st->d_W_scratch, st->d_active_rows,
+                            dim3((unsigned) ((gt.ne0 + 255) / 256), (unsigned) n_act, 1), dim3(256, 1, 1), 0, dev->stream,
+                            gt.d_cov, cur_src, d_act, dev->d_job_a, dev->d_W_scratch, dev->d_active_rows,
                             r, gt.ne0, n_act);
                     if (n_act == gt.n_as) {
-                        if (!st->run_fd_core(gt.d_cov, gt.d_cov_orth, nullptr, r, gt.ne0, n_act)) {
+                        if (!dev->run_fd_core(gt.d_cov, gt.d_cov_orth, nullptr, r, gt.ne0, n_act)) {
                             return false;
                         }
                     } else {
-                        if (!st->run_fd_core(cur_dst, gt.d_cov_orth, d_ids, r, gt.ne0, n_act)) {
+                        if (!dev->run_fd_core(cur_dst, gt.d_cov_orth, d_act, r, gt.ne0, n_act)) {
                             return false;
                         }
                         hipLaunchKernelGGL(
                                 k_imatrix_scatter_B,
-                                dim3((unsigned) ((gt.ne0 + 255) / 256), (unsigned) n_act, 1), dim3(256, 1, 1), 0, st->stream,
-                                cur_dst, gt.d_cov, d_ids, r, gt.ne0, n_act);
+                                dim3((unsigned) ((gt.ne0 + 255) / 256), (unsigned) n_act, 1), dim3(256, 1, 1), 0, dev->stream,
+                                cur_dst, gt.d_cov, d_act, r, gt.ne0, n_act);
                     }
                 }
             }
@@ -1363,48 +1494,48 @@ bool imatrix_hip_collect_moe(
 
         if (!used_tree) {
             for (int32_t off = 0; off < max_rows_per_expert; off += r) {
-                st->h_active_ids.clear();
+                dev->h_active_ids.clear();
                 for (int64_t ex = 0; ex < gt.n_as; ++ex) {
-                    if (st->h_ex_counts[ex] > off) {
-                        st->h_active_ids.push_back((int32_t) ex);
+                    if (dev->h_ex_counts[ex] > off) {
+                        dev->h_active_ids.push_back((int32_t) ex);
                     }
                 }
-                const int64_t n_act = (int64_t) st->h_active_ids.size();
+                const int64_t n_act = (int64_t) dev->h_active_ids.size();
                 if (n_act <= 0) { break; }
 
                 if (n_act == gt.n_as) {
-                    if (!st->run_fd_step(
+                    if (!dev->run_fd_step(
                             (const char *) d_src1, gt.d_cov, gt.d_cov, gt.d_cov_orth, nullptr,
                             r, gt.ne0, gt.n_as, off, /*include_B=*/ true, /*is_moe=*/ true,
-                            st->d_ex_offsets, st->d_ex_rows, n_tokens, nb11, nb12,
+                            dev->d_ex_offsets, dev->d_ex_rows, n_tokens, nb11, nb12,
                             0, 0, 0, 0, 0, 0, 1, 1,
                             0, 0)) {
                         return false;
                     }
                 } else {
                     const size_t need_tmp = (size_t) n_act * (size_t) r * (size_t) gt.ne0;
-                    if (!st->ensure_tree_scratch(need_tmp, 0) ||
-                        !hip_ok(hipMemcpyAsync(st->d_active_ids, st->h_active_ids.data(), (size_t) n_act * sizeof(int32_t), hipMemcpyHostToDevice, st->stream), "H2D active_ids")) {
+                    if (!dev->ensure_tree_scratch(need_tmp, 0) ||
+                        !hip_ok(hipMemcpyAsync(dev->d_active_ids, dev->h_active_ids.data(), (size_t) n_act * sizeof(int32_t), hipMemcpyHostToDevice, dev->stream), "H2D active_ids")) {
                         return false;
                     }
-                    if (!st->run_fd_step(
-                            (const char *) d_src1, gt.d_cov, st->d_tree_B1, gt.d_cov_orth, st->d_active_ids,
+                    if (!dev->run_fd_step(
+                            (const char *) d_src1, gt.d_cov, dev->d_tree_B1, gt.d_cov_orth, dev->d_active_ids,
                             r, gt.ne0, n_act, off, /*include_B=*/ true, /*is_moe=*/ true,
-                            st->d_ex_offsets, st->d_ex_rows, n_tokens, nb11, nb12,
+                            dev->d_ex_offsets, dev->d_ex_rows, n_tokens, nb11, nb12,
                             0, 0, 0, 0, 0, 0, 1, 1,
                             0, 0)) {
                         return false;
                     }
                     hipLaunchKernelGGL(
                             k_imatrix_scatter_B,
-                            dim3((unsigned) ((gt.ne0 + 255) / 256), (unsigned) n_act, 1), dim3(256, 1, 1), 0, st->stream,
-                            st->d_tree_B1, gt.d_cov, st->d_active_ids, r, gt.ne0, n_act);
+                            dim3((unsigned) ((gt.ne0 + 255) / 256), (unsigned) n_act, 1), dim3(256, 1, 1), 0, dev->stream,
+                            dev->d_tree_B1, gt.d_cov, dev->d_active_ids, r, gt.ne0, n_act);
                 }
             }
         }
     }
 
-    const bool ok = hip_ok(hipStreamSynchronize(st->stream), "moe sync");
+    const bool ok = hip_ok(hipStreamSynchronize(dev->stream), "moe sync");
     if (st->profile) {
         st->t_moe_fd_ms += IMatrixGpuState::now_ms() - t1;
         if ((++st->n_moe_calls % 20) == 0) {
@@ -1421,25 +1552,28 @@ void imatrix_hip_download_tensor(
         const IMatrixGpuTensor & gt,
         float * h_values, float * h_activations,
         float * h_cov, uint8_t * h_cov_orth, int64_t * h_counts) {
-    if (!st || !gt.d_values) { return; }
+    if (!st || !gt.d_values || gt.device_id < 0) { return; }
+    DeviceGuard dg(gt.device_id);
+    IMatrixGpuDev * dev = st->get_dev(gt.device_id);
+    if (!dev) { return; }
     const size_t val_bytes = (size_t) gt.n_as * (size_t) gt.ne0 * sizeof(float);
     if (h_values) {
-        (void) hip_ok(hipMemcpyAsync(h_values, gt.d_values, val_bytes, hipMemcpyDeviceToHost, st->stream), "D2H values");
+        (void) hip_ok(hipMemcpyAsync(h_values, gt.d_values, val_bytes, hipMemcpyDeviceToHost, dev->stream), "D2H values");
     }
     if (h_activations && gt.d_activations) {
-        (void) hip_ok(hipMemcpyAsync(h_activations, gt.d_activations, val_bytes, hipMemcpyDeviceToHost, st->stream), "D2H activations");
+        (void) hip_ok(hipMemcpyAsync(h_activations, gt.d_activations, val_bytes, hipMemcpyDeviceToHost, dev->stream), "D2H activations");
     }
     if (h_cov && gt.d_cov && gt.cov_rank > 0) {
         const size_t cov_bytes = (size_t) gt.n_as * (size_t) gt.cov_rank * (size_t) gt.ne0 * sizeof(float);
-        (void) hip_ok(hipMemcpyAsync(h_cov, gt.d_cov, cov_bytes, hipMemcpyDeviceToHost, st->stream), "D2H cov");
+        (void) hip_ok(hipMemcpyAsync(h_cov, gt.d_cov, cov_bytes, hipMemcpyDeviceToHost, dev->stream), "D2H cov");
     }
     if (h_cov_orth && gt.d_cov_orth && gt.cov_rank > 0) {
-        (void) hip_ok(hipMemcpyAsync(h_cov_orth, gt.d_cov_orth, (size_t) gt.n_as * sizeof(uint8_t), hipMemcpyDeviceToHost, st->stream), "D2H cov_orth");
+        (void) hip_ok(hipMemcpyAsync(h_cov_orth, gt.d_cov_orth, (size_t) gt.n_as * sizeof(uint8_t), hipMemcpyDeviceToHost, dev->stream), "D2H cov_orth");
     }
     if (h_counts && gt.d_counts) {
-        (void) hip_ok(hipMemcpyAsync(h_counts, gt.d_counts, (size_t) gt.n_as * sizeof(int64_t), hipMemcpyDeviceToHost, st->stream), "D2H counts");
+        (void) hip_ok(hipMemcpyAsync(h_counts, gt.d_counts, (size_t) gt.n_as * sizeof(int64_t), hipMemcpyDeviceToHost, dev->stream), "D2H counts");
     }
-    (void) hipStreamSynchronize(st->stream);
+    (void) hipStreamSynchronize(dev->stream);
 }
 
 #endif // IMATRIX_USE_HIP

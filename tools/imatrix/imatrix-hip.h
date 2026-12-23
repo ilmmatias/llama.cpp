@@ -16,6 +16,7 @@ struct IMatrixGpuTensor {
     int64_t   n_as          = 0;
     int64_t   ne0           = 0;
     int32_t   cov_rank            = 0;
+    int       device_id           = -1;
     bool      has_act             = false;
     bool      track_counts_on_gpu = false;
 };
@@ -28,6 +29,7 @@ void              imatrix_hip_destroy(IMatrixGpuState * st);
 bool imatrix_hip_init_tensor(
         IMatrixGpuState * st,
         IMatrixGpuTensor & gt,
+        const void * d_src1_ptr,
         int64_t n_as, int64_t ne0, int32_t cov_rank, bool has_act,
         const float * h_values, const float * h_activations,
         const float * h_cov, const uint8_t * h_cov_orth, const int64_t * h_counts);

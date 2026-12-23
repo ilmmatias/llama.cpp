@@ -738,7 +738,7 @@ private:
     std::unordered_map<std::string, IMatrixGpuTensor> m_gpu_stats;
     std::unordered_set<std::string>                   m_gpu_failed;
 
-    IMatrixGpuTensor * try_get_gpu_tensor(const std::string & wname, Stats & e, int64_t n_as, int64_t ne0, bool is_moe) {
+    IMatrixGpuTensor * try_get_gpu_tensor(const std::string & wname, Stats & e, int64_t n_as, int64_t ne0, bool is_moe, const void * d_src1_ptr) {
         if (!m_gpu || m_gpu_failed.count(wname) || e.cov_rank > 32) {
             return nullptr;
         }
@@ -749,7 +749,7 @@ private:
         IMatrixGpuTensor gt;
         gt.track_counts_on_gpu = is_moe;
         const bool ok = imatrix_hip_init_tensor(
-                m_gpu, gt, n_as, ne0, e.cov_rank, !e.activations.empty(),
+                m_gpu, gt, d_src1_ptr, n_as, ne0, e.cov_rank, !e.activations.empty(),
                 e.values.data(),
                 e.activations.empty() ? nullptr : e.activations.data(),
                 e.cov.empty() ? nullptr : e.cov.data(),
@@ -1656,7 +1656,7 @@ bool IMatrixCollector::collect_imatrix(struct ggml_tensor * t, bool ask, void * 
 
 #ifdef IMATRIX_USE_HIP
         if (!is_host && !ggml_backend_buffer_is_host(ids->buffer)) {
-            if (IMatrixGpuTensor * gt = try_get_gpu_tensor(wname, e, n_as, ne0, /*is_moe=*/ true)) {
+            if (IMatrixGpuTensor * gt = try_get_gpu_tensor(wname, e, n_as, ne0, /*is_moe=*/ true, src1->data)) {
                 if (imatrix_hip_collect_moe(m_gpu, *gt, src1->data, src1->ne[1], n_tokens, src1->nb[1], src1->nb[2],
                                             ids->data, n_ids, ids->nb[0], ids->nb[1])) {
                     const SrcKey key{ src1, ids, src0->ne[2], src0->ne[3], true };
@@ -1865,7 +1865,7 @@ bool IMatrixCollector::collect_imatrix(struct ggml_tensor * t, bool ask, void * 
 
 #ifdef IMATRIX_USE_HIP
         if (!is_host) {
-            if (IMatrixGpuTensor * gt = try_get_gpu_tensor(wname, e, n_mat, ne0, /*is_moe=*/ false)) {
+            if (IMatrixGpuTensor * gt = try_get_gpu_tensor(wname, e, n_mat, ne0, /*is_moe=*/ false, src1->data)) {
                 if (imatrix_hip_collect_dense(m_gpu, *gt, src1->data, src1->ne, src1->nb, src0->ne[2], src0->ne[3])) {
                     const SrcKey key{ src1, nullptr, src0->ne[2], src0->ne[3], false };
                     CachedSrc csrc;
