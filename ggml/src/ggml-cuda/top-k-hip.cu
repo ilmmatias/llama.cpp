@@ -262,8 +262,8 @@ static __global__ void __launch_bounds__(BLOCK_SIZE, BLOCK_SIZE == 256 ? 4 : 1) 
         const uint32_t b1 = o1 >> 21;
         const uint32_t b2 = o2 >> 21;
         const uint32_t b3 = o3 >> 21;
-        const uint32_t r0 = __shfl(b0, 0);
-        if (__all(nv == 4 && b0 == r0 && b1 == r0 && b2 == r0 && b3 == r0)) {
+        const uint32_t r0 = ggml_cuda_shfl(b0, 0, 32);
+        if (ggml_cuda_all(nv == 4 && b0 == r0 && b1 == r0 && b2 == r0 && b3 == r0)) {
             if (lane == 0) {
                 atomicAdd(&hist[r0], 128U);
             }
@@ -311,7 +311,7 @@ static __global__ void __launch_bounds__(BLOCK_SIZE, BLOCK_SIZE == 256 ? 4 : 1) 
                 const bool m1 = (nv > 1) && ((reg_ord[t][1] >> mask_shift) == target_parent);
                 const bool m2 = (nv > 2) && ((reg_ord[t][2] >> mask_shift) == target_parent);
                 const bool m3 = (nv > 3) && ((reg_ord[t][3] >> mask_shift) == target_parent);
-                if (__all(!m0 && !m1 && !m2 && !m3)) {
+                if (ggml_cuda_all(!m0 && !m1 && !m2 && !m3)) {
                     continue;
                 }
                 if (m0) { atomicAdd(&hist[(reg_ord[t][0] >> shift) & bin_mask], 1U); }
@@ -465,8 +465,8 @@ static __global__ void __launch_bounds__(256, 4) top_k_rdna2_11_11_10_kernel(
                 const uint32_t b1 = o1 >> 21;
                 const uint32_t b2 = o2 >> 21;
                 const uint32_t b3 = o3 >> 21;
-                const uint32_t r0 = __shfl(b0, 0);
-                if (full_wave && __all(b0 == r0 && b1 == r0 && b2 == r0 && b3 == r0)) {
+                const uint32_t r0 = ggml_cuda_shfl(b0, 0, 32);
+                if (full_wave && ggml_cuda_all(b0 == r0 && b1 == r0 && b2 == r0 && b3 == r0)) {
                     if (lane == 0) {
                         atomicAdd(&hist[r0], 128U);
                     }
@@ -481,7 +481,7 @@ static __global__ void __launch_bounds__(256, 4) top_k_rdna2_11_11_10_kernel(
                 const bool m1 = (o1 >> mask_shift) == target_parent;
                 const bool m2 = (o2 >> mask_shift) == target_parent;
                 const bool m3 = (o3 >> mask_shift) == target_parent;
-                if (full_wave && __all(!m0 && !m1 && !m2 && !m3)) {
+                if (full_wave && ggml_cuda_all(!m0 && !m1 && !m2 && !m3)) {
                     continue;
                 }
                 const uint32_t bin_mask = (uint32_t) (n_active - 1);
@@ -597,17 +597,6 @@ bool ggml_cuda_top_k_hip(
         int64_t k,
         ggml_cuda_pool & pool,
         cudaStream_t stream) {
-#if !defined(GGML_USE_HIP)
-    GGML_UNUSED(ctx);
-    GGML_UNUSED(src);
-    GGML_UNUSED(dst);
-    GGML_UNUSED(ncols);
-    GGML_UNUSED(nrows);
-    GGML_UNUSED(k);
-    GGML_UNUSED(pool);
-    GGML_UNUSED(stream);
-    return false;
-#else
     const int cc        = ggml_cuda_info().devices[ctx.device].cc;
     const int warp_size = ggml_cuda_info().devices[ctx.device].warp_size;
     if (warp_size != 32 || GGML_CUDA_CC_IS_RDNA3_5(cc)) {
@@ -679,5 +668,4 @@ bool ggml_cuda_top_k_hip(
     }
 
     return false;
-#endif
 }

@@ -716,7 +716,7 @@ static void launch_gated_delta_net(
 
     if constexpr (!KDA && !keep_rs_t && !replay) {
         const int tile_cols = num_warps * (warp_size / 16) * 4;
-        if (S_v == 128 && n_tokens >= 32 && enough_heads && (n_cols % tile_cols == 0) && GGML_CUDA_CC_IS_RDNA2(device.cc)) {
+        if (S_v == 128 && n_tokens >= 32 && enough_heads && (n_cols % tile_cols == 0) && warp_size == 32) {
             constexpr int rows   = 16;
             constexpr int cols   = 4;
             constexpr int tokens = FUSE_PREP ? 2 : 4;
