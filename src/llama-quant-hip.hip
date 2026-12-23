@@ -2,7 +2,28 @@
 
 #ifdef LLAMA_QUANT_USE_HIP
 
+#ifdef LLAMA_QUANT_USE_CUDA
+#include <cuda_runtime.h>
+
+#define hipError_t                cudaError_t
+#define hipSuccess                cudaSuccess
+#define hipStream_t               cudaStream_t
+#define hipStreamNonBlocking      cudaStreamNonBlocking
+#define hipMemcpyDeviceToHost     cudaMemcpyDeviceToHost
+#define hipMemcpyHostToDevice     cudaMemcpyHostToDevice
+#define hipGetErrorString         cudaGetErrorString
+#define hipGetDeviceCount         cudaGetDeviceCount
+#define hipMalloc                 cudaMalloc
+#define hipFree                   cudaFree
+#define hipMemcpyAsync            cudaMemcpyAsync
+#define hipStreamCreateWithFlags  cudaStreamCreateWithFlags
+#define hipStreamDestroy          cudaStreamDestroy
+#define hipStreamSynchronize      cudaStreamSynchronize
+#define hipLaunchKernelGGL(fn, grid, block, shmem, stream, ...) \
+    fn<<<grid, block, shmem, stream>>>(__VA_ARGS__)
+#else
 #include <hip/hip_runtime.h>
+#endif
 
 extern "C" bool ggml_znq_get_spec(
         enum ggml_type type, int * group, int * bits, int * sbits, const int8_t ** values);
@@ -92,15 +113,27 @@ static void znq_spd_invert_host(int n, const double * A, double * invA, double *
 // Device helpers (width-32 shuffles: identical semantics on Wave32 & Wave64)
 // ---------------------------------------------------------------------------
 __device__ __forceinline__ float shfl_xor32(float v, int mask) {
+#ifdef LLAMA_QUANT_USE_CUDA
+    return __shfl_xor_sync(0xffffffffu, v, mask, 32);
+#else
     return __shfl_xor(v, mask, 32);
+#endif
 }
 
 __device__ __forceinline__ float shfl32(float v, int src_lane) {
+#ifdef LLAMA_QUANT_USE_CUDA
+    return __shfl_sync(0xffffffffu, v, src_lane, 32);
+#else
     return __shfl(v, src_lane, 32);
+#endif
 }
 
 __device__ __forceinline__ int shfl32_i(int v, int src_lane) {
+#ifdef LLAMA_QUANT_USE_CUDA
+    return __shfl_sync(0xffffffffu, v, src_lane, 32);
+#else
     return __shfl(v, src_lane, 32);
+#endif
 }
 
 __device__ __forceinline__ float warp32_sum(float v) {
