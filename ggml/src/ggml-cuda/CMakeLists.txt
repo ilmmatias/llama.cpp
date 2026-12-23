@@ -126,10 +126,22 @@ if (CUDAToolkit_FOUND)
     ggml_cuda_fattn_instances(${CMAKE_CURRENT_SOURCE_DIR} SRCS)
     list(APPEND GGML_SOURCES_CUDA ${SRCS})
 
+    if (GGML_CUDA_RTC)
+        if (NOT TARGET CUDA::nvrtc OR NOT TARGET CUDA::cuda_driver)
+            message(FATAL_ERROR "GGML_CUDA_RTC requires CUDA::nvrtc and CUDA::cuda_driver")
+        endif()
+        list(APPEND GGML_SOURCES_CUDA fusion-rtc.cpp)
+    endif()
+
     ggml_add_backend_library(ggml-cuda
                              ${GGML_HEADERS_CUDA}
                              ${GGML_SOURCES_CUDA}
                             )
+
+    if (GGML_CUDA_RTC)
+        target_compile_definitions(ggml-cuda PRIVATE GGML_HIP_RTC GGML_CUDA_RTC)
+        target_link_libraries(ggml-cuda PRIVATE CUDA::nvrtc CUDA::cuda_driver)
+    endif()
 
     target_link_libraries(ggml-cuda PRIVATE ${CMAKE_DL_LIBS})
 

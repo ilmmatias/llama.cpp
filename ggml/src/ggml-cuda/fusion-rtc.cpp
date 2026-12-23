@@ -2,7 +2,12 @@
 #include "graph.cuh"
 #include "ggml-fusion.h"
 #include "ggml-backend-impl.h"
+#ifdef GGML_USE_HIP
 #include <hip/hiprtc.h>
+#else
+#include <cuda.h>
+#include <nvrtc.h>
+#endif
 
 #include <algorithm>
 #include <climits>
@@ -243,12 +248,64 @@ static const char * rtc_type(ggml_type type) {
         case GGML_TYPE_F32:
             return "float";
         case GGML_TYPE_F16:
+#ifdef GGML_USE_HIP
             return "_Float16";
+#else
+            return "rtc_f16";
+#endif
         case GGML_TYPE_BF16:
+#ifdef GGML_USE_HIP
             return "__bf16";
+#else
+            return "rtc_bf16";
+#endif
         default:
             GGML_ABORT("unsupported RTC type");
     }
+}
+
+static std::string rtc_preamble() {
+#ifdef GGML_USE_HIP
+    return "";
+#else
+    return
+        "struct alignas(2) rtc_f16 {\n"
+        "    unsigned short bits;\n"
+        "    __device__ __forceinline__ rtc_f16() = default;\n"
+        "    __device__ __forceinline__ rtc_f16(float f) {\n"
+        "        unsigned short h;\n"
+        "        asm(\"cvt.rn.f16.f32 %0, %1;\" : \"=h\"(h) : \"f\"(f));\n"
+        "        bits = h;\n"
+        "    }\n"
+        "    __device__ __forceinline__ operator float() const {\n"
+        "        float f;\n"
+        "        asm(\"cvt.f32.f16 %0, %1;\" : \"=f\"(f) : \"h\"(bits));\n"
+        "        return f;\n"
+        "    }\n"
+        "};\n"
+        "struct alignas(2) rtc_bf16 {\n"
+        "    unsigned short bits;\n"
+        "    __device__ __forceinline__ rtc_bf16() = default;\n"
+        "    __device__ __forceinline__ rtc_bf16(float f) {\n"
+        "        unsigned int u = __float_as_uint(f);\n"
+        "        if ((u & 0x7fffffffu) > 0x7f800000u) {\n"
+        "            bits = (unsigned short)((u >> 16) | 0x0040u);\n"
+        "        } else {\n"
+        "            u += 0x7fffu + ((u >> 16) & 1u);\n"
+        "            bits = (unsigned short)(u >> 16);\n"
+        "        }\n"
+        "    }\n"
+        "    __device__ __forceinline__ operator float() const {\n"
+        "        return __uint_as_float(((unsigned int)bits) << 16);\n"
+        "    }\n"
+        "};\n"
+        "template <typename T, int N>\n"
+        "struct alignas(alignof(T)) rtc_vec {\n"
+        "    T v[N];\n"
+        "    __device__ __forceinline__ T & operator[](int i) { return v[i]; }\n"
+        "    __device__ __forceinline__ const T & operator[](int i) const { return v[i]; }\n"
+        "};\n";
+#endif
 }
 
 static void rtc_instructions(std::string & source, const ggml_fusion_program & program, uint8_t domain) {
@@ -289,7 +346,7 @@ static void rtc_instructions(std::string & source, const ggml_fusion_program & p
             case GGML_OP_CLAMP: {
                 const std::string lower = "p" + std::to_string(instruction.param);
                 const std::string upper = "p" + std::to_string(instruction.param + 1);
-                const std::string cast = instruction.type == GGML_TYPE_F16 ? "(float)(_Float16)" : "";
+                const std::string cast = instruction.type == GGML_TYPE_F16 ? ("(float)(" + std::string(rtc_type(GGML_TYPE_F16)) + ")") : "";
                 expression = "fminf(fmaxf(" + a + ", " + cast + lower + "), " + cast + upper + ")";
                 break;
             }
@@ -463,8 +520,9 @@ static std::string rtc_emit_reduction(const ggml_fusion_program & program, const
     const uint32_t row_tile = rtc_rows_per_block(schedule);
     const std::string tile = std::to_string(row_tile);
     const std::string row_guard = row_tile > 1 ? "row < rows && " : "";
-    std::string source =
+    std::string source = rtc_preamble() +
         "__device__ float rtc_wave_sum(float value) {\n"
+#ifdef GGML_USE_HIP
         "    union { float f; unsigned int u; } bits;\n"
         "    unsigned int lane = threadIdx.x % " + wave + ";\n"
         "    for (unsigned int offset = " + wave + " / 2; offset; offset /= 2) {\n"
@@ -473,6 +531,11 @@ static std::string rtc_emit_reduction(const ggml_fusion_program & program, const
         "        bits.u = other;\n"
         "        if (lane + offset < " + wave + ") value += bits.f;\n"
         "    }\n"
+#else
+        "    for (unsigned int offset = " + wave + " / 2; offset; offset /= 2) {\n"
+        "        value += __shfl_down_sync(0xffffffffu, value, offset);\n"
+        "    }\n"
+#endif
         "    return value;\n"
         "}\n"
         "__device__ float rtc_block_sum(float value, float * shared) {\n"
@@ -493,8 +556,12 @@ static std::string rtc_emit_reduction(const ggml_fusion_program & program, const
     source += rtc_reduce_signature(program, kernel_name, two_stage ? 1 : 0);
     const uint32_t vector_width = rtc_normalizes(program) ? rtc_normalization_width(program, schedule) : 1;
     if (vector_width > 1) {
+#ifdef GGML_USE_HIP
         source += "    typedef float " + rtc_vector_type(GGML_TYPE_F32) + " __attribute__((ext_vector_type(" +
             std::to_string(vector_width) + "), aligned(4), may_alias));\n";
+#else
+        source += "    typedef rtc_vec<float, " + std::to_string(vector_width) + "> " + rtc_vector_type(GGML_TYPE_F32) + ";\n";
+#endif
     }
     if (!wave_only) {
         source += "    __shared__ float row_shared[8 * " + tile + "];\n"
@@ -533,10 +600,15 @@ static std::string rtc_emit_reduction(const ggml_fusion_program & program, const
 
     if (rtc_normalizes(program)) {
         if (wave_only) {
+#ifdef GGML_USE_HIP
             source += "    union { float f; unsigned int u; } inv;\n"
                       "    inv.f = threadIdx.x == 0 ? rsqrtf(sum / (float)columns + p" + std::to_string(reduction.param) + ") : 0.0f;\n"
                       "    inv.u = __builtin_amdgcn_ds_bpermute(0, inv.u);\n"
                       "    float inv_rms = inv.f;\n";
+#else
+            source += "    float inv = threadIdx.x == 0 ? rsqrtf(sum / (float)columns + p" + std::to_string(reduction.param) + ") : 0.0f;\n"
+                      "    float inv_rms = __shfl_sync(0xffffffffu, inv, 0);\n";
+#endif
         } else {
             source += "    if (threadIdx.x == 0) shared[0] = rsqrtf(sum / (float)columns + p" + std::to_string(reduction.param) + ");\n"
                       "    __syncthreads();\n"
@@ -709,7 +781,7 @@ static std::string rtc_pointwise_offset(const ggml_fusion_program & program, int
 }
 
 static std::string rtc_emit_pointwise(const ggml_fusion_program & program, const ggml_fusion_schedule & schedule) {
-    std::string source = "extern \"C\" __global__ void ggml_fused_elementwise(";
+    std::string source = rtc_preamble() + "extern \"C\" __global__ void ggml_fused_elementwise(";
 
     for (int k = 0; k < program.outputs; ++k) {
         source += (k ? ", " : "") + std::string("unsigned char * out") + std::to_string(k);
@@ -729,8 +801,12 @@ static std::string rtc_emit_pointwise(const ggml_fusion_program & program, const
     source += ") {\n";
     if (vectorized) {
         for (ggml_type type : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16}) {
+#ifdef GGML_USE_HIP
             source += "    typedef " + std::string(rtc_type(type)) + " " + rtc_vector_type(type) +
                 " __attribute__((ext_vector_type(" + width + "), aligned(" + std::to_string(ggml_type_size(type)) + "), may_alias));\n";
+#else
+            source += "    typedef rtc_vec<" + std::string(rtc_type(type)) + ", " + width + "> " + rtc_vector_type(type) + ";\n";
+#endif
         }
     }
     source += "    unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;\n"
@@ -929,14 +1005,51 @@ static bool rtc_make_key(ggml_fusion_program & program, const ggml_fusion_schedu
     return result && rtc_key_integer(key, narrow) && (!normalize || rtc_key_integer(key, width));
 }
 
+#ifdef GGML_USE_HIP
+using rtc_drv_module_t   = hipModule_t;
+using rtc_drv_function_t = hipFunction_t;
+using rtc_drv_result_t   = hipError_t;
+using rtc_prog_t         = hiprtcProgram;
+using rtc_result_t       = hiprtcResult;
+static constexpr rtc_drv_result_t RTC_DRV_SUCCESS = hipSuccess;
+static constexpr rtc_result_t     RTC_SUCCESS     = HIPRTC_SUCCESS;
+static const char * rtc_drv_error_string(rtc_drv_result_t err) { return hipGetErrorString(err); }
+static const char * rtc_compiler_error_string(rtc_result_t err) { return hiprtcGetErrorString(err); }
+static void rtc_drv_check(rtc_drv_result_t err) { CUDA_CHECK(err); }
+static constexpr const char * RTC_LOG_TAG = "HIPRTC fusion";
+#else
+using rtc_drv_module_t   = CUmodule;
+using rtc_drv_function_t = CUfunction;
+using rtc_drv_result_t   = CUresult;
+using rtc_prog_t         = nvrtcProgram;
+using rtc_result_t       = nvrtcResult;
+static constexpr rtc_drv_result_t RTC_DRV_SUCCESS = CUDA_SUCCESS;
+static constexpr rtc_result_t     RTC_SUCCESS     = NVRTC_SUCCESS;
+static const char * rtc_drv_error_string(rtc_drv_result_t err) {
+    const char * s = nullptr;
+    return (cuGetErrorString(err, &s) == CUDA_SUCCESS && s) ? s : "unknown CUDA driver error";
+}
+static const char * rtc_compiler_error_string(rtc_result_t err) { return nvrtcGetErrorString(err); }
+static void rtc_drv_check(rtc_drv_result_t err) {
+    if (err != CUDA_SUCCESS) {
+        GGML_ABORT("NVRTC fusion: CUDA driver error: %s", rtc_drv_error_string(err));
+    }
+}
+static constexpr const char * RTC_LOG_TAG = "NVRTC fusion";
+#endif
+
 struct rtc_module {
-    hipModule_t module = nullptr;
-    hipFunction_t function = nullptr;
-    hipFunction_t finalize = nullptr;
+    rtc_drv_module_t module = nullptr;
+    rtc_drv_function_t function = nullptr;
+    rtc_drv_function_t finalize = nullptr;
 
     ~rtc_module() {
         if (module) {
-            CUDA_CHECK(hipModuleUnload(module));
+#ifdef GGML_USE_HIP
+            rtc_drv_check(hipModuleUnload(module));
+#else
+            rtc_drv_check(cuModuleUnload(module));
+#endif
         }
     }
 };
@@ -974,13 +1087,17 @@ struct ggml_cuda_rtc_plan {
 static constexpr size_t RTC_PLAN_BYTES = 128 * 1024 * 1024;
 
 struct rtc_compiler_program {
-    hiprtcProgram program = nullptr;
+    rtc_prog_t program = nullptr;
 
     ~rtc_compiler_program() {
         if (program) {
+#ifdef GGML_USE_HIP
             const auto error = hiprtcDestroyProgram(&program);
-            if (error != HIPRTC_SUCCESS) {
-                GGML_LOG_WARN("HIPRTC fusion: destroy program: %s\n", hiprtcGetErrorString(error));
+#else
+            const auto error = nvrtcDestroyProgram(&program);
+#endif
+            if (error != RTC_SUCCESS) {
+                GGML_LOG_WARN("%s: destroy program: %s\n", RTC_LOG_TAG, rtc_compiler_error_string(error));
             }
         }
     }
@@ -1028,7 +1145,7 @@ struct ggml_cuda_rtc_fusion {
 
         for (float * scratch : partial) {
             if (scratch) {
-                CUDA_CHECK(hipFree(scratch));
+                CUDA_CHECK(cudaFree(scratch));
             }
         }
     }
@@ -1531,19 +1648,21 @@ static bool rtc_initialize(ggml_backend_cuda_context & ctx) {
     ggml_cuda_set_device(ctx.device);
     state.physical_device = ggml_cuda_info().devices[ctx.device].physical_device;
 
-    hipDeviceProp_t properties;
     int major = 0;
     int minor = 0;
     int runtime = 0;
     int driver = 0;
 
+#ifdef GGML_USE_HIP
+    hipDeviceProp_t properties;
     const auto device_error = hipGetDeviceProperties(&properties, state.physical_device);
     const auto compiler_error = hiprtcVersion(&major, &minor);
     const auto runtime_error = hipRuntimeGetVersion(&runtime);
     const auto driver_error = hipDriverGetVersion(&driver);
     if (device_error != hipSuccess || compiler_error != HIPRTC_SUCCESS ||
         runtime_error != hipSuccess || driver_error != hipSuccess) {
-        GGML_LOG_WARN("HIPRTC fusion: initialization failed: device %s, compiler %s, runtime %s, driver %s\n",
+        GGML_LOG_WARN("%s: initialization failed: device %s, compiler %s, runtime %s, driver %s\n",
+                      RTC_LOG_TAG,
                       hipGetErrorString(device_error), hiprtcGetErrorString(compiler_error),
                       hipGetErrorString(runtime_error), hipGetErrorString(driver_error));
         return false;
@@ -1564,8 +1683,40 @@ static bool rtc_initialize(ggml_backend_cuda_context & ctx) {
         return false;
     }
 
-    GGML_LOG_DEBUG("HIPRTC fusion: target=%s wave=%d hiprtc=%d.%d header=%d runtime=%d driver=%d\n",
-                   state.target.c_str(), properties.warpSize, major, minor, HIP_VERSION, runtime, driver);
+    GGML_LOG_DEBUG("%s: target=%s wave=%d hiprtc=%d.%d header=%d runtime=%d driver=%d\n",
+                   RTC_LOG_TAG, state.target.c_str(), properties.warpSize, major, minor, HIP_VERSION, runtime, driver);
+#else
+    cudaDeviceProp properties;
+    const auto device_error = cudaGetDeviceProperties(&properties, state.physical_device);
+    const auto compiler_error = nvrtcVersion(&major, &minor);
+    const auto runtime_error = cudaRuntimeGetVersion(&runtime);
+    const auto driver_error = cudaDriverGetVersion(&driver);
+    if (device_error != cudaSuccess || compiler_error != NVRTC_SUCCESS ||
+        runtime_error != cudaSuccess || driver_error != cudaSuccess) {
+        GGML_LOG_WARN("%s: initialization failed: device %s, compiler %s, runtime %s, driver %s\n",
+                      RTC_LOG_TAG,
+                      cudaGetErrorString(device_error), nvrtcGetErrorString(compiler_error),
+                      cudaGetErrorString(runtime_error), cudaGetErrorString(driver_error));
+        return false;
+    }
+
+    state.target = "compute_" + std::to_string(properties.major * 10 + properties.minor);
+    state.max_threads = properties.maxThreadsPerBlock;
+    state.max_shared = properties.sharedMemPerBlock;
+
+    auto & identity = state.identity;
+    if (!rtc_key_string(identity, "nvrtc") || !rtc_key_integer(identity, major) ||
+        !rtc_key_integer(identity, minor) || !rtc_key_integer(identity, CUDART_VERSION) ||
+        !rtc_key_integer(identity, runtime) || !rtc_key_integer(identity, driver) ||
+        !rtc_key_string(identity, state.target.c_str()) || !rtc_key_integer(identity, properties.warpSize) ||
+        !rtc_key_string(identity, "--gpu-architecture=") || !rtc_key_string(identity, state.target.c_str()) ||
+        !rtc_key_string(identity, "-std=c++17") || !rtc_key_string(identity, "--fmad=false")) {
+        return false;
+    }
+
+    GGML_LOG_DEBUG("%s: target=%s wave=%d nvrtc=%d.%d header=%d runtime=%d driver=%d\n",
+                   RTC_LOG_TAG, state.target.c_str(), properties.warpSize, major, minor, CUDART_VERSION, runtime, driver);
+#endif
     state.ready = true;
 
     return true;
@@ -1574,36 +1725,43 @@ static bool rtc_initialize(ggml_backend_cuda_context & ctx) {
 static std::vector<char> rtc_compile(const std::string & architecture, const std::string & source, int count, int64_t source_us) {
     const int64_t start = ggml_time_us();
     if (source.size() > 64 * 1024) {
-        GGML_LOG_WARN("HIPRTC fusion: source exceeds 64 KiB\n");
+        GGML_LOG_WARN("%s: source exceeds 64 KiB\n", RTC_LOG_TAG);
         return {};
     }
 
     const std::string target = "--gpu-architecture=" + architecture;
+#ifdef GGML_USE_HIP
     const char * options[] = {target.c_str(), "-std=c++17", "-O3", "-ffp-contract=off"};
+    constexpr int num_options = 4;
+#else
+    const char * options[] = {target.c_str(), "-std=c++17", "--fmad=false"};
+    constexpr int num_options = 3;
+#endif
     rtc_compiler_program compiler;
     std::vector<char> log;
-    auto check = [&](hiprtcResult error, const char * stage) {
-        if (error == HIPRTC_SUCCESS) {
+    auto check = [&](rtc_result_t error, const char * stage) {
+        if (error == RTC_SUCCESS) {
             return true;
         }
 
-        GGML_LOG_WARN("HIPRTC fusion: %s %s: %s\n%s\n", architecture.c_str(), stage,
-                      hiprtcGetErrorString(error), log.empty() ? "" : log.data());
+        GGML_LOG_WARN("%s: %s %s: %s\n%s\n", RTC_LOG_TAG, architecture.c_str(), stage,
+                      rtc_compiler_error_string(error), log.empty() ? "" : log.data());
         return false;
     };
 
+#ifdef GGML_USE_HIP
     if (!check(hiprtcCreateProgram(&compiler.program, source.c_str(), "fusion.cpp", 0, nullptr, nullptr), "create")) {
         return {};
     }
 
-    const auto result = hiprtcCompileProgram(compiler.program, 4, options);
+    const auto result = hiprtcCompileProgram(compiler.program, num_options, options);
     size_t size = 0;
     if (!check(hiprtcGetProgramLogSize(compiler.program, &size), "log size")) {
         return {};
     }
 
     if (size > 1024 * 1024) {
-        GGML_LOG_WARN("HIPRTC fusion: compiler log unavailable: exceeds 1 MiB\n");
+        GGML_LOG_WARN("%s: compiler log unavailable: exceeds 1 MiB\n", RTC_LOG_TAG);
     } else if (size) {
         log.resize(size);
         if (!check(hiprtcGetProgramLog(compiler.program, log.data()), "log")) {
@@ -1618,7 +1776,7 @@ static std::vector<char> rtc_compile(const std::string & architecture, const std
     }
 
     if (!size || size > 4 * 1024 * 1024) {
-        GGML_LOG_WARN("HIPRTC fusion: code object exceeds size limit or is empty\n");
+        GGML_LOG_WARN("%s: code object exceeds size limit or is empty\n", RTC_LOG_TAG);
         return {};
     }
 
@@ -1627,12 +1785,49 @@ static std::vector<char> rtc_compile(const std::string & architecture, const std
         !check(hiprtcDestroyProgram(&compiler.program), "destroy program")) {
         return {};
     }
+#else
+    if (!check(nvrtcCreateProgram(&compiler.program, source.c_str(), "fusion.cu", 0, nullptr, nullptr), "create")) {
+        return {};
+    }
 
-    // HIPRTC does not clear the destroyed handle.
+    const auto result = nvrtcCompileProgram(compiler.program, num_options, options);
+    size_t size = 0;
+    if (!check(nvrtcGetProgramLogSize(compiler.program, &size), "log size")) {
+        return {};
+    }
+
+    if (size > 1024 * 1024) {
+        GGML_LOG_WARN("%s: compiler log unavailable: exceeds 1 MiB\n", RTC_LOG_TAG);
+    } else if (size) {
+        log.resize(size);
+        if (!check(nvrtcGetProgramLog(compiler.program, log.data()), "log")) {
+            return {};
+        }
+
+        log.back() = '\0';
+    }
+
+    if (!check(result, "compile") || !check(nvrtcGetPTXSize(compiler.program, &size), "ptx size")) {
+        return {};
+    }
+
+    if (!size || size > 4 * 1024 * 1024) {
+        GGML_LOG_WARN("%s: code object exceeds size limit or is empty\n", RTC_LOG_TAG);
+        return {};
+    }
+
+    std::vector<char> code(size);
+    if (!check(nvrtcGetPTX(compiler.program, code.data()), "ptx") ||
+        !check(nvrtcDestroyProgram(&compiler.program), "destroy program")) {
+        return {};
+    }
+#endif
+
+    // RTC does not clear the destroyed handle.
     compiler.program = nullptr;
 
-    GGML_LOG_DEBUG("HIPRTC fusion: compiled %d ops for %s source_us=%lld compile_us=%lld code_bytes=%zu\n",
-                   count, architecture.c_str(), (long long) source_us,
+    GGML_LOG_DEBUG("%s: compiled %d ops for %s source_us=%lld compile_us=%lld code_bytes=%zu\n",
+                   RTC_LOG_TAG, count, architecture.c_str(), (long long) source_us,
                    (long long) (ggml_time_us() - start), code.size());
 
     return code;
@@ -1772,9 +1967,13 @@ static std::shared_ptr<rtc_module> rtc_load(const ggml_cuda_rtc_fusion & state, 
     const int64_t start = ggml_time_us();
 
     auto module = std::make_shared<rtc_module>();
+#ifdef GGML_USE_HIP
     auto error = hipModuleLoadData(&module->module, artifact.code.data());
+#else
+    auto error = cuModuleLoadData(&module->module, artifact.code.data());
+#endif
     const char * stage = "load";
-    if (error == hipSuccess) {
+    if (error == RTC_DRV_SUCCESS) {
         stage = "function";
         const char * name;
         if (program.reduction.value < 0) {
@@ -1787,14 +1986,21 @@ static std::shared_ptr<rtc_module> rtc_load(const ggml_cuda_rtc_fusion & state, 
             name = "ggml_fused_reduce_rows";
         }
 
+#ifdef GGML_USE_HIP
         error = hipModuleGetFunction(&module->function, module->module, name);
-        if (error == hipSuccess && schedule.stages == 2) {
+        if (error == RTC_DRV_SUCCESS && schedule.stages == 2) {
             error = hipModuleGetFunction(&module->finalize, module->module, "ggml_fused_reduce_finalize");
         }
+#else
+        error = cuModuleGetFunction(&module->function, module->module, name);
+        if (error == RTC_DRV_SUCCESS && schedule.stages == 2) {
+            error = cuModuleGetFunction(&module->finalize, module->module, "ggml_fused_reduce_finalize");
+        }
+#endif
     }
 
-    if (error != hipSuccess) {
-        GGML_LOG_WARN("HIPRTC fusion: %s %s: %s\n", state.target.c_str(), stage, hipGetErrorString(error));
+    if (error != RTC_DRV_SUCCESS) {
+        GGML_LOG_WARN("%s: %s %s: %s\n", RTC_LOG_TAG, state.target.c_str(), stage, rtc_drv_error_string(error));
         return nullptr;
     }
 
@@ -1810,29 +2016,37 @@ static std::shared_ptr<rtc_module> rtc_load(const ggml_cuda_rtc_fusion & state, 
         int threads = -1;
         int blocks = -1;
 
+#ifdef GGML_USE_HIP
         const auto reg_error = hipFuncGetAttribute(&registers, HIP_FUNC_ATTRIBUTE_NUM_REGS, function);
         const auto local_error = hipFuncGetAttribute(&local, HIP_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, function);
         const auto shared_error = hipFuncGetAttribute(&shared, HIP_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES, function);
         const auto thread_error = hipFuncGetAttribute(&threads, HIP_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK, function);
         const auto occupancy_error = hipModuleOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, function, block_threads, 0);
-        if (reg_error != hipSuccess || local_error != hipSuccess || shared_error != hipSuccess ||
-            thread_error != hipSuccess || occupancy_error != hipSuccess) {
-            GGML_LOG_WARN("HIPRTC fusion: resource query unavailable; using static limits\n");
+#else
+        const auto reg_error = cuFuncGetAttribute(&registers, CU_FUNC_ATTRIBUTE_NUM_REGS, function);
+        const auto local_error = cuFuncGetAttribute(&local, CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, function);
+        const auto shared_error = cuFuncGetAttribute(&shared, CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES, function);
+        const auto thread_error = cuFuncGetAttribute(&threads, CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK, function);
+        const auto occupancy_error = cuOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, function, block_threads, 0);
+#endif
+        if (reg_error != RTC_DRV_SUCCESS || local_error != RTC_DRV_SUCCESS || shared_error != RTC_DRV_SUCCESS ||
+            thread_error != RTC_DRV_SUCCESS || occupancy_error != RTC_DRV_SUCCESS) {
+            GGML_LOG_WARN("%s: resource query unavailable; using static limits\n", RTC_LOG_TAG);
         }
 
         if (block_threads > uint32_t(state.max_threads) ||
-            (thread_error == hipSuccess && threads < int(block_threads)) ||
-            (shared_error == hipSuccess && (shared < 0 || size_t(shared) > state.max_shared)) ||
-            (occupancy_error == hipSuccess && blocks <= 0)) {
-            GGML_LOG_WARN("HIPRTC fusion: unsafe kernel resources\n");
+            (thread_error == RTC_DRV_SUCCESS && threads < int(block_threads)) ||
+            (shared_error == RTC_DRV_SUCCESS && (shared < 0 || size_t(shared) > state.max_shared)) ||
+            (occupancy_error == RTC_DRV_SUCCESS && blocks <= 0)) {
+            GGML_LOG_WARN("%s: unsafe kernel resources\n", RTC_LOG_TAG);
             return nullptr;
         }
 
-        GGML_LOG_DEBUG("HIPRTC fusion: loaded %s load_us=%lld registers=%d local=%d shared=%d max_threads=%d blocks=%d\n",
-                       state.target.c_str(), (long long) (ggml_time_us() - start), registers, local, shared, threads, blocks);
+        GGML_LOG_DEBUG("%s: loaded %s load_us=%lld registers=%d local=%d shared=%d max_threads=%d blocks=%d\n",
+                       RTC_LOG_TAG, state.target.c_str(), (long long) (ggml_time_us() - start), registers, local, shared, threads, blocks);
 
-        if (!rtc_force() && ((local_error == hipSuccess && local > 0) ||
-            (program.reduction.value < 0 && occupancy_error == hipSuccess && blocks < 2))) {
+        if (!rtc_force() && ((local_error == RTC_DRV_SUCCESS && local > 0) ||
+            (program.reduction.value < 0 && occupancy_error == RTC_DRV_SUCCESS && blocks < 2))) {
             return nullptr;
         }
     }
@@ -2060,9 +2274,13 @@ static int rtc_launch(ggml_backend_cuda_context & ctx, const ggml_fusion_program
                 blocks = unsigned(std::min((rows - 1) / rtc_rows_per_block(schedule) + 1, 65535ULL));
             }
 
-            const hipFunction_t function = stage == 2 ? module.finalize : module.function;
+            const rtc_drv_function_t function = stage == 2 ? module.finalize : module.function;
             const uint32_t row_tile = stage ? 1 : rtc_rows_per_block(schedule);
-            CUDA_CHECK(hipModuleLaunchKernel(function, blocks, grid_rows, 1, schedule.threads, row_tile, 1, 0, ctx.stream(), args, nullptr));
+#ifdef GGML_USE_HIP
+            rtc_drv_check(hipModuleLaunchKernel(function, blocks, grid_rows, 1, schedule.threads, row_tile, 1, 0, ctx.stream(), args, nullptr));
+#else
+            rtc_drv_check(cuLaunchKernel(function, blocks, grid_rows, 1, schedule.threads, row_tile, 1, 0, (CUstream) ctx.stream(), args, nullptr));
+#endif
         }
 
         return program.count - 1;
@@ -2085,7 +2303,11 @@ static int rtc_launch(ggml_backend_cuda_context & ctx, const ggml_fusion_program
 
     const uint64_t elements_per_block = uint64_t(schedule.threads) * std::max(schedule.tile, 1U);
     const unsigned int blocks = unsigned(std::min((binding.n - 1) / elements_per_block + 1, 65535ULL));
-    CUDA_CHECK(hipModuleLaunchKernel(module.function, blocks, 1, 1, schedule.threads, 1, 1, 0, ctx.stream(), args, nullptr));
+#ifdef GGML_USE_HIP
+    rtc_drv_check(hipModuleLaunchKernel(module.function, blocks, 1, 1, schedule.threads, 1, 1, 0, ctx.stream(), args, nullptr));
+#else
+    rtc_drv_check(cuLaunchKernel(module.function, blocks, 1, 1, schedule.threads, 1, 1, 0, (CUstream) ctx.stream(), args, nullptr));
+#endif
 
     return program.count - 1;
 }
@@ -2231,9 +2453,9 @@ int ggml_cuda_rtc_fusion_try(ggml_backend_cuda_context & ctx, const ggml_cgraph 
     if (schedule.stages == 2 && !state.scratch_attempted[stream]) {
         ggml_cuda_rtc_setup_guard setup;
         state.scratch_attempted[stream] = true;
-        const auto error = hipMalloc(&state.partial[stream], size_t(schedule.scratch));
-        if (error != hipSuccess) {
-            GGML_LOG_WARN("HIPRTC fusion: reduction scratch: %s\n", hipGetErrorString(error));
+        const auto error = cudaMalloc(&state.partial[stream], size_t(schedule.scratch));
+        if (error != cudaSuccess) {
+            GGML_LOG_WARN("%s: reduction scratch: %s\n", RTC_LOG_TAG, cudaGetErrorString(error));
         }
     }
 
