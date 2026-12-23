@@ -33,7 +33,7 @@ static inline void rope_launch_dims(int nr, int ne00, dim3 & block_dims, dim3 & 
     const int n_blocks_x = (ne00 + 2 * x_threads - 1) / (2 * x_threads);
     const int n_blocks_y = (nr + y_threads - 1) / y_threads;
     block_dims = dim3(x_threads, y_threads, 1);
-    block_nums = dim3(n_blocks_x, n_blocks_y, 1);
+    block_nums = dim3(n_blocks_y, n_blocks_x, 1);
 }
 
 template <bool forward, bool has_ff, typename T, typename D>
@@ -61,8 +61,8 @@ static __global__ void rope_norm(const T *            x,
                                  const int64_t *      row_indices,
                                  const int            set_rows_stride,
                                  const bool           inplace) {
-    const int i0 = 2*(blockDim.x*blockIdx.x + threadIdx.x);
-    const int row_dst = blockDim.y*blockIdx.y + threadIdx.y;
+    const int i0 = 2*(blockDim.x*blockIdx.y + threadIdx.x);
+    const int row_dst = blockDim.y*blockIdx.x + threadIdx.y;
 
     if (i0 >= ne00 || row_dst >= nr) {
         return;
@@ -144,8 +144,8 @@ static __global__ void rope_neox(const T *            x,
                                  const int            set_rows_stride,
                                  const bool           inplace) {
     ggml_cuda_pdl_lc();
-    const int i0 = 2*(blockDim.x*blockIdx.x + threadIdx.x);
-    const int row_dst = blockDim.y*blockIdx.y + threadIdx.y;
+    const int i0 = 2*(blockDim.x*blockIdx.y + threadIdx.x);
+    const int row_dst = blockDim.y*blockIdx.x + threadIdx.y;
 
     if (i0 >= ne00 || row_dst >= nr) {
         return;
@@ -240,8 +240,8 @@ static __global__ void rope_multi(const T *            x,
                                   const int64_t *      row_indices,
                                   const int            set_rows_stride,
                                   const bool           inplace) {
-    const int i0 = 2 * (blockDim.x * blockIdx.x + threadIdx.x);
-    const int row_dst = blockDim.y * blockIdx.y + threadIdx.y;
+    const int i0 = 2 * (blockDim.x * blockIdx.y + threadIdx.x);
+    const int row_dst = blockDim.y * blockIdx.x + threadIdx.y;
 
     if (i0 >= ne00 || row_dst >= nr) {
         return;
