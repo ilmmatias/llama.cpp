@@ -25,7 +25,7 @@ static __device__ __forceinline__ T hip_update_dpp(T x) {
 }
 #endif // GGML_USE_HIP
 
-template<int width = WARP_SIZE, typename T>
+template<int width = ggml_cuda_get_physical_warp_size(), typename T>
 static __device__ __forceinline__ T ggml_cuda_shfl_xor_sync(T x, int offset) {
 // clang (v20) will not unroll loops with just the plain `offset` in switch
 #if defined(GGML_USE_HIP)

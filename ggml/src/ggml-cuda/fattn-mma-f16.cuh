@@ -1539,7 +1539,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
         for (int col = 0; col < cols_per_thread; ++col) {
 #pragma unroll
             for (int offset = offset_first; offset >= offset_last; offset >>= 1) {
-                KQ_rowsum[col] += ggml_cuda_shfl_xor_sync(KQ_rowsum[col], offset);
+                KQ_rowsum[col] += ggml_cuda_shfl_xor_sync<warp_size>(KQ_rowsum[col], offset);
             }
         }
     }
@@ -1739,7 +1739,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
 #pragma unroll
             for (int offset = np*cols_per_warp/2; offset >= cols_per_warp; offset >>= 1) {
                 if (offset < warp_size) {
-                    KQ_crs += ggml_cuda_shfl_xor_sync(KQ_crs, offset);
+                    KQ_crs += ggml_cuda_shfl_xor_sync<warp_size>(KQ_crs, offset);
                 }
             }
         }

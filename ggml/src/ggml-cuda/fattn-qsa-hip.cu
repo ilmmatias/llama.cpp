@@ -49,7 +49,7 @@ static __device__ __forceinline__ float qsa_shfl_xor_32(float val) {
 #if defined(GGML_USE_HIP) && defined(RDNA)
     return __int_as_float(int(qsa_shfl_xor_u32<mask>(uint32_t(__float_as_int(val)))));
 #else
-    return ggml_cuda_shfl_xor_sync(val, mask);
+    return ggml_cuda_shfl_xor_sync<32>(val, mask);
 #endif
 }
 

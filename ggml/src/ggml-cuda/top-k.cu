@@ -201,8 +201,8 @@ static __global__ void qsa_refine_cuda(
         uint32_t bidx = local_min_idx;
 #pragma unroll
         for (int off = warp_size / 2; off >= 1; off >>= 1) {
-            const uint32_t oval = ggml_cuda_shfl_xor_sync(bval, off);
-            const uint32_t oidx = ggml_cuda_shfl_xor_sync(bidx, off);
+            const uint32_t oval = ggml_cuda_shfl_xor_sync<warp_size>(bval, off);
+            const uint32_t oidx = ggml_cuda_shfl_xor_sync<warp_size>(bidx, off);
             if (oidx != UINT32_MAX && (bidx == UINT32_MAX || oval < bval || (oval == bval && oidx < bidx))) {
                 bval = oval;
                 bidx = oidx;
@@ -219,8 +219,8 @@ static __global__ void qsa_refine_cuda(
             uint32_t gidx = lane < nwarps ? warp_min_idx[lane] : UINT32_MAX;
 #pragma unroll
             for (int off = nwarps / 2; off >= 1; off >>= 1) {
-                const uint32_t oval = ggml_cuda_shfl_xor_sync(gval, off);
-                const uint32_t oidx = ggml_cuda_shfl_xor_sync(gidx, off);
+                const uint32_t oval = ggml_cuda_shfl_xor_sync<warp_size>(gval, off);
+                const uint32_t oidx = ggml_cuda_shfl_xor_sync<warp_size>(gidx, off);
                 if (oidx != UINT32_MAX && (gidx == UINT32_MAX || oval < gval || (oval == gval && oidx < gidx))) {
                     gval = oval;
                     gidx = oidx;
