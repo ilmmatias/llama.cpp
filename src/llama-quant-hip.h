@@ -9,6 +9,7 @@
 // Returns true if the entire [first_row, first_row + nrows) slice was quantized on GPU and written to dst.
 // Returns false to fall back to the CPU implementation (e.g. non-ZNQ type, no HIP GPU, LLAMA_QUANTIZE_NO_GPU=1,
 // or degenerate cov_factors).
+#ifdef LLAMA_QUANT_USE_HIP
 bool llama_quantize_znq_hip(
         ggml_type     new_type,
         const float * f32_data,
@@ -22,3 +23,10 @@ bool llama_quantize_znq_hip(
         int32_t       cov_rank,
         int           nthread,
         size_t      * out_size);
+#else
+static inline bool llama_quantize_znq_hip(
+        ggml_type, const float *, void *, int64_t, int64_t, int64_t, int64_t,
+        const float *, const float *, int32_t, int, size_t *) {
+    return false;
+}
+#endif
