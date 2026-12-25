@@ -61,7 +61,7 @@ static inline bool ggml_cuda_fattn_dense_mask(const ggml_tensor * dst, const ggm
 
 #ifdef GGML_USE_HIP
     auto is_native_hip_kv = [](ggml_type t) {
-        return t == GGML_TYPE_F16 || t == GGML_TYPE_Q8_0 || t == GGML_TYPE_ZNQ7_S;
+        return t == GGML_TYPE_F16 || t == GGML_TYPE_Q8_0 || t == GGML_TYPE_ZNQ7_L;
     };
     if (is_native_hip_kv(K->type) && is_native_hip_kv(dst->src[2]->type) &&
             (K->type != GGML_TYPE_F16 || dst->src[2]->type != GGML_TYPE_F16) &&
@@ -745,8 +745,8 @@ static __host__ __device__ auto ggml_cuda_fattn_kv_dtype() {
         return block_q4_0{};
     } else if constexpr (type == GGML_TYPE_Q8_0) {
         return block_q8_0{};
-    } else if constexpr (type == GGML_TYPE_ZNQ7_S) {
-        return block_znq7_s{};
+    } else if constexpr (type == GGML_TYPE_ZNQ7_L) {
+        return block_znq7_l{};
     } else {
         static_assert(type == -1, "bad type");
     }

@@ -492,7 +492,7 @@ llama_kv_cache::llama_kv_cache(
         }
         if (attn_rot_v) {
             n_rot_v = 64;
-            if (type_v == GGML_TYPE_ZNQ7_S) {
+            if (type_v == GGML_TYPE_ZNQ7_L) {
                 while (n_embd_head_v_all % (2*n_rot_v) == 0) {
                     n_rot_v *= 2;
                 }

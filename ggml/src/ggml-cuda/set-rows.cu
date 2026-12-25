@@ -185,7 +185,7 @@ static __global__ void k_set_rows_q8_0_wave32(
 }
 
 template <int WARPS, bool USE_LDS_TABLES, typename idx_t>
-static __global__ void k_set_rows_znq7_s_wave32(
+static __global__ void k_set_rows_znq7_l_wave32(
         const float * __restrict__ src0,
         const idx_t * __restrict__ src1,
         char * __restrict__ dst,
@@ -204,24 +204,20 @@ static __global__ void k_set_rows_znq7_s_wave32(
         const uint3 ne02,
         const uint3 ne11_fd,
         const uint3 ne12_fd) {
-    __shared__ uint32_t smem[WARPS][28];
-    const uint2 * nv_tbl = znq7_s_nearest_val;
-    const uint2 * nc_tbl = znq7_s_nearest_code;
+    __shared__ uint32_t smem[WARPS][31];
+    const uint4 * nv_tbl = znq7_l_nearest_val;
+    const uint4 * nc_tbl = znq7_l_nearest_code;
 
     const int warp = WARPS == 1 ? 0 : (threadIdx.x >> 5);
     const int lane = threadIdx.x & 31;
 
     if constexpr (USE_LDS_TABLES) {
-        __shared__ uint2 val_lds[512];
-        __shared__ uint2 code_lds[512];
+        __shared__ uint4 val_lds[512];
+        __shared__ uint4 code_lds[512];
         const int tid = WARPS == 1 ? lane : (warp * 32 + lane);
-        const uint4 * src_val4  = reinterpret_cast<const uint4 *>(znq7_s_nearest_val);
-        const uint4 * src_code4 = reinterpret_cast<const uint4 *>(znq7_s_nearest_code);
-        uint4 * dst_val4  = reinterpret_cast<uint4 *>(val_lds);
-        uint4 * dst_code4 = reinterpret_cast<uint4 *>(code_lds);
-        for (int idx = tid; idx < 256; idx += WARPS * 32) {
-            dst_val4[idx]  = src_val4[idx];
-            dst_code4[idx] = src_code4[idx];
+        for (int idx = tid; idx < 512; idx += WARPS * 32) {
+            val_lds[idx]  = znq7_l_nearest_val[idx];
+            code_lds[idx] = znq7_l_nearest_code[idx];
         }
         __syncthreads();
         nv_tbl = val_lds;
@@ -263,18 +259,19 @@ static __global__ void k_set_rows_znq7_s_wave32(
 
     uint8_t  sc        = 0;
     int      best_book = 0;
-    uint32_t packed24  = 0;
-    znq7_s_quantize_block_wave32_cuda(v, amax, nv_tbl, nc_tbl, sc, best_book, packed24);
+    uint32_t packed28  = 0;
+    znq7_l_quantize_block_wave32_cuda(v, amax, nv_tbl, nc_tbl, sc, best_book, packed28);
 
     const int grp = lane >> 3;
     const int sub = lane & 7;
-    znq7_s_pack_block_smem_8lanes(sub, sc, best_book, packed24, &smem[warp][grp * 7]);
+    uint8_t * smem_u8 = reinterpret_cast<uint8_t *>(smem[warp]);
+    znq7_l_pack_block_smem_8lanes(sub, sc, best_book, packed28, smem_u8 + grp * sizeof(block_znq7_l));
 
     __syncwarp();
 
     uint32_t * dst_u32 = reinterpret_cast<uint32_t *>(
-        dst + dst_row * s1 + i02 * s2 + i03 * s3 + size_t(i_chunk) * 112);
-    if (lane < 28) {
+        dst + dst_row * s1 + i02 * s2 + i03 * s3 + size_t(i_chunk) * (4 * sizeof(block_znq7_l)));
+    if (lane < 31) {
         dst_u32[lane] = smem[warp][lane];
     }
 }
@@ -336,7 +333,7 @@ static void set_rows_cuda_quant(
             }
         }
 
-        if constexpr (std::is_same_v<src_t, float> && std::is_same_v<block_type, block_znq7_s>) {
+        if constexpr (std::is_same_v<src_t, float> && std::is_same_v<block_type, block_znq7_l>) {
             const int warp_size = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
             const bool aligned_src = ((reinterpret_cast<uintptr_t>(src0_d) & 15) == 0) &&
                 ((nb01 & 15) == 0) && ((nb02 & 15) == 0) && ((nb03 & 15) == 0);
@@ -347,12 +344,12 @@ static void set_rows_cuda_quant(
                 const int64_t n_chunks = chunks_per_row * ne01 * ne02 * ne03;
                 const uint3 ne00_chunks_fd = init_fastdiv_values((uint32_t) chunks_per_row);
                 if (n_chunks <= 8) {
-                    k_set_rows_znq7_s_wave32<1, false, idx_t><<<dim3(n_chunks), dim3(32), 0, stream>>>(
+                    k_set_rows_znq7_l_wave32<1, false, idx_t><<<dim3(n_chunks), dim3(32), 0, stream>>>(
                         src0_d, src1_d, reinterpret_cast<char *>(dst_d), n_chunks,
                         s01, s02, s03, s10, s11, s12, s1, s2, s3,
                         ne00_chunks_fd, ne01_fd, ne02_fd, ne11_fd, ne12_fd);
                 } else {
-                    k_set_rows_znq7_s_wave32<4, true, idx_t><<<dim3((n_chunks + 3) / 4), dim3(128), 0, stream>>>(
+                    k_set_rows_znq7_l_wave32<4, true, idx_t><<<dim3((n_chunks + 3) / 4), dim3(128), 0, stream>>>(
                         src0_d, src1_d, reinterpret_cast<char *>(dst_d), n_chunks,
                         s01, s02, s03, s10, s11, s12, s1, s2, s3,
                         ne00_chunks_fd, ne01_fd, ne02_fd, ne11_fd, ne12_fd);
@@ -595,9 +592,9 @@ static void set_rows_cuda(ggml_backend_cuda_context & ctx, const ggml_tensor * s
             nb1, nb2, nb3,
             stream
         );
-    } else if (dst->type == GGML_TYPE_ZNQ7_S) {
-        set_rows_cuda_quant<src_t, idx_t, block_znq7_s, QK_ZNQ, quantize_f32_znq7_s_block>(
-            src0_d, src1_d, (block_znq7_s*)dst->data,
+    } else if (dst->type == GGML_TYPE_ZNQ7_L) {
+        set_rows_cuda_quant<src_t, idx_t, block_znq7_l, QK_ZNQ, quantize_f32_znq7_l_block>(
+            src0_d, src1_d, (block_znq7_l*)dst->data,
             ne00, ne01, ne02, ne03,
             ne10, ne11, ne12, ne13,
             nb01, nb02, nb03,

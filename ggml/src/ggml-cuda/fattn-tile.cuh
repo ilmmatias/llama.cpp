@@ -626,7 +626,7 @@ static __device__ __forceinline__ void flash_attn_tile_load_native(
         flash_attn_tile_load_tile<warp_size, nwarps, I, J, J_padding, oob_check, use_sparse>(
             (const half2 *) (KV + column*sizeof(half)), tile_KV, stride_KV/sizeof(half2), i_sup, indices, cache);
     } else {
-        static_assert(type == GGML_TYPE_BF16 || type == GGML_TYPE_Q4_0 || type == GGML_TYPE_Q8_0 || type == GGML_TYPE_ZNQ7_S, "unsupported cache type");
+        static_assert(type == GGML_TYPE_BF16 || type == GGML_TYPE_Q4_0 || type == GGML_TYPE_Q8_0 || type == GGML_TYPE_ZNQ7_L, "unsupported cache type");
         static_assert(J % 4 == 0, "bad J");
         constexpr int groups_per_row = J/4;
         const int tid = threadIdx.y*warp_size + threadIdx.x;
@@ -686,23 +686,13 @@ static __device__ __forceinline__ void flash_attn_tile_load_native(
                             v[k] = d*q8[k];
                         }
                     }
-                } else if constexpr (type == GGML_TYPE_ZNQ7_S) {
+                } else if constexpr (type == GGML_TYPE_ZNQ7_L) {
                     const int col = column + j;
                     const int blk = col / QK_ZNQ;
                     const int sub = (col % QK_ZNQ) >> 2;
-                    const uint8_t * bp = reinterpret_cast<const uint8_t *>(data) + size_t(blk) * sizeof(block_znq7_s);
-                    uint32_t hdr;
-                    ggml_cuda_memcpy_1<4, 4>(&hdr, bp);
-                    const float d = znq_scale_cuda(hdr & 0xffu);
-                    const int book = (hdr >> (8 + 3 * sub)) & 7;
-                    const uint32_t * qs_u32 = reinterpret_cast<const uint32_t *>(bp + 4);
-                    const int word_idx = (3 * sub) >> 2;
-                    const int shift    = ((3 * sub) & 3) * 8;
-                    uint32_t codes = qs_u32[word_idx] >> shift;
-                    if (shift > 8) {
-                        codes |= qs_u32[word_idx + 1] << (32 - shift);
-                    }
-                    const int q = znq6_pack4_codes_cuda<4, 3>(codes, book, nullptr);
+                    const uint8_t * bp = reinterpret_cast<const uint8_t *>(data) + size_t(blk) * sizeof(block_znq7_l);
+                    const float d = znq_scale_cuda(bp[0]);
+                    const int q = znq_pack4_cuda<7, false, 8, 4>(bp, 4 * sub, nullptr);
                     const int8_t * q8 = (const int8_t *) &q;
                     if constexpr (std::is_same_v<T, half2>) {
                         const half2 dh2 = __half2half2(__float2half_rn(d));
@@ -1454,7 +1444,7 @@ static __global__ void flash_attn_tile(
 
 static bool ggml_cuda_flash_attn_ext_tile_supported_type(ggml_type type) {
 #ifdef GGML_USE_HIP
-    return type == GGML_TYPE_F16 || type == GGML_TYPE_BF16 || type == GGML_TYPE_Q8_0 || type == GGML_TYPE_ZNQ7_S;
+    return type == GGML_TYPE_F16 || type == GGML_TYPE_BF16 || type == GGML_TYPE_Q8_0 || type == GGML_TYPE_ZNQ7_L;
 #else
     return type == GGML_TYPE_F16;
 #endif
@@ -1504,8 +1494,8 @@ static constexpr bool ggml_cuda_fa_tile_pair_compiled() {
 #ifndef GGML_CUDA_FA_F16_Q8_0
 #define GGML_CUDA_FA_F16_Q8_0 1
 #endif
-#ifndef GGML_CUDA_FA_F16_ZNQ7_S
-#define GGML_CUDA_FA_F16_ZNQ7_S 1
+#ifndef GGML_CUDA_FA_F16_ZNQ7_L
+#define GGML_CUDA_FA_F16_ZNQ7_L 1
 #endif
 #ifndef GGML_CUDA_FA_BF16_F16
 #define GGML_CUDA_FA_BF16_F16 1
@@ -1516,8 +1506,8 @@ static constexpr bool ggml_cuda_fa_tile_pair_compiled() {
 #ifndef GGML_CUDA_FA_BF16_Q8_0
 #define GGML_CUDA_FA_BF16_Q8_0 1
 #endif
-#ifndef GGML_CUDA_FA_BF16_ZNQ7_S
-#define GGML_CUDA_FA_BF16_ZNQ7_S 1
+#ifndef GGML_CUDA_FA_BF16_ZNQ7_L
+#define GGML_CUDA_FA_BF16_ZNQ7_L 1
 #endif
 #ifndef GGML_CUDA_FA_Q8_0_F16
 #define GGML_CUDA_FA_Q8_0_F16 1
@@ -1528,37 +1518,37 @@ static constexpr bool ggml_cuda_fa_tile_pair_compiled() {
 #ifndef GGML_CUDA_FA_Q8_0_Q8_0
 #define GGML_CUDA_FA_Q8_0_Q8_0 1
 #endif
-#ifndef GGML_CUDA_FA_Q8_0_ZNQ7_S
-#define GGML_CUDA_FA_Q8_0_ZNQ7_S 1
+#ifndef GGML_CUDA_FA_Q8_0_ZNQ7_L
+#define GGML_CUDA_FA_Q8_0_ZNQ7_L 1
 #endif
-#ifndef GGML_CUDA_FA_ZNQ7_S_F16
-#define GGML_CUDA_FA_ZNQ7_S_F16 1
+#ifndef GGML_CUDA_FA_ZNQ7_L_F16
+#define GGML_CUDA_FA_ZNQ7_L_F16 1
 #endif
-#ifndef GGML_CUDA_FA_ZNQ7_S_BF16
-#define GGML_CUDA_FA_ZNQ7_S_BF16 1
+#ifndef GGML_CUDA_FA_ZNQ7_L_BF16
+#define GGML_CUDA_FA_ZNQ7_L_BF16 1
 #endif
-#ifndef GGML_CUDA_FA_ZNQ7_S_Q8_0
-#define GGML_CUDA_FA_ZNQ7_S_Q8_0 1
+#ifndef GGML_CUDA_FA_ZNQ7_L_Q8_0
+#define GGML_CUDA_FA_ZNQ7_L_Q8_0 1
 #endif
-#ifndef GGML_CUDA_FA_ZNQ7_S_ZNQ7_S
-#define GGML_CUDA_FA_ZNQ7_S_ZNQ7_S 1
+#ifndef GGML_CUDA_FA_ZNQ7_L_ZNQ7_L
+#define GGML_CUDA_FA_ZNQ7_L_ZNQ7_L 1
 #endif
     GGML_CUDA_FA_PAIR_CHECK(F16,    F16,    GGML_CUDA_FA_F16_F16)
     GGML_CUDA_FA_PAIR_CHECK(F16,    BF16,   GGML_CUDA_FA_F16_BF16)
     GGML_CUDA_FA_PAIR_CHECK(F16,    Q8_0,   GGML_CUDA_FA_F16_Q8_0)
-    GGML_CUDA_FA_PAIR_CHECK(F16,    ZNQ7_S, GGML_CUDA_FA_F16_ZNQ7_S)
+    GGML_CUDA_FA_PAIR_CHECK(F16,    ZNQ7_L, GGML_CUDA_FA_F16_ZNQ7_L)
     GGML_CUDA_FA_PAIR_CHECK(BF16,   F16,    GGML_CUDA_FA_BF16_F16)
     GGML_CUDA_FA_PAIR_CHECK(BF16,   BF16,   GGML_CUDA_FA_BF16_BF16)
     GGML_CUDA_FA_PAIR_CHECK(BF16,   Q8_0,   GGML_CUDA_FA_BF16_Q8_0)
-    GGML_CUDA_FA_PAIR_CHECK(BF16,   ZNQ7_S, GGML_CUDA_FA_BF16_ZNQ7_S)
+    GGML_CUDA_FA_PAIR_CHECK(BF16,   ZNQ7_L, GGML_CUDA_FA_BF16_ZNQ7_L)
     GGML_CUDA_FA_PAIR_CHECK(Q8_0,   F16,    GGML_CUDA_FA_Q8_0_F16)
     GGML_CUDA_FA_PAIR_CHECK(Q8_0,   BF16,   GGML_CUDA_FA_Q8_0_BF16)
     GGML_CUDA_FA_PAIR_CHECK(Q8_0,   Q8_0,   GGML_CUDA_FA_Q8_0_Q8_0)
-    GGML_CUDA_FA_PAIR_CHECK(Q8_0,   ZNQ7_S, GGML_CUDA_FA_Q8_0_ZNQ7_S)
-    GGML_CUDA_FA_PAIR_CHECK(ZNQ7_S, F16,    GGML_CUDA_FA_ZNQ7_S_F16)
-    GGML_CUDA_FA_PAIR_CHECK(ZNQ7_S, BF16,   GGML_CUDA_FA_ZNQ7_S_BF16)
-    GGML_CUDA_FA_PAIR_CHECK(ZNQ7_S, Q8_0,   GGML_CUDA_FA_ZNQ7_S_Q8_0)
-    GGML_CUDA_FA_PAIR_CHECK(ZNQ7_S, ZNQ7_S, GGML_CUDA_FA_ZNQ7_S_ZNQ7_S)
+    GGML_CUDA_FA_PAIR_CHECK(Q8_0,   ZNQ7_L, GGML_CUDA_FA_Q8_0_ZNQ7_L)
+    GGML_CUDA_FA_PAIR_CHECK(ZNQ7_L, F16,    GGML_CUDA_FA_ZNQ7_L_F16)
+    GGML_CUDA_FA_PAIR_CHECK(ZNQ7_L, BF16,   GGML_CUDA_FA_ZNQ7_L_BF16)
+    GGML_CUDA_FA_PAIR_CHECK(ZNQ7_L, Q8_0,   GGML_CUDA_FA_ZNQ7_L_Q8_0)
+    GGML_CUDA_FA_PAIR_CHECK(ZNQ7_L, ZNQ7_L, GGML_CUDA_FA_ZNQ7_L_ZNQ7_L)
 #undef GGML_CUDA_FA_PAIR_CHECK
     return false;
 }
@@ -1583,10 +1573,10 @@ static fattn_kernel_t flash_attn_tile_sparse_kernel(const ggml_type type_V) {
                 return flash_attn_tile<DKQ, DV, ncols1, ncols2, use_logit_softcap, false, type_K, GGML_TYPE_Q8_0, false, true, false>;
             }
             break;
-        case GGML_TYPE_ZNQ7_S:
-            // Same-type ZNQ7_S-ZNQ7_S is compiled in its own fattn-tile-instance-znq7_s-znq7_s-* TU.
-            if constexpr (DV % QK_ZNQ == 0 && type_K != GGML_TYPE_ZNQ7_S && ggml_cuda_fa_tile_pair_compiled<type_K, GGML_TYPE_ZNQ7_S>()) {
-                return flash_attn_tile<DKQ, DV, ncols1, ncols2, use_logit_softcap, false, type_K, GGML_TYPE_ZNQ7_S, false, true, false>;
+        case GGML_TYPE_ZNQ7_L:
+            // Same-type ZNQ7_L-ZNQ7_L is compiled in its own fattn-tile-instance-znq7_l-znq7_l-* TU.
+            if constexpr (DV % QK_ZNQ == 0 && type_K != GGML_TYPE_ZNQ7_L && ggml_cuda_fa_tile_pair_compiled<type_K, GGML_TYPE_ZNQ7_L>()) {
+                return flash_attn_tile<DKQ, DV, ncols1, ncols2, use_logit_softcap, false, type_K, GGML_TYPE_ZNQ7_L, false, true, false>;
             }
             break;
 #endif
@@ -1606,7 +1596,7 @@ static void launch_fattn_tile_case(
         (type_K == GGML_TYPE_F16 && type_V == GGML_TYPE_F16)
 #ifdef GGML_USE_HIP
         || (type_K == GGML_TYPE_Q8_0   && type_V == GGML_TYPE_Q8_0   && DKQ % QK8_0  == 0 && DV % QK8_0  == 0)
-        || (type_K == GGML_TYPE_ZNQ7_S && type_V == GGML_TYPE_ZNQ7_S && DKQ % QK_ZNQ == 0 && DV % QK_ZNQ == 0)
+        || (type_K == GGML_TYPE_ZNQ7_L && type_V == GGML_TYPE_ZNQ7_L && DKQ % QK_ZNQ == 0 && DV % QK_ZNQ == 0)
 #endif
         ;
 
@@ -1643,9 +1633,9 @@ static void launch_fattn_tile_case(
                             GGML_ABORT("unsupported sparse K cache head size");
                         }
                         break;
-                    case GGML_TYPE_ZNQ7_S:
+                    case GGML_TYPE_ZNQ7_L:
                         if constexpr (DKQ % QK_ZNQ == 0) {
-                            fattn_kernel = flash_attn_tile_sparse_kernel<DKQ, DV, ncols1, ncols2, use_logit_softcap, GGML_TYPE_ZNQ7_S>(dst->src[2]->type);
+                            fattn_kernel = flash_attn_tile_sparse_kernel<DKQ, DV, ncols1, ncols2, use_logit_softcap, GGML_TYPE_ZNQ7_L>(dst->src[2]->type);
                         } else {
                             GGML_ABORT("unsupported sparse K cache head size");
                         }
@@ -1994,14 +1984,14 @@ EXTERN_FATTN_TILE_CASE_BOTH     (320, 256, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0);
 EXTERN_FATTN_TILE_CASE_BOTH     (512, 512, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0);
 EXTERN_FATTN_TILE_CASE_BOTH     (576, 512, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0);
 
-EXTERN_FATTN_TILE_CASE_NOSOFTCAP( 64,  64, GGML_TYPE_ZNQ7_S, GGML_TYPE_ZNQ7_S);
-EXTERN_FATTN_TILE_CASE_NOSOFTCAP( 96,  96, GGML_TYPE_ZNQ7_S, GGML_TYPE_ZNQ7_S);
-EXTERN_FATTN_TILE_CASE_BOTH     (128, 128, GGML_TYPE_ZNQ7_S, GGML_TYPE_ZNQ7_S);
-EXTERN_FATTN_TILE_CASE_BOTH     (192, 128, GGML_TYPE_ZNQ7_S, GGML_TYPE_ZNQ7_S);
-EXTERN_FATTN_TILE_CASE_BOTH     (256, 256, GGML_TYPE_ZNQ7_S, GGML_TYPE_ZNQ7_S);
-EXTERN_FATTN_TILE_CASE_BOTH     (320, 256, GGML_TYPE_ZNQ7_S, GGML_TYPE_ZNQ7_S);
-EXTERN_FATTN_TILE_CASE_BOTH     (512, 512, GGML_TYPE_ZNQ7_S, GGML_TYPE_ZNQ7_S);
-EXTERN_FATTN_TILE_CASE_BOTH     (576, 512, GGML_TYPE_ZNQ7_S, GGML_TYPE_ZNQ7_S);
+EXTERN_FATTN_TILE_CASE_NOSOFTCAP( 64,  64, GGML_TYPE_ZNQ7_L, GGML_TYPE_ZNQ7_L);
+EXTERN_FATTN_TILE_CASE_NOSOFTCAP( 96,  96, GGML_TYPE_ZNQ7_L, GGML_TYPE_ZNQ7_L);
+EXTERN_FATTN_TILE_CASE_BOTH     (128, 128, GGML_TYPE_ZNQ7_L, GGML_TYPE_ZNQ7_L);
+EXTERN_FATTN_TILE_CASE_BOTH     (192, 128, GGML_TYPE_ZNQ7_L, GGML_TYPE_ZNQ7_L);
+EXTERN_FATTN_TILE_CASE_BOTH     (256, 256, GGML_TYPE_ZNQ7_L, GGML_TYPE_ZNQ7_L);
+EXTERN_FATTN_TILE_CASE_BOTH     (320, 256, GGML_TYPE_ZNQ7_L, GGML_TYPE_ZNQ7_L);
+EXTERN_FATTN_TILE_CASE_BOTH     (512, 512, GGML_TYPE_ZNQ7_L, GGML_TYPE_ZNQ7_L);
+EXTERN_FATTN_TILE_CASE_BOTH     (576, 512, GGML_TYPE_ZNQ7_L, GGML_TYPE_ZNQ7_L);
 
 template <int DKQ, int DV, ggml_type type_K, ggml_type type_V>
 static inline void ggml_cuda_flash_attn_ext_tile_case(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {

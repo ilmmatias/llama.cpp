@@ -1320,7 +1320,7 @@ static fattn_vec_case_t ggml_cuda_get_fattn_vec_case(const int64_t head_size, co
     FATTN_VEC_CASES_ALL_D(Q8_0, F16)
     FATTN_VEC_CASES_ALL_D(BF16, F16)
     FATTN_VEC_CASES_ALL_D(F8_E4M3, F16)
-    FATTN_VEC_CASES_ALL_D(ZNQ7_S, F16)
+    FATTN_VEC_CASES_ALL_D(ZNQ7_L, F16)
 
     FATTN_VEC_CASES_ALL_D(F16,  Q4_0)
     FATTN_VEC_CASES_ALL_D(Q4_0, Q4_0)
@@ -1330,7 +1330,7 @@ static fattn_vec_case_t ggml_cuda_get_fattn_vec_case(const int64_t head_size, co
     FATTN_VEC_CASES_ALL_D(Q8_0, Q4_0)
     FATTN_VEC_CASES_ALL_D(BF16, Q4_0)
     FATTN_VEC_CASES_ALL_D(F8_E4M3, Q4_0)
-    FATTN_VEC_CASES_ALL_D(ZNQ7_S, Q4_0)
+    FATTN_VEC_CASES_ALL_D(ZNQ7_L, Q4_0)
 
     FATTN_VEC_CASES_ALL_D(F16,  Q4_1)
     FATTN_VEC_CASES_ALL_D(Q4_0, Q4_1)
@@ -1340,7 +1340,7 @@ static fattn_vec_case_t ggml_cuda_get_fattn_vec_case(const int64_t head_size, co
     FATTN_VEC_CASES_ALL_D(Q8_0, Q4_1)
     FATTN_VEC_CASES_ALL_D(BF16, Q4_1)
     FATTN_VEC_CASES_ALL_D(F8_E4M3, Q4_1)
-    FATTN_VEC_CASES_ALL_D(ZNQ7_S, Q4_1)
+    FATTN_VEC_CASES_ALL_D(ZNQ7_L, Q4_1)
 
     FATTN_VEC_CASES_ALL_D(F16,  Q5_0)
     FATTN_VEC_CASES_ALL_D(Q4_0, Q5_0)
@@ -1350,7 +1350,7 @@ static fattn_vec_case_t ggml_cuda_get_fattn_vec_case(const int64_t head_size, co
     FATTN_VEC_CASES_ALL_D(Q8_0, Q5_0)
     FATTN_VEC_CASES_ALL_D(BF16, Q5_0)
     FATTN_VEC_CASES_ALL_D(F8_E4M3, Q5_0)
-    FATTN_VEC_CASES_ALL_D(ZNQ7_S, Q5_0)
+    FATTN_VEC_CASES_ALL_D(ZNQ7_L, Q5_0)
 
     FATTN_VEC_CASES_ALL_D(F16,  Q5_1)
     FATTN_VEC_CASES_ALL_D(Q4_0, Q5_1)
@@ -1360,7 +1360,7 @@ static fattn_vec_case_t ggml_cuda_get_fattn_vec_case(const int64_t head_size, co
     FATTN_VEC_CASES_ALL_D(Q8_0, Q5_1)
     FATTN_VEC_CASES_ALL_D(BF16, Q5_1)
     FATTN_VEC_CASES_ALL_D(F8_E4M3, Q5_1)
-    FATTN_VEC_CASES_ALL_D(ZNQ7_S, Q5_1)
+    FATTN_VEC_CASES_ALL_D(ZNQ7_L, Q5_1)
 
     FATTN_VEC_CASES_ALL_D(F16,  Q8_0)
     FATTN_VEC_CASES_ALL_D(Q4_0, Q8_0)
@@ -1370,7 +1370,7 @@ static fattn_vec_case_t ggml_cuda_get_fattn_vec_case(const int64_t head_size, co
     FATTN_VEC_CASES_ALL_D(Q8_0, Q8_0)
     FATTN_VEC_CASES_ALL_D(BF16, Q8_0)
     FATTN_VEC_CASES_ALL_D(F8_E4M3, Q8_0)
-    FATTN_VEC_CASES_ALL_D(ZNQ7_S, Q8_0)
+    FATTN_VEC_CASES_ALL_D(ZNQ7_L, Q8_0)
 
     FATTN_VEC_CASES_ALL_D(F16,  BF16)
     FATTN_VEC_CASES_ALL_D(Q4_0, BF16)
@@ -1380,7 +1380,7 @@ static fattn_vec_case_t ggml_cuda_get_fattn_vec_case(const int64_t head_size, co
     FATTN_VEC_CASES_ALL_D(Q8_0, BF16)
     FATTN_VEC_CASES_ALL_D(BF16, BF16)
     FATTN_VEC_CASES_ALL_D(F8_E4M3, BF16)
-    FATTN_VEC_CASES_ALL_D(ZNQ7_S, BF16)
+    FATTN_VEC_CASES_ALL_D(ZNQ7_L, BF16)
 
     FATTN_VEC_CASES_ALL_D(F16, F8_E4M3)
     FATTN_VEC_CASES_ALL_D(Q4_0, F8_E4M3)
@@ -1390,17 +1390,17 @@ static fattn_vec_case_t ggml_cuda_get_fattn_vec_case(const int64_t head_size, co
     FATTN_VEC_CASES_ALL_D(Q8_0, F8_E4M3)
     FATTN_VEC_CASES_ALL_D(BF16, F8_E4M3)
     FATTN_VEC_CASES_ALL_D(F8_E4M3, F8_E4M3)
-    FATTN_VEC_CASES_ALL_D(ZNQ7_S, F8_E4M3)
+    FATTN_VEC_CASES_ALL_D(ZNQ7_L, F8_E4M3)
 
-    FATTN_VEC_CASES_ALL_D(F16,  ZNQ7_S)
-    FATTN_VEC_CASES_ALL_D(Q4_0, ZNQ7_S)
-    FATTN_VEC_CASES_ALL_D(Q4_1, ZNQ7_S)
-    FATTN_VEC_CASES_ALL_D(Q5_0, ZNQ7_S)
-    FATTN_VEC_CASES_ALL_D(Q5_1, ZNQ7_S)
-    FATTN_VEC_CASES_ALL_D(Q8_0, ZNQ7_S)
-    FATTN_VEC_CASES_ALL_D(BF16, ZNQ7_S)
-    FATTN_VEC_CASES_ALL_D(F8_E4M3, ZNQ7_S)
-    FATTN_VEC_CASES_ALL_D(ZNQ7_S, ZNQ7_S)
+    FATTN_VEC_CASES_ALL_D(F16,  ZNQ7_L)
+    FATTN_VEC_CASES_ALL_D(Q4_0, ZNQ7_L)
+    FATTN_VEC_CASES_ALL_D(Q4_1, ZNQ7_L)
+    FATTN_VEC_CASES_ALL_D(Q5_0, ZNQ7_L)
+    FATTN_VEC_CASES_ALL_D(Q5_1, ZNQ7_L)
+    FATTN_VEC_CASES_ALL_D(Q8_0, ZNQ7_L)
+    FATTN_VEC_CASES_ALL_D(BF16, ZNQ7_L)
+    FATTN_VEC_CASES_ALL_D(F8_E4M3, ZNQ7_L)
+    FATTN_VEC_CASES_ALL_D(ZNQ7_L, ZNQ7_L)
 
     return nullptr;
 }
@@ -1444,7 +1444,7 @@ static bool ggml_cuda_fattn_kv_type_supported(const ggml_type type) {
         case GGML_TYPE_Q5_0:
         case GGML_TYPE_Q5_1:
         case GGML_TYPE_Q8_0:
-        case GGML_TYPE_ZNQ7_S:
+        case GGML_TYPE_ZNQ7_L:
         case GGML_TYPE_F8_E4M3:
             return true;
         default:
@@ -1459,7 +1459,7 @@ static bool ggml_cuda_fattn_tile_q8_0_KV_supported(const ggml_tensor * dst) {
     const ggml_tensor * V = dst->src[2];
     const bool same_q_pair =
         (K->type == GGML_TYPE_Q8_0   && V->type == GGML_TYPE_Q8_0) ||
-        (K->type == GGML_TYPE_ZNQ7_S && V->type == GGML_TYPE_ZNQ7_S);
+        (K->type == GGML_TYPE_ZNQ7_L && V->type == GGML_TYPE_ZNQ7_L);
     return same_q_pair &&
         Q->ne[0] == K->ne[0] && K->ne[0] == V->ne[0] &&
         (Q->ne[0] == 64 || Q->ne[0] == 128 || Q->ne[0] == 256);
@@ -1814,7 +1814,7 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
 
 #ifdef GGML_USE_HIP
     auto is_native_hip_kv = [](ggml_type t) {
-        return t == GGML_TYPE_F16 || t == GGML_TYPE_Q8_0 || t == GGML_TYPE_ZNQ7_S;
+        return t == GGML_TYPE_F16 || t == GGML_TYPE_Q8_0 || t == GGML_TYPE_ZNQ7_L;
     };
     const bool native_paged_q8 =
         ggml_cuda_fattn_use_paged(dst) &&

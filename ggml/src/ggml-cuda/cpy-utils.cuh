@@ -212,8 +212,8 @@ static __device__ void cpy_blck_f32_iq4_nl(const char * cxi, char * cdsti) {
     quantize_f32_iq4_nl_block((const float *)cxi, (block_iq4_nl *)cdsti);
 }
 
-static __device__ void cpy_blck_f32_znq7_s(const char * cxi, char * cdsti) {
-    quantize_f32_znq7_s_block((const float *)cxi, (block_znq7_s *)cdsti);
+static __device__ void cpy_blck_f32_znq7_l(const char * cxi, char * cdsti) {
+    quantize_f32_znq7_l_block((const float *)cxi, (block_znq7_l *)cdsti);
 }
 
 template<typename src_t, typename dst_t>

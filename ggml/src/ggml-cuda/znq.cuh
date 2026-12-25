@@ -1,7 +1,7 @@
 #pragma once
 
 #include "common.cuh"
-#include "znq7_s_tables.cuh"
+#include "znq7_l_tables.cuh"
 
 static __host__ __device__ constexpr int znq_bits_cuda(ggml_type type) {
     switch (type) {
@@ -355,6 +355,17 @@ static __device__ __forceinline__ void znq6_decode_quad_h2_cuda(
     h1 = __hmul2(dh2, __halves2half2(v2, v3));
 }
 
+static __device__ __forceinline__ void znq7_decode_quad_h2_cuda(
+        uint32_t codes, int book, const half * table_lds, half2 dh2, half2 & h0, half2 & h1) {
+    const half * tbl = table_lds + (book << 7);
+    const half v0 = tbl[(codes >>  0) & 127u];
+    const half v1 = tbl[(codes >>  7) & 127u];
+    const half v2 = tbl[(codes >> 14) & 127u];
+    const half v3 = tbl[(codes >> 21) & 127u];
+    h0 = __hmul2(dh2, __halves2half2(v0, v1));
+    h1 = __hmul2(dh2, __halves2half2(v2, v3));
+}
+
 // Decode four consecutive 6-bit quads starting at quad index q0 (0 or 4) from 3 uint32 payload words.
 template <int group, int selector_bits>
 static __device__ __forceinline__ void znq6_decode_4quads_cuda(
@@ -411,78 +422,58 @@ static __device__ __forceinline__ uint8_t znq_fp32_to_ufp8_cuda(float x) {
     return uint8_t((e << 3) | m);
 }
 
-static __device__ __forceinline__ void znq7_s_eval_quad_cuda(
+static __device__ __forceinline__ void znq7_l_accum_quad_err_cuda(
         const float (&xf)[4],
-        const uint2 * nearest_val,
-        int & best_book, float & best_e, int (&bins)[4]) {
-    float err[8] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
-
+        const uint4 * nearest_val,
+        float (&err)[16], int (&bins)[4]) {
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
         const float nv = xf[j];
         const int b = nv >= 127.5f ? 511 : (nv >= -128.0f ? int(floorf(2.0f * nv)) + 256 : 0);
         bins[j] = b;
-        const uint2 pv = nearest_val[b];
-        const int8_t q[8] = {
+        const uint4 pv = nearest_val[b];
+        const int8_t q[16] = {
             int8_t(pv.x & 0xffu), int8_t((pv.x >> 8) & 0xffu), int8_t((pv.x >> 16) & 0xffu), int8_t(pv.x >> 24),
             int8_t(pv.y & 0xffu), int8_t((pv.y >> 8) & 0xffu), int8_t((pv.y >> 16) & 0xffu), int8_t(pv.y >> 24),
+            int8_t(pv.z & 0xffu), int8_t((pv.z >> 8) & 0xffu), int8_t((pv.z >> 16) & 0xffu), int8_t(pv.z >> 24),
+            int8_t(pv.w & 0xffu), int8_t((pv.w >> 8) & 0xffu), int8_t((pv.w >> 16) & 0xffu), int8_t(pv.w >> 24),
         };
 #pragma unroll
-        for (int book = 0; book < 8; ++book) {
+        for (int book = 0; book < 16; ++book) {
             const float diff = nv - float(q[book]);
             err[book] = fmaf(diff, diff, err[book]);
         }
     }
-
-    best_book = 0;
-    best_e = err[0];
-#pragma unroll
-    for (int book = 1; book < 8; ++book) {
-        if (err[book] < best_e) {
-            best_e = err[book];
-            best_book = book;
-        }
-    }
 }
 
-static __device__ __forceinline__ uint32_t znq7_s_encode_quad_cuda(
-        const int (&bins)[4], int best_book, const uint2 * nearest_code) {
-    const int word_sel = best_book >> 2;
+static __device__ __forceinline__ uint32_t znq7_l_encode_quad_cuda(
+        const int (&bins)[4], int best_book, const uint4 * nearest_code) {
+    const int word_sel   = best_book >> 2;
     const int byte_shift = (best_book & 3) * 8;
-    uint32_t packed24 = 0;
+    uint32_t packed28 = 0;
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
-        const uint2 pc = nearest_code[bins[j]];
-        const uint32_t word = word_sel ? pc.y : pc.x;
-        const uint32_t c = (word >> byte_shift) & 63u;
-        packed24 |= (c << (6 * j));
+        const uint4 pc = nearest_code[bins[j]];
+        const uint32_t word = word_sel == 0 ? pc.x : (word_sel == 1 ? pc.y : (word_sel == 2 ? pc.z : pc.w));
+        const uint32_t c = (word >> byte_shift) & 127u;
+        packed28 |= (c << (7 * j));
     }
-    return packed24;
+    return packed28;
 }
 
-static __device__ __forceinline__ void znq7_s_quantize_quad_cuda(
-        float4 v, float inv_d,
-        const uint2 * nearest_val, const uint2 * nearest_code,
-        int & best_book, uint32_t & packed24) {
-    const float xf[4] = { v.x * inv_d, v.y * inv_d, v.z * inv_d, v.w * inv_d };
-    float best_e = 0.0f;
-    int bins[4];
-    znq7_s_eval_quad_cuda(xf, nearest_val, best_book, best_e, bins);
-    packed24 = znq7_s_encode_quad_cuda(bins, best_book, nearest_code);
-}
-
-static __device__ __forceinline__ void znq7_s_quantize_block_wave32_cuda(
+static __device__ __forceinline__ void znq7_l_quantize_block_wave32_cuda(
         float4 v, float amax,
-        const uint2 * nearest_val, const uint2 * nearest_code,
-        uint8_t & best_sc, int & best_book, uint32_t & packed24) {
-    const uint8_t sc_mid_u8 = znq_fp32_to_ufp8_cuda(amax * (1.0f / 112.0f));
+        const uint4 * nearest_val, const uint4 * nearest_code,
+        uint8_t & best_sc, int & best_book, uint32_t & packed28) {
+    const uint8_t sc_mid_u8 = znq_fp32_to_ufp8_cuda(amax * (1.0f / 116.0f));
     if (sc_mid_u8 == 0) {
         best_sc = 0;
         best_book = 0;
-        packed24 = 0;
+        packed28 = 0;
         return;
     }
 
+    const int sub    = threadIdx.x & 7;
     const int sc_mid = int(sc_mid_u8);
     float   min_blk_e = 1e38f;
     uint8_t win_sc    = sc_mid_u8;
@@ -496,20 +487,33 @@ static __device__ __forceinline__ void znq7_s_quantize_block_wave32_cuda(
         const float d = znq_scale_cuda(cand_sc);
         const float inv_d = 1.0f / d;
         const float xf[4] = { v.x * inv_d, v.y * inv_d, v.z * inv_d, v.w * inv_d };
-        int cand_book = 0;
-        float quad_e = 0.0f;
-        int cand_bins[4];
-        znq7_s_eval_quad_cuda(xf, nearest_val, cand_book, quad_e, cand_bins);
 
-        float blk_e = quad_e * (d * d);
+        float err[16] = {};
+        int cand_bins[4];
+        znq7_l_accum_quad_err_cuda(xf, nearest_val, err, cand_bins);
+
+        // Combine adjacent 4-element lanes into each 8-element group (xor 1).
+        int cand_book = 0;
+        float group_e = err[0] + znq_shfl_xor_f32<1>(err[0]);
+#pragma unroll
+        for (int book = 1; book < 16; ++book) {
+            const float e = err[book] + znq_shfl_xor_f32<1>(err[book]);
+            if (e < group_e) {
+                group_e   = e;
+                cand_book = book;
+            }
+        }
+
+        // Only even lanes contribute group_e to avoid double-counting each 8-element group.
+        float blk_e = ((sub & 1) == 0 ? group_e : 0.0f) * (d * d);
         blk_e += znq_shfl_xor_f32<4>(blk_e);
         blk_e += znq_shfl_xor_f32<2>(blk_e);
         blk_e += znq_shfl_xor_f32<1>(blk_e);
 
         if (blk_e < min_blk_e) {
-            min_blk_e = blk_e;
-            win_sc = cand_sc;
-            win_book = cand_book;
+            min_blk_e   = blk_e;
+            win_sc      = cand_sc;
+            win_book    = cand_book;
             win_bins[0] = cand_bins[0];
             win_bins[1] = cand_bins[1];
             win_bins[2] = cand_bins[2];
@@ -517,60 +521,56 @@ static __device__ __forceinline__ void znq7_s_quantize_block_wave32_cuda(
         }
     }
 
-    best_sc = win_sc;
+    best_sc   = win_sc;
     best_book = win_book;
-    packed24 = znq7_s_encode_quad_cuda(win_bins, win_book, nearest_code);
+    packed28  = znq7_l_encode_quad_cuda(win_bins, win_book, nearest_code);
 }
 
-static __device__ __forceinline__ void znq7_s_pack_block_smem_8lanes(
-        int sub, uint8_t sc, int best_book, uint32_t packed24, uint32_t * b_smem) {
+static __device__ __forceinline__ void znq7_l_pack_block_smem_8lanes(
+        int sub, uint8_t sc, int best_book, uint32_t packed28, uint8_t * b_smem) {
     if (sc == 0) {
         best_book = 0;
-        packed24 = 0;
+        packed28  = 0;
     }
 
-    uint32_t books = uint32_t(best_book) << (3 * sub);
+    const int g = sub >> 1;
+    uint32_t books = ((sub & 1) == 0) ? (uint32_t(best_book) << (4 * g)) : 0u;
     books |= znq_shfl_xor_u32<4>(books);
     books |= znq_shfl_xor_u32<2>(books);
     books |= znq_shfl_xor_u32<1>(books);
 
     if (sub == 0) {
-        b_smem[0] = uint32_t(sc) | (books << 8);
+        b_smem[0] = sc;
+        b_smem[1] = uint8_t(books & 0xffu);
+        b_smem[2] = uint8_t((books >> 8) & 0xffu);
     }
 
-    const int q    = sub & 3;
-    const int half = sub >> 2;
-    const uint32_t p_xor1 = znq_shfl_xor_u32<1>(packed24);
-    if (q == 0) {
-        b_smem[1 + 3 * half + 0] = packed24 | (p_xor1 << 24);
-    }
-    if (q == 2) {
-        b_smem[1 + 3 * half + 2] = (packed24 >> 16) | (p_xor1 << 8);
-    }
-    uint16_t * b_u16 = reinterpret_cast<uint16_t *>(b_smem + 1 + 3 * half + 1);
-    if (q == 1) {
-        b_u16[0] = uint16_t(packed24 >> 8);
-    }
-    if (q == 2) {
-        b_u16[1] = uint16_t(packed24 & 0xffffu);
+    const uint32_t p_hi = znq_shfl_xor_u32<1>(packed28);
+    if ((sub & 1) == 0) {
+        const uint64_t g56 = uint64_t(packed28) | (uint64_t(p_hi) << 28);
+        uint8_t * dst = b_smem + 3 + 7 * g;
+#pragma unroll
+        for (int b = 0; b < 7; ++b) {
+            dst[b] = uint8_t((g56 >> (8 * b)) & 0xffu);
+        }
     }
 }
 
-static __device__ __forceinline__ void quantize_f32_znq7_s_block(
-        const float * __restrict__ x, block_znq7_s * __restrict__ y) {
+static __device__ __forceinline__ void quantize_f32_znq7_l_block(
+        const float * __restrict__ x, block_znq7_l * __restrict__ y) {
     float amax = 0.0f;
     for (int j = 0; j < QK_ZNQ; ++j) {
         amax = fmaxf(amax, fabsf(x[j]));
     }
-    const uint8_t sc_mid_u8 = znq_fp32_to_ufp8_cuda(amax * (1.0f / 112.0f));
+    const uint8_t sc_mid_u8 = znq_fp32_to_ufp8_cuda(amax * (1.0f / 116.0f));
     if (sc_mid_u8 == 0) {
-        memset(y, 0, sizeof(block_znq7_s));
+        memset(y, 0, sizeof(block_znq7_l));
         return;
     }
     const int sc_mid = int(sc_mid_u8);
     uint8_t win_sc = sc_mid_u8;
     float min_blk_e = 1e38f;
-    int win_books[8] = { 0 };
+    int win_books[4] = { 0 };
     int win_bins[8][4] = { { 0 } };
 
     for (int delta = -1; delta <= 1; ++delta) {
@@ -579,13 +579,24 @@ static __device__ __forceinline__ void quantize_f32_znq7_s_block(
         const float d = znq_scale_cuda(cand_sc);
         const float inv_d = 1.0f / d;
         float blk_e = 0.0f;
-        int cand_books[8];
+        int cand_books[4];
         int cand_bins[8][4];
-        for (int g = 0; g < 8; ++g) {
-            const float xf[4] = { x[4 * g + 0] * inv_d, x[4 * g + 1] * inv_d, x[4 * g + 2] * inv_d, x[4 * g + 3] * inv_d };
-            float quad_e = 0.0f;
-            znq7_s_eval_quad_cuda(xf, znq7_s_nearest_val, cand_books[g], quad_e, cand_bins[g]);
-            blk_e += quad_e;
+        for (int g = 0; g < 4; ++g) {
+            float err[16] = {};
+            const float xf0[4] = { x[8 * g + 0] * inv_d, x[8 * g + 1] * inv_d, x[8 * g + 2] * inv_d, x[8 * g + 3] * inv_d };
+            const float xf1[4] = { x[8 * g + 4] * inv_d, x[8 * g + 5] * inv_d, x[8 * g + 6] * inv_d, x[8 * g + 7] * inv_d };
+            znq7_l_accum_quad_err_cuda(xf0, znq7_l_nearest_val, err, cand_bins[2 * g + 0]);
+            znq7_l_accum_quad_err_cuda(xf1, znq7_l_nearest_val, err, cand_bins[2 * g + 1]);
+            int best_book = 0;
+            float best_e = err[0];
+            for (int book = 1; book < 16; ++book) {
+                if (err[book] < best_e) {
+                    best_e = err[book];
+                    best_book = book;
+                }
+            }
+            cand_books[g] = best_book;
+            blk_e += best_e;
         }
         blk_e *= (d * d);
         if (blk_e < min_blk_e) {
@@ -597,25 +608,15 @@ static __device__ __forceinline__ void quantize_f32_znq7_s_block(
     }
 
     y->d = win_sc;
-    uint32_t books = 0;
-    uint32_t packed_quads[8];
-    for (int g = 0; g < 8; ++g) {
-        books |= uint32_t(win_books[g]) << (3 * g);
-        packed_quads[g] = znq7_s_encode_quad_cuda(win_bins[g], win_books[g], znq7_s_nearest_code);
-    }
-    y->books[0] = uint8_t(books & 0xffu);
-    y->books[1] = uint8_t((books >> 8) & 0xffu);
-    y->books[2] = uint8_t((books >> 16) & 0xffu);
+    y->books[0] = uint8_t(win_books[0] | (win_books[1] << 4));
+    y->books[1] = uint8_t(win_books[2] | (win_books[3] << 4));
 
-    uint32_t words[6];
-    for (int h = 0; h < 2; ++h) {
-        const uint32_t p0 = packed_quads[4 * h + 0];
-        const uint32_t p1 = packed_quads[4 * h + 1];
-        const uint32_t p2 = packed_quads[4 * h + 2];
-        const uint32_t p3 = packed_quads[4 * h + 3];
-        words[3 * h + 0] = p0 | (p1 << 24);
-        words[3 * h + 1] = (p1 >> 8) | (p2 << 16);
-        words[3 * h + 2] = (p2 >> 16) | (p3 << 8);
+    for (int g = 0; g < 4; ++g) {
+        const uint32_t p0 = znq7_l_encode_quad_cuda(win_bins[2 * g + 0], win_books[g], znq7_l_nearest_code);
+        const uint32_t p1 = znq7_l_encode_quad_cuda(win_bins[2 * g + 1], win_books[g], znq7_l_nearest_code);
+        const uint64_t g56 = uint64_t(p0) | (uint64_t(p1) << 28);
+        for (int b = 0; b < 7; ++b) {
+            y->qs[7 * g + b] = uint8_t((g56 >> (8 * b)) & 0xffu);
+        }
     }
-    memcpy(y->qs, words, sizeof(words));
 }

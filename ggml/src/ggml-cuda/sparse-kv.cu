@@ -1598,7 +1598,7 @@ bool ggml_backend_cuda_sparse_kv_q8_supported() {
 
 bool ggml_backend_cuda_sparse_kv_type_supported(ggml_type type) {
 #ifdef GGML_USE_HIP
-    return type == GGML_TYPE_F16 || type == GGML_TYPE_Q8_0 || type == GGML_TYPE_ZNQ7_S;
+    return type == GGML_TYPE_F16 || type == GGML_TYPE_Q8_0 || type == GGML_TYPE_ZNQ7_L;
 #else
     return type == GGML_TYPE_F16;
 #endif

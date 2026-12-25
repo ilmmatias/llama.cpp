@@ -284,7 +284,7 @@ static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_q8_0(
 }
 
 template <int D, int nthreads>
-static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_znq7_s(
+static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_znq7_l(
     const char * GGML_CUDA_RESTRICT K_c, const void * GGML_CUDA_RESTRICT Q_v, const int * GGML_CUDA_RESTRICT Q_q8, const void * GGML_CUDA_RESTRICT Q_ds_v) {
 
     GGML_UNUSED(Q_v);
@@ -297,20 +297,9 @@ static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_znq7_s(
         const int ib  = k_KQ / (QK_ZNQ / 4);
         const int sub = k_KQ % (QK_ZNQ / 4);
 
-        const uint8_t * bp = reinterpret_cast<const uint8_t *>(K_c) + size_t(ib) * sizeof(block_znq7_s);
-        uint32_t hdr;
-        ggml_cuda_memcpy_1<4, 4>(&hdr, bp);
-        const float d = znq_scale_cuda(hdr & 0xffu);
-        const int book = (hdr >> (8 + 3 * sub)) & 7;
-
-        const uint32_t * qs_u32 = reinterpret_cast<const uint32_t *>(bp + 4);
-        const int word_idx = (3 * sub) >> 2;
-        const int shift    = ((3 * sub) & 3) * 8;
-        uint32_t codes = qs_u32[word_idx] >> shift;
-        if (shift > 8) {
-            codes |= qs_u32[word_idx + 1] << (32 - shift);
-        }
-        const int q = znq6_pack4_codes_cuda<4, 3>(codes, book, nullptr);
+        const uint8_t * bp = reinterpret_cast<const uint8_t *>(K_c) + size_t(ib) * sizeof(block_znq7_l);
+        const float d = znq_scale_cuda(bp[0]);
+        const int q = znq_pack4_cuda<7, false, 8, 4>(bp, 4 * sub, nullptr);
 
         const float2 * Q_ds = (const float2 *) Q_ds_v;
         const float Q_d = Q_ds[k_KQ_0/nthreads].x;
@@ -553,7 +542,7 @@ static __device__ __forceinline__ void dequantize_V_q5_1(const void * GGML_CUDA_
 }
 
 template <typename T, int ne>
-static __device__ __forceinline__ void dequantize_V_znq7_s(const void * GGML_CUDA_RESTRICT vx, void * GGML_CUDA_RESTRICT dst, const int64_t i0) {
+static __device__ __forceinline__ void dequantize_V_znq7_l(const void * GGML_CUDA_RESTRICT vx, void * GGML_CUDA_RESTRICT dst, const int64_t i0) {
     static_assert(ne % 4 == 0, "bad ne");
 
 #pragma unroll
@@ -562,20 +551,9 @@ static __device__ __forceinline__ void dequantize_V_znq7_s(const void * GGML_CUD
         const int64_t ib  = col / QK_ZNQ;
         const int     sub = (col % QK_ZNQ) >> 2;
 
-        const uint8_t * bp = reinterpret_cast<const uint8_t *>(vx) + size_t(ib) * sizeof(block_znq7_s);
-        uint32_t hdr;
-        ggml_cuda_memcpy_1<4, 4>(&hdr, bp);
-        const float d = znq_scale_cuda(hdr & 0xffu);
-        const int book = (hdr >> (8 + 3 * sub)) & 7;
-
-        const uint32_t * qs_u32 = reinterpret_cast<const uint32_t *>(bp + 4);
-        const int word_idx = (3 * sub) >> 2;
-        const int shift    = ((3 * sub) & 3) * 8;
-        uint32_t codes = qs_u32[word_idx] >> shift;
-        if (shift > 8) {
-            codes |= qs_u32[word_idx + 1] << (32 - shift);
-        }
-        const int q = znq6_pack4_codes_cuda<4, 3>(codes, book, nullptr);
+        const uint8_t * bp = reinterpret_cast<const uint8_t *>(vx) + size_t(ib) * sizeof(block_znq7_l);
+        const float d = znq_scale_cuda(bp[0]);
+        const int q = znq_pack4_cuda<7, false, 8, 4>(bp, 4 * sub, nullptr);
         const int8_t * qs = reinterpret_cast<const int8_t *>(&q);
 
         if constexpr (std::is_same<T, half>::value) {
@@ -615,8 +593,8 @@ constexpr __device__ vec_dot_KQ_t get_vec_dot_KQ() {
         return vec_dot_fattn_vec_KQ_bf16<D, nthreads>;
     } else if constexpr (type_K == GGML_TYPE_F8_E4M3) {
         return vec_dot_fattn_vec_KQ_f8_e4m3<D, nthreads>;
-    } else if constexpr (type_K == GGML_TYPE_ZNQ7_S) {
-        return vec_dot_fattn_vec_KQ_znq7_s<D, nthreads>;
+    } else if constexpr (type_K == GGML_TYPE_ZNQ7_L) {
+        return vec_dot_fattn_vec_KQ_znq7_l<D, nthreads>;
     } else {
         static_assert(type_K == -1, "bad type");
         return nullptr;
@@ -641,8 +619,8 @@ constexpr __device__ dequantize_V_t get_dequantize_V() {
         return dequantize_V_bf16<float, ne>;
     } else if constexpr (type_V == GGML_TYPE_F8_E4M3) {
         return dequantize_V_f8_e4m3<T, ne>;
-    } else if constexpr (type_V == GGML_TYPE_ZNQ7_S) {
-        return dequantize_V_znq7_s<T, ne>;
+    } else if constexpr (type_V == GGML_TYPE_ZNQ7_L) {
+        return dequantize_V_znq7_l<T, ne>;
     } else {
         static_assert(type_V == -1, "bad type");
         return nullptr;

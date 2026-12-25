@@ -18,15 +18,15 @@ static bool qsa_hip_supported_pair(ggml_type tk, ggml_type tv) {
     if (tk == GGML_TYPE_F16) {
         if (tv == GGML_TYPE_F16)    { return ggml_cuda_fa_tile_pair_compiled<GGML_TYPE_F16, GGML_TYPE_F16>(); }
         if (tv == GGML_TYPE_Q8_0)   { return ggml_cuda_fa_tile_pair_compiled<GGML_TYPE_F16, GGML_TYPE_Q8_0>(); }
-        if (tv == GGML_TYPE_ZNQ7_S) { return ggml_cuda_fa_tile_pair_compiled<GGML_TYPE_F16, GGML_TYPE_ZNQ7_S>(); }
+        if (tv == GGML_TYPE_ZNQ7_L) { return ggml_cuda_fa_tile_pair_compiled<GGML_TYPE_F16, GGML_TYPE_ZNQ7_L>(); }
     } else if (tk == GGML_TYPE_Q8_0) {
         if (tv == GGML_TYPE_F16)    { return ggml_cuda_fa_tile_pair_compiled<GGML_TYPE_Q8_0, GGML_TYPE_F16>(); }
         if (tv == GGML_TYPE_Q8_0)   { return ggml_cuda_fa_tile_pair_compiled<GGML_TYPE_Q8_0, GGML_TYPE_Q8_0>(); }
-        if (tv == GGML_TYPE_ZNQ7_S) { return ggml_cuda_fa_tile_pair_compiled<GGML_TYPE_Q8_0, GGML_TYPE_ZNQ7_S>(); }
-    } else if (tk == GGML_TYPE_ZNQ7_S) {
-        if (tv == GGML_TYPE_F16)    { return ggml_cuda_fa_tile_pair_compiled<GGML_TYPE_ZNQ7_S, GGML_TYPE_F16>(); }
-        if (tv == GGML_TYPE_Q8_0)   { return ggml_cuda_fa_tile_pair_compiled<GGML_TYPE_ZNQ7_S, GGML_TYPE_Q8_0>(); }
-        if (tv == GGML_TYPE_ZNQ7_S) { return ggml_cuda_fa_tile_pair_compiled<GGML_TYPE_ZNQ7_S, GGML_TYPE_ZNQ7_S>(); }
+        if (tv == GGML_TYPE_ZNQ7_L) { return ggml_cuda_fa_tile_pair_compiled<GGML_TYPE_Q8_0, GGML_TYPE_ZNQ7_L>(); }
+    } else if (tk == GGML_TYPE_ZNQ7_L) {
+        if (tv == GGML_TYPE_F16)    { return ggml_cuda_fa_tile_pair_compiled<GGML_TYPE_ZNQ7_L, GGML_TYPE_F16>(); }
+        if (tv == GGML_TYPE_Q8_0)   { return ggml_cuda_fa_tile_pair_compiled<GGML_TYPE_ZNQ7_L, GGML_TYPE_Q8_0>(); }
+        if (tv == GGML_TYPE_ZNQ7_L) { return ggml_cuda_fa_tile_pair_compiled<GGML_TYPE_ZNQ7_L, GGML_TYPE_ZNQ7_L>(); }
     }
     return false;
 }

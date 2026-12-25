@@ -168,9 +168,9 @@ void ggml_cuda_flash_attn_ext_tile(ggml_backend_cuda_context & ctx, ggml_tensor 
                 return;
             }
         }
-        if constexpr (GGML_CUDA_FA_ZNQ7_S_ZNQ7_S) {
-            if (K->type == GGML_TYPE_ZNQ7_S && V->type == GGML_TYPE_ZNQ7_S) {
-                ggml_cuda_flash_attn_ext_tile_switch_head_size<GGML_TYPE_ZNQ7_S, GGML_TYPE_ZNQ7_S>(ctx, dst);
+        if constexpr (GGML_CUDA_FA_ZNQ7_L_ZNQ7_L) {
+            if (K->type == GGML_TYPE_ZNQ7_L && V->type == GGML_TYPE_ZNQ7_L) {
+                ggml_cuda_flash_attn_ext_tile_switch_head_size<GGML_TYPE_ZNQ7_L, GGML_TYPE_ZNQ7_L>(ctx, dst);
                 return;
             }
         }

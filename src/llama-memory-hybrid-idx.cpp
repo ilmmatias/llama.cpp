@@ -142,9 +142,9 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
         }
         if (!idx_type_overridden) {
             const char * env_idx_f16 = std::getenv("LLAMA_SPARSE_INDEXER_F16");
-            const bool use_idx_f16 = (type_k == GGML_TYPE_ZNQ7_S) && env_idx_f16 != nullptr && env_idx_f16[0] == '1';
-            // lightning_indexer does not implement ZNQ7_S on GPU; fall back to Q8_0 on nemochonk unless F16 is requested.
-            const bool use_idx_q8  = (model.arch == LLM_ARCH_NEMOCHONK) && (type_k == GGML_TYPE_ZNQ7_S) &&
+            const bool use_idx_f16 = (type_k == GGML_TYPE_ZNQ7_L) && env_idx_f16 != nullptr && env_idx_f16[0] == '1';
+            // lightning_indexer does not implement ZNQ7_L on GPU; fall back to Q8_0 on nemochonk unless F16 is requested.
+            const bool use_idx_q8  = (model.arch == LLM_ARCH_NEMOCHONK) && (type_k == GGML_TYPE_ZNQ7_L) &&
                                      !use_idx_f16 && (env_idx_f16 == nullptr || env_idx_f16[0] != '0');
             type_k_idx = use_idx_f16 ? GGML_TYPE_F16 : (use_idx_q8 ? GGML_TYPE_Q8_0 : type_k);
         }

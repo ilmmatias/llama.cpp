@@ -163,28 +163,20 @@ static __device__ __forceinline__ void qsa_load_q8_0_block(
     }
 }
 
-static __device__ __forceinline__ void qsa_load_znq7_s_block_to_s4(
+static __device__ __forceinline__ void qsa_load_znq7_l_block_to_s4(
         const char * bp, const half * znq_lds_h, uint4 (&out4)[4]) {
-    uint32_t hdr;
-    ggml_cuda_memcpy_1<4, 4>(&hdr, bp);
-    const half2 dh2 = __half2half2(__float2half_rn(znq_scale_cuda(hdr & 0xffu)));
-    const uint32_t books = hdr >> 8;
-    const uint32_t * qs_u32 = reinterpret_cast<const uint32_t *>(bp + 4);
+    const uint8_t * u = reinterpret_cast<const uint8_t *>(bp);
+    const half2 dh2 = __half2half2(__float2half_rn(znq_scale_cuda(u[0])));
+    const uint32_t books = uint32_t(u[1]) | (uint32_t(u[2]) << 8);
 #pragma unroll
-    for (int h = 0; h < 2; ++h) {
-        const uint32_t w0 = qs_u32[3 * h + 0];
-        const uint32_t w1 = qs_u32[3 * h + 1];
-        const uint32_t w2 = qs_u32[3 * h + 2];
-        const uint32_t c0 = w0;
-        const uint32_t c1 = (w0 >> 24) | (w1 << 8);
-        const uint32_t c2 = (w1 >> 16) | (w2 << 16);
-        const uint32_t c3 = w2 >> 8;
-        half2 * h2_a = reinterpret_cast<half2 *>(&out4[2 * h + 0]);
-        half2 * h2_b = reinterpret_cast<half2 *>(&out4[2 * h + 1]);
-        znq6_decode_quad_h2_cuda(c0, (books >> (3 * (4 * h + 0))) & 7, znq_lds_h, dh2, h2_a[0], h2_a[1]);
-        znq6_decode_quad_h2_cuda(c1, (books >> (3 * (4 * h + 1))) & 7, znq_lds_h, dh2, h2_a[2], h2_a[3]);
-        znq6_decode_quad_h2_cuda(c2, (books >> (3 * (4 * h + 2))) & 7, znq_lds_h, dh2, h2_b[0], h2_b[1]);
-        znq6_decode_quad_h2_cuda(c3, (books >> (3 * (4 * h + 3))) & 7, znq_lds_h, dh2, h2_b[2], h2_b[3]);
+    for (int g = 0; g < 4; ++g) {
+        const int book = (books >> (4 * g)) & 15;
+        uint32_t w0, w1;
+        ggml_cuda_memcpy_1<4, 1>(&w0, bp + 3 + 7 * g);
+        ggml_cuda_memcpy_1<4, 1>(&w1, bp + 3 + 7 * g + 3);
+        half2 * h2 = reinterpret_cast<half2 *>(&out4[g]);
+        znq7_decode_quad_h2_cuda(w0,      book, znq_lds_h, dh2, h2[0], h2[1]);
+        znq7_decode_quad_h2_cuda(w1 >> 4, book, znq_lds_h, dh2, h2[2], h2[3]);
     }
 }
 
@@ -217,10 +209,10 @@ static __device__ __forceinline__ void load_k_tile_to_smem(
             }
         }
     } else {
-        static_assert((TK == GGML_TYPE_Q8_0 || TK == GGML_TYPE_ZNQ7_S) && D % 32 == 0, "quantized K requires D % 32 == 0");
+        static_assert((TK == GGML_TYPE_Q8_0 || TK == GGML_TYPE_ZNQ7_L) && D % 32 == 0, "quantized K requires D % 32 == 0");
         constexpr int NBLK = D / 32;
         constexpr int KEY_LANES = 32 / NBLK; // 4 when D=256 (NBLK=8), 8 when D=128 (NBLK=4)
-        constexpr size_t BLK_BYTES = TK == GGML_TYPE_Q8_0 ? sizeof(block_q8_0) : sizeof(block_znq7_s);
+        constexpr size_t BLK_BYTES = TK == GGML_TYPE_Q8_0 ? sizeof(block_q8_0) : sizeof(block_znq7_l);
         const int kg  = lane / NBLK;         // 0..KEY_LANES-1
         const int blk = lane % NBLK;         // 0..NBLK-1
 
@@ -253,7 +245,7 @@ static __device__ __forceinline__ void load_k_tile_to_smem(
                 }
             } else {
                 uint4 out4[4];
-                qsa_load_znq7_s_block_to_s4(bp, znq_lds_h, out4);
+                qsa_load_znq7_l_block_to_s4(bp, znq_lds_h, out4);
 #pragma unroll
                 for (int w = 0; w < 4; ++w) {
                     const int d8 = blk * 4 + w;
@@ -295,21 +287,17 @@ static __device__ __forceinline__ void load_v_tile_to_smem(
                 half2 * h2 = reinterpret_cast<half2 *>(&v2);
                 qsa_dequant_q8_4_to_h2(dh2, q4, h2[0], h2[1]);
             } else {
-                static_assert(TV == GGML_TYPE_ZNQ7_S && D % QK_ZNQ == 0);
-                const char * bp = row_p + size_t(blk) * sizeof(block_znq7_s);
-                uint32_t hdr;
-                ggml_cuda_memcpy_1<4, 4>(&hdr, bp);
-                const half2 dh2 = __half2half2(__float2half_rn(znq_scale_cuda(hdr & 0xffu)));
-                const int book = (hdr >> (8 + 3 * sub)) & 7;
-                const uint32_t * qs_u32 = reinterpret_cast<const uint32_t *>(bp + 4);
-                const int word_idx = (3 * sub) >> 2;
-                const int shift    = ((3 * sub) & 3) * 8;
-                uint32_t codes = qs_u32[word_idx] >> shift;
-                if (shift > 8) {
-                    codes |= qs_u32[word_idx + 1] << (32 - shift);
-                }
+                static_assert(TV == GGML_TYPE_ZNQ7_L && D % QK_ZNQ == 0);
+                const char * bp = row_p + size_t(blk) * sizeof(block_znq7_l);
+                const uint8_t * u = reinterpret_cast<const uint8_t *>(bp);
+                const half2 dh2 = __half2half2(__float2half_rn(znq_scale_cuda(u[0])));
+                const uint32_t books = uint32_t(u[1]) | (uint32_t(u[2]) << 8);
+                const int g = sub >> 1;
+                const int book = (books >> (4 * g)) & 15;
+                uint32_t raw;
+                ggml_cuda_memcpy_1<4, 1>(&raw, bp + 3 + 7 * g + 3 * (sub & 1));
                 half2 * h2 = reinterpret_cast<half2 *>(&v2);
-                znq6_decode_quad_h2_cuda(codes, book, znq_lds_h, dh2, h2[0], h2[1]);
+                znq7_decode_quad_h2_cuda(raw >> ((sub & 1) * 4), book, znq_lds_h, dh2, h2[0], h2[1]);
             }
         }
         const uint32_t peer_x = qsa_shfl_xor_u32<1>(v2.x);
@@ -420,11 +408,11 @@ static __global__ void flash_attn_qsa_hip_prefill(
     } sh_aux;
 
     __shared__ struct {
-        half data[(TK == GGML_TYPE_ZNQ7_S || TV == GGML_TYPE_ZNQ7_S) ? 512 : 1];
+        half data[(TK == GGML_TYPE_ZNQ7_L || TV == GGML_TYPE_ZNQ7_L) ? 2048 : 1];
     } znq_lds_s;
 
-    if constexpr (TK == GGML_TYPE_ZNQ7_S || TV == GGML_TYPE_ZNQ7_S) {
-        znq_load_half_table_lds_cuda<GGML_TYPE_ZNQ7_S>(znq_lds_s.data, tid, NW * WARP);
+    if constexpr (TK == GGML_TYPE_ZNQ7_L || TV == GGML_TYPE_ZNQ7_L) {
+        znq_load_half_table_lds_cuda<GGML_TYPE_ZNQ7_L>(znq_lds_s.data, tid, NW * WARP);
     }
 
     if (tid == 0) {
@@ -787,7 +775,7 @@ static __device__ __forceinline__ void decode_load_vec_h2(
             out[p] = __hmul2(dh2, make_half2(float(a), float(b)));
         }
     } else {
-        static_assert(TKV == GGML_TYPE_ZNQ7_S && D % QK_ZNQ == 0);
+        static_assert(TKV == GGML_TYPE_ZNQ7_L && D % QK_ZNQ == 0);
         if (!row_p) {
 #pragma unroll
             for (int i = 0; i < E / 2; ++i) { out[i] = make_half2(0.0f, 0.0f); }
@@ -796,35 +784,34 @@ static __device__ __forceinline__ void decode_load_vec_h2(
         constexpr int SUB_DIV = (D == 256) ? 4 : 8;
         const int blk = lane / SUB_DIV;
         const int sb  = lane % SUB_DIV;
-        const char * bp = row_p + size_t(blk) * sizeof(block_znq7_s);
-        uint32_t hdr = 0;
+        const char * bp = row_p + size_t(blk) * sizeof(block_znq7_l);
+        uint32_t books = 0;
         uint32_t dh2_u = 0;
         if (sb == 0) {
-            ggml_cuda_memcpy_1<4, 4>(&hdr, bp);
-            const half2 dh2_local = __half2half2(__float2half_rn(znq_scale_cuda(hdr & 0xffu)));
+            const uint8_t * u = reinterpret_cast<const uint8_t *>(bp);
+            books = uint32_t(u[1]) | (uint32_t(u[2]) << 8);
+            const half2 dh2_local = __half2half2(__float2half_rn(znq_scale_cuda(u[0])));
             memcpy(&dh2_u, &dh2_local, sizeof(dh2_u));
         }
-        hdr   = ggml_cuda_shfl(hdr,   lane & ~(SUB_DIV - 1), 32);
+        books = ggml_cuda_shfl(books, lane & ~(SUB_DIV - 1), 32);
         dh2_u = ggml_cuda_shfl(dh2_u, lane & ~(SUB_DIV - 1), 32);
         half2 dh2;
         memcpy(&dh2, &dh2_u, sizeof(dh2));
-        const uint32_t * qs_u32 = reinterpret_cast<const uint32_t *>(bp + 4);
 
         if constexpr (D == 256) {
-            const int word_idx = (6 * sb) >> 2;
-            const int shift    = (sb & 1) * 16;
-            const uint64_t raw48 = ((uint64_t(qs_u32[word_idx + 1]) << 32) | uint64_t(qs_u32[word_idx])) >> shift;
-            znq6_decode_quad_h2_cuda(uint32_t(raw48),       (hdr >> (8 + 3 * (2 * sb + 0))) & 7, znq_lds_h, dh2, out[0], out[1]);
-            znq6_decode_quad_h2_cuda(uint32_t(raw48 >> 24), (hdr >> (8 + 3 * (2 * sb + 1))) & 7, znq_lds_h, dh2, out[2], out[3]);
+            const int book = (books >> (4 * sb)) & 15;
+            uint32_t w0, w1;
+            ggml_cuda_memcpy_1<4, 1>(&w0, bp + 3 + 7 * sb);
+            ggml_cuda_memcpy_1<4, 1>(&w1, bp + 3 + 7 * sb + 3);
+            znq7_decode_quad_h2_cuda(w0,      book, znq_lds_h, dh2, out[0], out[1]);
+            znq7_decode_quad_h2_cuda(w1 >> 4, book, znq_lds_h, dh2, out[2], out[3]);
         } else {
             static_assert(D == 128);
-            const int word_idx = (3 * sb) >> 2;
-            const int shift    = ((3 * sb) & 3) * 8;
-            uint32_t codes = qs_u32[word_idx] >> shift;
-            if (shift > 8) {
-                codes |= qs_u32[word_idx + 1] << (32 - shift);
-            }
-            znq6_decode_quad_h2_cuda(codes, (hdr >> (8 + 3 * sb)) & 7, znq_lds_h, dh2, out[0], out[1]);
+            const int g = sb >> 1;
+            const int book = (books >> (4 * g)) & 15;
+            uint32_t raw;
+            ggml_cuda_memcpy_1<4, 1>(&raw, bp + 3 + 7 * g + 3 * (sb & 1));
+            znq7_decode_quad_h2_cuda(raw >> ((sb & 1) * 4), book, znq_lds_h, dh2, out[0], out[1]);
         }
     }
 }
@@ -900,11 +887,11 @@ static __global__ void flash_attn_qsa_hip_decode(
     constexpr int NBATCH_DEC = 32;
 
     __shared__ struct {
-        half data[(TK == GGML_TYPE_ZNQ7_S || TV == GGML_TYPE_ZNQ7_S) ? 512 : 1];
+        half data[(TK == GGML_TYPE_ZNQ7_L || TV == GGML_TYPE_ZNQ7_L) ? 2048 : 1];
     } znq_lds_s;
 
-    if constexpr (TK == GGML_TYPE_ZNQ7_S || TV == GGML_TYPE_ZNQ7_S) {
-        znq_load_half_table_lds_cuda<GGML_TYPE_ZNQ7_S>(znq_lds_s.data, warp * 32 + lane, NW * 32);
+    if constexpr (TK == GGML_TYPE_ZNQ7_L || TV == GGML_TYPE_ZNQ7_L) {
+        znq_load_half_table_lds_cuda<GGML_TYPE_ZNQ7_L>(znq_lds_s.data, warp * 32 + lane, NW * 32);
         __syncthreads();
     }
 
@@ -1287,9 +1274,9 @@ static void launch_types_v(
                     ctx, dst, use_prefill, ncols1_prefill, use_sparse, use_paged, need_f16_K, need_f16_V);
             return;
         }
-    } else if (eff_v == GGML_TYPE_ZNQ7_S) {
-        if constexpr (ggml_cuda_fa_tile_pair_compiled<TK, GGML_TYPE_ZNQ7_S>()) {
-            launch_mode<D, ncols2, TK, GGML_TYPE_ZNQ7_S>(
+    } else if (eff_v == GGML_TYPE_ZNQ7_L) {
+        if constexpr (ggml_cuda_fa_tile_pair_compiled<TK, GGML_TYPE_ZNQ7_L>()) {
+            launch_mode<D, ncols2, TK, GGML_TYPE_ZNQ7_L>(
                     ctx, dst, use_prefill, ncols1_prefill, use_sparse, use_paged, need_f16_K, need_f16_V);
             return;
         }
@@ -1310,8 +1297,8 @@ static void launch_types(
         launch_types_v<D, ncols2, GGML_TYPE_Q8_0>(
                 ctx, dst, eff_v, use_prefill, ncols1_prefill, use_sparse, use_paged, need_f16_K, need_f16_V);
     } else {
-        GGML_ASSERT(eff_k == GGML_TYPE_ZNQ7_S);
-        launch_types_v<D, ncols2, GGML_TYPE_ZNQ7_S>(
+        GGML_ASSERT(eff_k == GGML_TYPE_ZNQ7_L);
+        launch_types_v<D, ncols2, GGML_TYPE_ZNQ7_L>(
                 ctx, dst, eff_v, use_prefill, ncols1_prefill, use_sparse, use_paged, need_f16_K, need_f16_V);
     }
 }

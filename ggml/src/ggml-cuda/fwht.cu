@@ -286,30 +286,26 @@ static __global__ void fwht_set_rows_cuda(
     const int lane = threadIdx.x;
     const int warp = threadIdx.y;
 
-    const uint2 * nv_tbl = nullptr;
-    const uint2 * nc_tbl = nullptr;
-    if constexpr (DST_TYPE == GGML_TYPE_ZNQ7_S && USE_LDS_TABLES) {
-        __shared__ uint2 val_lds[512];
-        __shared__ uint2 code_lds[512];
+    const uint4 * nv_tbl = nullptr;
+    const uint4 * nc_tbl = nullptr;
+    if constexpr (DST_TYPE == GGML_TYPE_ZNQ7_L && USE_LDS_TABLES) {
+        __shared__ uint4 val_lds[512];
+        __shared__ uint4 code_lds[512];
         const int tid = warp * warp_size + lane;
-        const uint4 * src_val4  = reinterpret_cast<const uint4 *>(znq7_s_nearest_val);
-        const uint4 * src_code4 = reinterpret_cast<const uint4 *>(znq7_s_nearest_code);
-        uint4 * dst_val4  = reinterpret_cast<uint4 *>(val_lds);
-        uint4 * dst_code4 = reinterpret_cast<uint4 *>(code_lds);
-        for (int idx = tid; idx < 256; idx += WARPS * warp_size) {
-            dst_val4[idx]  = src_val4[idx];
-            dst_code4[idx] = src_code4[idx];
+        for (int idx = tid; idx < 512; idx += WARPS * warp_size) {
+            val_lds[idx]  = znq7_l_nearest_val[idx];
+            code_lds[idx] = znq7_l_nearest_code[idx];
         }
         __syncthreads();
         nv_tbl = val_lds;
         nc_tbl = code_lds;
-    } else if constexpr (DST_TYPE == GGML_TYPE_ZNQ7_S) {
-        nv_tbl = znq7_s_nearest_val;
-        nc_tbl = znq7_s_nearest_code;
+    } else if constexpr (DST_TYPE == GGML_TYPE_ZNQ7_L) {
+        nv_tbl = znq7_l_nearest_val;
+        nc_tbl = znq7_l_nearest_code;
     }
 
     constexpr int SMEM_COLS = HAS_ROPE ? N : (N == 64 ? 64 : 128);
-    __shared__ float row_smem[WARPS][(HAS_ROPE || DST_TYPE == GGML_TYPE_ZNQ7_S) ? SMEM_COLS : 1];
+    __shared__ float row_smem[WARPS][(HAS_ROPE || DST_TYPE == GGML_TYPE_ZNQ7_L) ? SMEM_COLS : 1];
 
     const int64_t r = int64_t(blockIdx.x) * WARPS + warp;
     if (r >= n_rows) {
@@ -447,8 +443,9 @@ static __global__ void fwht_set_rows_cuda(
                 __syncwarp();
             }
         } else {
-            static_assert(DST_TYPE == GGML_TYPE_ZNQ7_S);
-            __shared__ uint32_t pack_smem[WARPS][N == 64 ? 14 : 28];
+            static_assert(DST_TYPE == GGML_TYPE_ZNQ7_L);
+            __shared__ uint32_t pack_smem[WARPS][N == 64 ? 16 : 31];
+            uint8_t * pack_u8 = reinterpret_cast<uint8_t *>(pack_smem[warp]);
             if constexpr (N == 64) {
                 row_smem[warp][0 * 32 + lane] = reg[0];
                 row_smem[warp][1 * 32 + lane] = reg[1];
@@ -461,14 +458,15 @@ static __global__ void fwht_set_rows_cuda(
                     amax = fmaxf(amax, znq_shfl_xor_f32<1>(amax));
                     uint8_t  sc = 0;
                     int      best_book = 0;
-                    uint32_t packed24 = 0;
-                    znq7_s_quantize_block_wave32_cuda(v, amax, nv_tbl, nc_tbl, sc, best_book, packed24);
-                    znq7_s_pack_block_smem_8lanes(lane & 7, sc, best_book, packed24, &pack_smem[warp][(lane >> 3) * 7]);
+                    uint32_t packed28 = 0;
+                    znq7_l_quantize_block_wave32_cuda(v, amax, nv_tbl, nc_tbl, sc, best_book, packed28);
+                    znq7_l_pack_block_smem_8lanes(lane & 7, sc, best_book, packed28, pack_u8 + (lane >> 3) * sizeof(block_znq7_l));
                 }
                 __syncwarp();
-                uint32_t * dst_u32 = reinterpret_cast<uint32_t *>(dst_row_p + size_t(blk_base) * sizeof(block_znq7_s));
-                if (lane < 14) {
-                    dst_u32[lane] = pack_smem[warp][lane];
+                uint16_t * dst_u16 = reinterpret_cast<uint16_t *>(dst_row_p + size_t(blk_base) * sizeof(block_znq7_l));
+                const uint16_t * src_u16 = reinterpret_cast<const uint16_t *>(pack_smem[warp]);
+                if (lane < 31) {
+                    dst_u16[lane] = src_u16[lane];
                 }
             } else {
 #pragma unroll
@@ -485,12 +483,12 @@ static __global__ void fwht_set_rows_cuda(
                     amax = fmaxf(amax, znq_shfl_xor_f32<1>(amax));
                     uint8_t  sc = 0;
                     int      best_book = 0;
-                    uint32_t packed24 = 0;
-                    znq7_s_quantize_block_wave32_cuda(v, amax, nv_tbl, nc_tbl, sc, best_book, packed24);
-                    znq7_s_pack_block_smem_8lanes(lane & 7, sc, best_book, packed24, &pack_smem[warp][(lane >> 3) * 7]);
+                    uint32_t packed28 = 0;
+                    znq7_l_quantize_block_wave32_cuda(v, amax, nv_tbl, nc_tbl, sc, best_book, packed28);
+                    znq7_l_pack_block_smem_8lanes(lane & 7, sc, best_book, packed28, pack_u8 + (lane >> 3) * sizeof(block_znq7_l));
                     __syncwarp();
-                    uint32_t * dst_u32 = reinterpret_cast<uint32_t *>(dst_row_p + size_t(blk_base + b0) * sizeof(block_znq7_s));
-                    if (lane < 28) {
+                    uint32_t * dst_u32 = reinterpret_cast<uint32_t *>(dst_row_p + size_t(blk_base + b0) * sizeof(block_znq7_l));
+                    if (lane < 31) {
                         dst_u32[lane] = pack_smem[warp][lane];
                     }
                     __syncwarp();
@@ -521,12 +519,12 @@ static void launch_fwht_set_rows_type(
         ggml_cuda_kernel_launch(fwht_set_rows_cuda<N, T, idx_t, GGML_TYPE_Q8_0, false, HAS_ROPE>, launch_params,
                 src_d, idxs_d, dst_d, rows, fwhts_per_tok, dst_row_stride, scale, rp);
     } else {
-        GGML_ASSERT(dst_type == GGML_TYPE_ZNQ7_S);
+        GGML_ASSERT(dst_type == GGML_TYPE_ZNQ7_L);
         if (rows <= 8) {
-            ggml_cuda_kernel_launch(fwht_set_rows_cuda<N, T, idx_t, GGML_TYPE_ZNQ7_S, false, HAS_ROPE>, launch_params,
+            ggml_cuda_kernel_launch(fwht_set_rows_cuda<N, T, idx_t, GGML_TYPE_ZNQ7_L, false, HAS_ROPE>, launch_params,
                     src_d, idxs_d, dst_d, rows, fwhts_per_tok, dst_row_stride, scale, rp);
         } else {
-            ggml_cuda_kernel_launch(fwht_set_rows_cuda<N, T, idx_t, GGML_TYPE_ZNQ7_S, true, HAS_ROPE>, launch_params,
+            ggml_cuda_kernel_launch(fwht_set_rows_cuda<N, T, idx_t, GGML_TYPE_ZNQ7_L, true, HAS_ROPE>, launch_params,
                     src_d, idxs_d, dst_d, rows, fwhts_per_tok, dst_row_stride, scale, rp);
         }
     }
@@ -609,8 +607,8 @@ static bool fwht_set_rows_target_supported(const ggml_tensor * fwht, const ggml_
     if (set_rows->type == GGML_TYPE_F16 || set_rows->type == GGML_TYPE_Q8_0) {
         return (set_rows->nb[1] & 1) == 0;
     }
-    if (set_rows->type == GGML_TYPE_ZNQ7_S) {
-        return (set_rows->nb[1] & 3) == 0;
+    if (set_rows->type == GGML_TYPE_ZNQ7_L) {
+        return (set_rows->nb[1] & (fwht->ne[0] == 64 ? 1 : 3)) == 0;
     }
     return false;
 }
