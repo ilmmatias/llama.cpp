@@ -16,6 +16,14 @@ static bool fusion_reduces(const ggml_tensor * node) {
     return node->op == GGML_OP_SUM_ROWS || node->op == GGML_OP_MEAN || node->op == GGML_OP_SUM || fusion_normalizes_op(node->op);
 }
 
+static bool fusion_reshape(const ggml_tensor * node) {
+    return node->op == GGML_OP_RESHAPE && node->src[0] && !node->src[1] &&
+           node->view_src == node->src[0] && node->view_offs == 0 &&
+           node->type == node->src[0]->type &&
+           ggml_is_contiguous(node) && ggml_is_contiguous(node->src[0]) &&
+           ggml_nelements(node) == ggml_nelements(node->src[0]);
+}
+
 static int fusion_sources(const ggml_tensor * node) {
     switch (node->op) {
         case GGML_OP_ADD:
@@ -36,6 +44,7 @@ static int fusion_sources(const ggml_tensor * node) {
                 case GGML_GLU_OP_SWIGLU_CLAMP: return 2;
                 default: return 0;
             }
+        case GGML_OP_RESHAPE:
         case GGML_OP_SCALE:
         case GGML_OP_CONT:
         case GGML_OP_SQR:
@@ -149,16 +158,20 @@ static ggml_fusion_access fusion_access(const ggml_tensor * tensor) {
     return access;
 }
 
-static bool fusion_source(const ggml_tensor * source, const ggml_tensor * node, int slot, uint64_t & n) {
+static bool fusion_source(const ggml_tensor * source, const ggml_tensor * node, int slot, uint64_t & n, bool allow_src0_broadcast = false) {
     if (!fusion_layout(source, n)) {
         return false;
+    }
+
+    if (node->op == GGML_OP_RESHAPE) {
+        return fusion_reshape(node);
     }
 
     if (node->op == GGML_OP_GLU) {
         return ggml_are_same_shape(source, node) && ggml_is_contiguous(source);
     }
 
-    if (fusion_binary(node->op) && slot == 1) {
+    if (fusion_binary(node->op) && (slot == 1 || allow_src0_broadcast)) {
         for (int d = 0; d < 4; ++d) {
             if (node->ne[d] % source->ne[d]) {
                 return false;
@@ -209,6 +222,7 @@ struct fusion_builder {
     int references[GGML_FUSION_MAX_VALUES];
     bool visiting[GGML_FUSION_MAX_VALUES] = {};
     const uint8_t * domains = nullptr;
+    const bool * row_scalars = nullptr;
 
     int visit(int member) {
         if (references[member] >= 0) {
@@ -226,6 +240,7 @@ struct fusion_builder {
         value.op = node->op;
         value.type = node->type;
         value.domain = domains ? domains[member] : 0;
+        value.row_scalar = row_scalars ? row_scalars[member] : false;
         if (node->op == GGML_OP_UNARY) {
             value.unary = ggml_get_unary_op(node);
         } else if (node->op == GGML_OP_GLU) {
@@ -418,16 +433,29 @@ bool ggml_fusion_build(const ggml_cgraph * graph, int start, ggml_fusion_region 
     ggml_op ops[GGML_FUSION_MAX_VALUES];
     int count = 0;
     uint64_t n;
-    const ggml_tensor * shape = fusion_reduces(graph->nodes[start]) ? graph->nodes[start]->src[0] : graph->nodes[start];
+    const ggml_tensor * row_shape = fusion_reduces(graph->nodes[start]) ? graph->nodes[start]->src[0] : graph->nodes[start];
+    const ggml_tensor * shape = row_shape;
     int reductions[GGML_FUSION_MAX_REDUCTIONS] = {};
     int n_reductions = 0;
+    bool row_broadcast = false;
     while (count < GGML_FUSION_MAX_VALUES && count < graph->n_nodes - start) {
         const auto * node = graph->nodes[start + count];
         const int sources = fusion_sources(node);
+        if (node->op == GGML_OP_RESHAPE) {
+            if (count == 0 || !fusion_reshape(node) || !(node->flags & GGML_TENSOR_FLAG_COMPUTE) ||
+                ggml_nelements(node) != ggml_nelements(shape) ||
+                (n_reductions > 0 && node->ne[0] != shape->ne[0])) {
+                break;
+            }
+            shape = node;
+            ops[count++] = node->op;
+            continue;
+        }
+
         if (fusion_reduces(node)) {
             uint64_t elements;
             const bool norm = fusion_normalizes_op(node->op);
-            if (n_reductions >= GGML_FUSION_MAX_REDUCTIONS ||
+            if (n_reductions >= GGML_FUSION_MAX_REDUCTIONS || row_broadcast ||
                 (n_reductions > 0 && (!norm || !fusion_normalizes_op(graph->nodes[start + reductions[0]]->op))) ||
                 node->type != GGML_TYPE_F32 || !node->src[0] ||
                 node->src[0]->type != GGML_TYPE_F32 || !fusion_reduction_input(node, shape, elements) ||
@@ -444,6 +472,24 @@ bool ggml_fusion_build(const ggml_cgraph * graph, int start, ggml_fusion_region 
             shape = node;
         }
 
+        bool allow_src0_bcast = false;
+        if (!row_broadcast && n_reductions == 1 &&
+            (graph->nodes[start + reductions[0]]->op == GGML_OP_SUM_ROWS ||
+             graph->nodes[start + reductions[0]]->op == GGML_OP_MEAN) &&
+            fusion_binary(node->op) && node->op != GGML_OP_GLU &&
+            row_shape->ne[0] > 1 && node->type == GGML_TYPE_F32 &&
+            fusion_dense(node, row_shape, n)) {
+            const int s0 = fusion_member(graph, start, count, node->src[0]);
+            const int s1 = fusion_member(graph, start, count, node->src[1]);
+            const bool has_scalar_src = (s0 >= reductions[0] && node->src[0]->ne[0] == 1) ||
+                                        (s1 >= reductions[0] && node->src[1]->ne[0] == 1);
+            if (has_scalar_src) {
+                row_broadcast = true;
+                shape = node;
+                allow_src0_bcast = (s0 >= reductions[0] && node->src[0]->ne[0] == 1);
+            }
+        }
+
         const bool inplace_view = node->view_src && node->view_offs == 0 && node->view_src == node->src[0];
         if (!sources || !(node->flags & GGML_TENSOR_FLAG_COMPUTE) ||
             (node->view_src && !fusion_normalizes_op(node->op) && !inplace_view) ||
@@ -454,7 +500,7 @@ bool ggml_fusion_build(const ggml_cgraph * graph, int start, ggml_fusion_region 
         bool valid = true;
         for (int s = 0; s < GGML_MAX_SRC; ++s) {
             if (s < sources) {
-                valid = valid && (fusion_reduces(node) ? s == 0 : fusion_source(node->src[s], node, s, n));
+                valid = valid && (fusion_reduces(node) ? s == 0 : fusion_source(node->src[s], node, s, n, allow_src0_bcast));
             } else {
                 valid = valid && node->src[s] == nullptr;
             }
@@ -502,7 +548,34 @@ bool ggml_fusion_build(const ggml_cgraph * graph, int start, ggml_fusion_region 
             }
         }
         const int last = start + count - 1;
-        if (!fusion_connected(connections, count)) {
+        int real_ops = 0;
+        for (int i = 0; i < count; ++i) {
+            real_ops += graph->nodes[start + i]->op != GGML_OP_RESHAPE;
+        }
+        if (real_ops < 2) {
+            continue;
+        }
+
+        int n_red = 0;
+        while (n_red < n_reductions && reductions[n_red] < count) {
+            ++n_red;
+        }
+        const int reduced = n_red > 0 ? reductions[0] : -1;
+        bool has_row_broadcast = false;
+        if (n_red == 1 && (graph->nodes[start + reduced]->op == GGML_OP_SUM_ROWS ||
+                           graph->nodes[start + reduced]->op == GGML_OP_MEAN)) {
+            for (int i = reduced + 1; i < count; ++i) {
+                if (graph->nodes[start + i]->ne[0] == row_shape->ne[0] && row_shape->ne[0] > 1) {
+                    has_row_broadcast = true;
+                    break;
+                }
+            }
+        }
+        const bool is_norm_like = n_red > 0 && (fusion_normalizes_op(graph->nodes[start + reduced]->op) || has_row_broadcast);
+
+        // Allow horizontal multi-branch fusion for pure pointwise and pure row-normalization regions;
+        // keep connectivity required for scalar/row SUM/MEAN reductions.
+        if (n_red > 0 && !is_norm_like && !fusion_connected(connections, count)) {
             continue;
         }
 
@@ -517,8 +590,25 @@ bool ggml_fusion_build(const ggml_cgraph * graph, int start, ggml_fusion_region 
         bool valid = true;
         for (int i = 0; i < count; ++i) {
             const auto * node = graph->nodes[start + i];
-            if ((node->flags & GGML_TENSOR_FLAG_OUTPUT) || node->view_src ||
+            const bool is_reshape = node->op == GGML_OP_RESHAPE;
+            if ((node->flags & GGML_TENSOR_FLAG_OUTPUT) || (node->view_src && !is_reshape) ||
                 ggml_node_get_use_count(graph, start + i) > region.uses[i] || region.uses[i] == 0) {
+                // Deduplicate zero-copy RESHAPE alias of an already-recorded output.
+                int dup = -1;
+                if (is_reshape) {
+                    for (int o = 0; o < program.outputs; ++o) {
+                        if (region.outputs[o] == node->src[0]) {
+                            dup = o;
+                            break;
+                        }
+                    }
+                }
+                if (dup >= 0) {
+                    region.outputs[dup] = node;
+                    region.output_indices[dup] = start + i;
+                    program.stores[dup] = fusion_access(node);
+                    continue;
+                }
                 if (program.outputs == GGML_FUSION_MAX_OUTPUTS) {
                     valid = false;
                     break;
@@ -532,14 +622,43 @@ bool ggml_fusion_build(const ggml_cgraph * graph, int start, ggml_fusion_region 
         }
 
         uint8_t domains[GGML_FUSION_MAX_VALUES] = {};
-        int n_red = 0;
-        while (n_red < n_reductions && reductions[n_red] < count) {
-            ++n_red;
-        }
-        const int reduced = n_red > 0 ? reductions[0] : -1;
+        bool row_scalars[GGML_FUSION_MAX_VALUES] = {};
         if (valid && n_red > 0) {
             const auto * first_reduce = graph->nodes[start + reductions[0]];
-            if (fusion_normalizes_op(first_reduce->op)) {
+            if (has_row_broadcast) {
+                // Row-reduce (SUM_ROWS / MEAN) -> per-row scalar ops -> broadcast back to full row.
+                for (int i = 0; valid && i < count; ++i) {
+                    const auto * node = graph->nodes[start + i];
+                    if (i < reduced) {
+                        domains[i] = 1;
+                    } else if (i == reduced) {
+                        domains[i] = 2;
+                        row_scalars[i] = true;
+                    } else if (node->ne[0] == 1) {
+                        domains[i] = 2;
+                        row_scalars[i] = true;
+                        // Per-row scalar ops must only depend on internal row_scalar values (no external loads).
+                        for (int s = 0; s < fusion_sources(node); ++s) {
+                            const int src_m = fusion_member(graph, start, count, node->src[s]);
+                            if (src_m < 0 || !row_scalars[src_m]) {
+                                valid = false;
+                            }
+                        }
+                    } else {
+                        domains[i] = 2;
+                        row_scalars[i] = false;
+                    }
+                }
+                for (int k = 0; valid && k < program.outputs; ++k) {
+                    const int m = region.output_indices[k] - start;
+                    if (row_scalars[m]) {
+                        valid = false;
+                    }
+                    program.stores[k].domain = domains[m];
+                }
+                uint64_t elements;
+                valid = valid && fusion_reduction_input(first_reduce, first_reduce->src[0], elements);
+            } else if (fusion_normalizes_op(first_reduce->op)) {
                 // Multi-stage row normalization: assign domains 1 .. n_red + 1.
                 // Live-out outputs and F16/BF16 pointwise inputs/outputs are permitted.
                 for (int i = 0; valid && i < count; ++i) {
@@ -659,7 +778,7 @@ bool ggml_fusion_build(const ggml_cgraph * graph, int start, ggml_fusion_region 
             program.ne[d] = domain_shape->ne[d];
         }
 
-        fusion_builder builder {graph, start, count, region, program, {}, {}, reduced >= 0 ? domains : nullptr};
+        fusion_builder builder {graph, start, count, region, program, {}, {}, reduced >= 0 ? domains : nullptr, has_row_broadcast ? row_scalars : nullptr};
         for (int & reference : builder.references) {
             reference = -1;
         }
@@ -674,6 +793,33 @@ bool ggml_fusion_build(const ggml_cgraph * graph, int start, ggml_fusion_region 
             program.roots[k] = root;
         }
 
+        // If any RESHAPE changed ne[0..3], ensure indexed accesses are shape-invariant.
+        if (valid && program.indexed) {
+            bool reshaped = false;
+            for (int i = 0; i < count; ++i) {
+                if (!row_scalars[i] && !ggml_are_same_shape(graph->nodes[start + i], domain_shape)) {
+                    reshaped = true;
+                    break;
+                }
+            }
+            if (reshaped) {
+                if (n_red == 0) {
+                    valid = false;
+                } else {
+                    for (int k = 0; k < program.inputs; ++k) {
+                        const auto & acc = program.accesses[k];
+                        const bool flat = !acc.repeat && acc.ne[0] == domain_shape->ne[0] &&
+                                          ggml_is_contiguous(region.inputs[k]);
+                        const bool col_only = acc.ne[1] == 1 && acc.ne[2] == 1 && acc.ne[3] == 1;
+                        if (!flat && !col_only) {
+                            valid = false;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
         if (valid && n_red > 0) {
             program.reduction.count = n_red;
             for (int r = 0; r < n_red; ++r) {
@@ -686,7 +832,7 @@ bool ggml_fusion_build(const ggml_cgraph * graph, int start, ggml_fusion_region 
             }
             program.reduction.value = program.reduction.values[0];
             program.reduction.axes = graph->nodes[start + reductions[0]]->op == GGML_OP_SUM ? 15 : 1;
-            if (!fusion_normalizes_op(graph->nodes[start + reductions[0]]->op)) {
+            if (!is_norm_like) {
                 for (int k = 0; k < program.inputs; ++k) {
                     const auto & access = program.accesses[k];
                     if (access.type != GGML_TYPE_F32) {
@@ -725,7 +871,7 @@ bool ggml_fusion_make_key(const ggml_fusion_program & program, const ggml_fusion
         return false;
     }
 
-    put(5, 4);
+    put(6, 4);
     put(program.count, 4);
     put(program.inputs, 4);
     put(program.outputs, 4);
@@ -756,6 +902,7 @@ bool ggml_fusion_make_key(const ggml_fusion_program & program, const ggml_fusion
         }
 
         put(value.domain, 1);
+        put(value.row_scalar, 1);
     }
 
     for (int i = 0; i < program.inputs; ++i) {

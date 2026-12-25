@@ -28,6 +28,7 @@ struct ggml_fusion_value {
     int src[2] = {0, 0};
     int param = -1;
     uint8_t domain = 0;
+    bool row_scalar = false;
 };
 
 struct ggml_fusion_reduction {

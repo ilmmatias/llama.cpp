@@ -42,8 +42,16 @@ bool fusion_is_norm_op(ggml_op op) {
     return op == GGML_OP_RMS_NORM || op == GGML_OP_L2_NORM || op == GGML_OP_NORM;
 }
 
+bool fusion_has_row_broadcast(const ggml_fusion_program & program) {
+    return program.reduction.count == 1 &&
+           (program.values[program.reduction.values[0]].op == GGML_OP_SUM_ROWS ||
+            program.values[program.reduction.values[0]].op == GGML_OP_MEAN) &&
+           program.values[program.reduction.values[0]].row_scalar;
+}
+
 bool fusion_normalizes(const ggml_fusion_program & program) {
-    return program.reduction.count > 0 && fusion_is_norm_op(program.values[program.reduction.values[0]].op);
+    return program.reduction.count > 0 &&
+           (fusion_is_norm_op(program.values[program.reduction.values[0]].op) || fusion_has_row_broadcast(program));
 }
 
 bool fusion_is_reduction_value(const ggml_fusion_program & program, int j) {
@@ -71,9 +79,12 @@ bool fusion_supported_op(ggml_op op, ggml_unary_op unary) {
         case GGML_OP_LEAKY_RELU:
         case GGML_OP_CLAMP:
         case GGML_OP_CONT:
+        case GGML_OP_RESHAPE:
         case GGML_OP_RMS_NORM:
         case GGML_OP_L2_NORM:
         case GGML_OP_NORM:
+        case GGML_OP_SUM_ROWS:
+        case GGML_OP_MEAN:
             return true;
         case GGML_OP_UNARY:
             return unary == GGML_UNARY_OP_NEG || unary == GGML_UNARY_OP_ABS || unary == GGML_UNARY_OP_RELU ||
@@ -393,7 +404,8 @@ std::unique_ptr<llvm::Module> fusion_module(const ggml_fusion_program & program,
                     default: GGML_ABORT("unsupported CPU fusion GLU op");
                 }
             }
-            case GGML_OP_CONT: return x;
+            case GGML_OP_CONT:
+            case GGML_OP_RESHAPE: return x;
             case GGML_OP_UNARY:
                 switch (op.unary) {
                     case GGML_UNARY_OP_NEG: return b.CreateFNeg(x);
@@ -606,6 +618,7 @@ std::unique_ptr<llvm::Module> fusion_module(const ggml_fusion_program & program,
 
         llvm::Value * inv_vals[GGML_FUSION_MAX_REDUCTIONS]  = {};
         llvm::Value * mean_vals[GGML_FUSION_MAX_REDUCTIONS] = {};
+        std::vector<llvm::Value *> row_scalar_vals(program.count, nullptr);
 
         auto emit_stage_values = [&](int start_stage, int max_stage, llvm::Value * idx, unsigned width,
                                      std::vector<llvm::Value *> & values) {
@@ -614,6 +627,11 @@ std::unique_ptr<llvm::Module> fusion_module(const ggml_fusion_program & program,
                 return width == 1 ? v : b.CreateVectorSplat(width, v);
             };
             std::vector<llvm::Value *> sources(program.inputs, nullptr);
+            auto get_src = [&](int ref) -> llvm::Value * {
+                if (ref < 0) return sources[-1 - ref];
+                if (program.values[ref].row_scalar) return splat(row_scalar_vals[ref]);
+                return values[ref];
+            };
             auto eval_domain = [&](uint8_t d) {
                 for (int k = 0; k < program.inputs; ++k) {
                     if (program.accesses[k].domain == d) {
@@ -622,17 +640,18 @@ std::unique_ptr<llvm::Module> fusion_module(const ggml_fusion_program & program,
                 }
                 for (int j = 0; j < program.count; ++j) {
                     const auto & op = program.values[j];
-                    if (op.domain != d || fusion_is_reduction_value(program, j)) continue;
-                    auto * x = op.src[0] < 0 ? sources[-1 - op.src[0]] : values[op.src[0]];
+                    if (op.domain != d || op.row_scalar || fusion_is_reduction_value(program, j)) continue;
+                    auto * x = get_src(op.src[0]);
                     const bool bin = op.op == GGML_OP_ADD || op.op == GGML_OP_SUB || op.op == GGML_OP_MUL || op.op == GGML_OP_DIV || op.op == GGML_OP_GLU;
-                    auto * y = bin ? (op.src[1] < 0 ? sources[-1 - op.src[1]] : values[op.src[1]]) : nullptr;
+                    auto * y = bin ? get_src(op.src[1]) : nullptr;
                     values[j] = emit_op(op, x, y, width);
                 }
             };
             auto apply_norm = [&](int s) {
                 const int rv = program.reduction.values[s];
                 const auto & op = program.values[rv];
-                auto * x = op.src[0] < 0 ? sources[-1 - op.src[0]] : values[op.src[0]];
+                if (op.row_scalar) return;
+                auto * x = get_src(op.src[0]);
                 if (op.op == GGML_OP_NORM) {
                     values[rv] = b.CreateFMul(b.CreateFSub(x, splat(mean_vals[s])), splat(inv_vals[s]));
                 } else {
@@ -673,6 +692,7 @@ std::unique_ptr<llvm::Module> fusion_module(const ggml_fusion_program & program,
             const auto & rv = program.values[red_val];
             const bool is_ln = rv.op == GGML_OP_NORM;
             const bool is_l2 = rv.op == GGML_OP_L2_NORM;
+            const bool is_sum_bcast = rv.row_scalar;
 
             int start_stage = 0;
             for (int c = r - 1; c >= 1; --c) {
@@ -714,7 +734,7 @@ std::unique_ptr<llvm::Module> fusion_module(const ggml_fusion_program & program,
                 }
             }
             llvm::Value * in_v = rv.src[0] < 0 ? load_input(-1 - rv.src[0], idx_v, fusion_width) : vals_v[rv.src[0]];
-            auto * next_sum_v = b.CreateFAdd(sum_v, b.CreateFMul(in_v, in_v));
+            auto * next_sum_v = b.CreateFAdd(sum_v, is_sum_bcast ? in_v : b.CreateFMul(in_v, in_v));
             llvm::Value * next_sm_v = is_ln ? b.CreateFAdd(sm_v, in_v) : nullptr;
             auto * next_col_v = b.CreateAdd(col_v, b.getInt64(fusion_width));
             auto * vb_end = b.GetInsertBlock();
@@ -759,7 +779,7 @@ std::unique_ptr<llvm::Module> fusion_module(const ggml_fusion_program & program,
                 }
             }
             llvm::Value * in_s = rv.src[0] < 0 ? load_input(-1 - rv.src[0], idx_s, 1) : vals_s[rv.src[0]];
-            auto * next_sum_s = b.CreateFAdd(sum_s, b.CreateFMul(in_s, in_s));
+            auto * next_sum_s = b.CreateFAdd(sum_s, is_sum_bcast ? in_s : b.CreateFMul(in_s, in_s));
             llvm::Value * next_sm_s = is_ln ? b.CreateFAdd(sm_s, in_s) : nullptr;
             auto * next_col_s = b.CreateAdd(col_s, b.getInt64(1));
             auto * sb_end = b.GetInsertBlock();
@@ -769,18 +789,30 @@ std::unique_ptr<llvm::Module> fusion_module(const ggml_fusion_program & program,
             if (is_ln) sm_s->addIncoming(next_sm_s, sb_end);
 
             b.SetInsertPoint(rd);
-            auto * eps = params[rv.param];
-            auto * one = llvm::ConstantFP::get(f32, 1.0f);
-            if (is_ln) {
-                mean_vals[r] = b.CreateFDiv(sm_s, cols_f32);
-                auto * var = b.CreateFSub(b.CreateFDiv(sum_s, cols_f32), b.CreateFMul(mean_vals[r], mean_vals[r]));
-                inv_vals[r] = b.CreateFDiv(one, b.CreateUnaryIntrinsic(llvm::Intrinsic::sqrt, b.CreateFAdd(var, eps)));
-            } else if (is_l2) {
-                auto * eps2 = b.CreateFMul(eps, eps);
-                auto * denom = b.CreateSelect(b.CreateFCmpOGT(sum_s, eps2), sum_s, eps2);
-                inv_vals[r] = b.CreateFDiv(one, b.CreateUnaryIntrinsic(llvm::Intrinsic::sqrt, denom));
+            if (is_sum_bcast) {
+                row_scalar_vals[red_val] = rv.op == GGML_OP_MEAN ? b.CreateFDiv(sum_s, cols_f32) : sum_s;
+                for (int j = 0; j < program.count; ++j) {
+                    const auto & sop = program.values[j];
+                    if (!sop.row_scalar || j == red_val) continue;
+                    auto * sx = row_scalar_vals[sop.src[0]];
+                    const bool sbin = sop.op == GGML_OP_ADD || sop.op == GGML_OP_SUB || sop.op == GGML_OP_MUL || sop.op == GGML_OP_DIV || sop.op == GGML_OP_GLU;
+                    auto * sy = sbin ? row_scalar_vals[sop.src[1]] : nullptr;
+                    row_scalar_vals[j] = emit_op(sop, sx, sy, 1);
+                }
             } else {
-                inv_vals[r] = b.CreateFDiv(one, b.CreateUnaryIntrinsic(llvm::Intrinsic::sqrt, b.CreateFAdd(b.CreateFDiv(sum_s, cols_f32), eps)));
+                auto * eps = params[rv.param];
+                auto * one = llvm::ConstantFP::get(f32, 1.0f);
+                if (is_ln) {
+                    mean_vals[r] = b.CreateFDiv(sm_s, cols_f32);
+                    auto * var = b.CreateFSub(b.CreateFDiv(sum_s, cols_f32), b.CreateFMul(mean_vals[r], mean_vals[r]));
+                    inv_vals[r] = b.CreateFDiv(one, b.CreateUnaryIntrinsic(llvm::Intrinsic::sqrt, b.CreateFAdd(var, eps)));
+                } else if (is_l2) {
+                    auto * eps2 = b.CreateFMul(eps, eps);
+                    auto * denom = b.CreateSelect(b.CreateFCmpOGT(sum_s, eps2), sum_s, eps2);
+                    inv_vals[r] = b.CreateFDiv(one, b.CreateUnaryIntrinsic(llvm::Intrinsic::sqrt, denom));
+                } else {
+                    inv_vals[r] = b.CreateFDiv(one, b.CreateUnaryIntrinsic(llvm::Intrinsic::sqrt, b.CreateFAdd(b.CreateFDiv(sum_s, cols_f32), eps)));
+                }
             }
         }
 
@@ -1087,7 +1119,7 @@ public:
         module->print(stream, nullptr);
         stream.flush();
 
-        const std::string name = "ggml_cpu_fusion_" + fusion_digest("cpu-fusion-v3\n" + target + "\n" + inserted->first + "\n" + ir);
+        const std::string name = "ggml_cpu_fusion_" + fusion_digest("cpu-fusion-v4\n" + target + "\n" + inserted->first + "\n" + ir);
         module->getFunction("ggml_cpu_fusion")->setName(name);
         module->setModuleIdentifier(name);
 

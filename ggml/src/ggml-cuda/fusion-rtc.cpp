@@ -118,7 +118,8 @@ static bool rtc_bind(const ggml_cgraph * graph, int device, const ggml_fusion_re
             const bool scalar_reduction = program.reduction.count > 0 &&
                 program.values[program.reduction.values[0]].op != GGML_OP_RMS_NORM &&
                 program.values[program.reduction.values[0]].op != GGML_OP_L2_NORM &&
-                program.values[program.reduction.values[0]].op != GGML_OP_NORM;
+                program.values[program.reduction.values[0]].op != GGML_OP_NORM &&
+                !program.values[program.reduction.values[0]].row_scalar;
             if (overlaps && (scalar_reduction || output_address != input_address ||
                              !ggml_are_same_layout(output, input) || program.accesses[k].repeat)) {
                 return false;
@@ -168,8 +169,16 @@ static bool rtc_is_norm_op(ggml_op op) {
     return op == GGML_OP_RMS_NORM || op == GGML_OP_L2_NORM || op == GGML_OP_NORM;
 }
 
+static bool rtc_has_row_broadcast(const ggml_fusion_program & program) {
+    return program.reduction.count == 1 &&
+           (program.values[program.reduction.values[0]].op == GGML_OP_SUM_ROWS ||
+            program.values[program.reduction.values[0]].op == GGML_OP_MEAN) &&
+           program.values[program.reduction.values[0]].row_scalar;
+}
+
 static bool rtc_normalizes(const ggml_fusion_program & program) {
-    return program.reduction.count > 0 && rtc_is_norm_op(program.values[program.reduction.values[0]].op);
+    return program.reduction.count > 0 &&
+           (rtc_is_norm_op(program.values[program.reduction.values[0]].op) || rtc_has_row_broadcast(program));
 }
 
 static bool rtc_is_reduction_value(const ggml_fusion_program & program, int j) {
@@ -333,10 +342,11 @@ static std::string rtc_preamble() {
 #endif
 }
 
-static void rtc_instructions(std::string & source, const ggml_fusion_program & program, uint8_t domain) {
+static void rtc_instructions(std::string & source, const ggml_fusion_program & program, uint8_t domain, bool only_row_scalar = false) {
     for (int j = 0; j < program.count; ++j) {
         const auto & instruction = program.values[j];
-        if (instruction.domain != domain || rtc_is_reduction_value(program, j)) {
+        if (instruction.domain != domain || rtc_is_reduction_value(program, j) ||
+            instruction.row_scalar != only_row_scalar) {
             continue;
         }
 
@@ -345,6 +355,7 @@ static void rtc_instructions(std::string & source, const ggml_fusion_program & p
         std::string expression;
         switch (instruction.op) {
             case GGML_OP_CONT:
+            case GGML_OP_RESHAPE:
                 expression = a;
                 break;
             case GGML_OP_ADD:
@@ -756,6 +767,9 @@ static std::string rtc_emit_reduction(const ggml_fusion_program & program, const
         auto emit_apply_norm = [&](int r) {
             const int red_val = program.reduction.values[r];
             const auto & rv = program.values[red_val];
+            if (rv.row_scalar) {
+                return;
+            }
             const std::string in_expr = rtc_value(rv.src[0]);
             if (rv.op == GGML_OP_NORM) {
                 source += "        float v" + std::to_string(red_val) + " = (" + in_expr + " - mean_" + std::to_string(r) + ") * inv_" + std::to_string(r) + ";\n";
@@ -786,8 +800,9 @@ static std::string rtc_emit_reduction(const ggml_fusion_program & program, const
             const auto & rv = program.values[red_val];
             const bool is_ln = rv.op == GGML_OP_NORM;
             const bool is_l2 = rv.op == GGML_OP_L2_NORM;
+            const bool is_sum_bcast = rv.row_scalar;
             const std::string red_in = rtc_value(rv.src[0]);
-            const std::string eps_s = "p" + std::to_string(rv.param);
+            const std::string eps_s = rv.param >= 0 ? ("p" + std::to_string(rv.param)) : "";
 
             int start_stage = 0;
             for (int c = r - 1; c >= 1; --c) {
@@ -841,7 +856,11 @@ static std::string rtc_emit_reduction(const ggml_fusion_program & program, const
                 }
             }
 
-            source += "        sum_" + std::to_string(r) + " = fmaf(" + red_in + ", " + red_in + ", sum_" + std::to_string(r) + ");\n";
+            if (is_sum_bcast) {
+                source += "        sum_" + std::to_string(r) + " += " + red_in + ";\n";
+            } else {
+                source += "        sum_" + std::to_string(r) + " = fmaf(" + red_in + ", " + red_in + ", sum_" + std::to_string(r) + ");\n";
+            }
             if (is_ln) {
                 source += "        sum_m_" + std::to_string(r) + " += " + red_in + ";\n";
             }
@@ -858,7 +877,12 @@ static std::string rtc_emit_reduction(const ggml_fusion_program & program, const
                 }
             }
 
-            if (is_ln) {
+            if (is_sum_bcast) {
+                source += "    float v" + std::to_string(red_val) + ";\n";
+                emit_broadcast_scalar("v" + std::to_string(red_val),
+                    rv.op == GGML_OP_MEAN ? ("sum_" + std::to_string(r) + " / (float)columns") : ("sum_" + std::to_string(r)), "shared");
+                rtc_instructions(source, program, 2, /*only_row_scalar=*/true);
+            } else if (is_ln) {
                 source += "    float mean_" + std::to_string(r) + ", inv_" + std::to_string(r) + ";\n";
                 emit_broadcast_scalar("mean_" + std::to_string(r), "sum_m_" + std::to_string(r) + " / (float)columns", "shared_mean");
                 emit_broadcast_scalar("inv_" + std::to_string(r),
@@ -2401,7 +2425,7 @@ static bool rtc_profitable(const ggml_fusion_program & program, uint64_t n, bool
 
     if (program.reduction.value >= 0) {
         if (rtc_normalizes(program)) {
-            if (program.reduction.count >= 2) {
+            if (program.reduction.count >= 2 || rtc_has_row_broadcast(program)) {
                 return true;
             }
             if (program.count < 3 && program.outputs < 2 && program.values[program.count - 1].op != GGML_OP_SCALE) {
