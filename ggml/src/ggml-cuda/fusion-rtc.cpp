@@ -368,6 +368,51 @@ static void rtc_instructions(std::string & source, const ggml_fusion_program & p
             case GGML_OP_LOG:
                 expression = "logf(" + a + ")";
                 break;
+            case GGML_OP_SIN:
+                expression = "sinf(" + a + ")";
+                break;
+            case GGML_OP_COS:
+                expression = "cosf(" + a + ")";
+                break;
+            case GGML_OP_LEAKY_RELU:
+                expression = "(" + a + " > 0.0f ? " + a + " : p" + std::to_string(instruction.param) + " * " + a + ")";
+                break;
+            case GGML_OP_GLU:
+                switch (instruction.glu) {
+                    case GGML_GLU_OP_REGLU:
+                        expression = "fmaxf(" + a + ", 0.0f) * " + b;
+                        break;
+                    case GGML_GLU_OP_GEGLU:
+                        expression = "(0.5f * " + a + " * (1.0f + tanhf(0.79788456080286535587989211986876f * " + a + " * (1.0f + 0.044715f * " + a + " * " + a + ")))) * " + b;
+                        break;
+                    case GGML_GLU_OP_SWIGLU:
+                        expression = "(" + a + " / (1.0f + expf(-" + a + "))) * " + b;
+                        break;
+                    case GGML_GLU_OP_GEGLU_ERF:
+                        expression = "(" + a + " < -5.5f ? 0.5f * " + a + " * erfcf(-" + a + " * 0.70710678118654752440084436210484f) : 0.5f * " + a + " * (1.0f + erff(" + a + " * 0.70710678118654752440084436210484f))) * " + b;
+                        break;
+                    case GGML_GLU_OP_GEGLU_QUICK:
+                        expression = "(" + a + " / (1.0f + expf(-1.702f * " + a + "))) * " + b;
+                        break;
+                    case GGML_GLU_OP_SWIGLU_OAI: {
+                        const std::string al = "p" + std::to_string(instruction.param);
+                        const std::string lm = "p" + std::to_string(instruction.param + 1);
+                        const std::string g  = "fminf(" + a + ", " + lm + ")";
+                        const std::string u  = "fmaxf(fminf(" + b + ", " + lm + "), -" + lm + ")";
+                        expression = "(" + g + " / (1.0f + expf(-" + g + " * " + al + ")) * (1.0f + " + u + "))";
+                        break;
+                    }
+                    case GGML_GLU_OP_SWIGLU_CLAMP: {
+                        const std::string lm = "p" + std::to_string(instruction.param);
+                        const std::string g  = "fminf(" + a + ", " + lm + ")";
+                        const std::string u  = "fmaxf(fminf(" + b + ", " + lm + "), -" + lm + ")";
+                        expression = "(" + g + " / (1.0f + expf(-" + g + ")) * " + u + ")";
+                        break;
+                    }
+                    default:
+                        GGML_ABORT("unsupported RTC GLU");
+                }
+                break;
             case GGML_OP_CLAMP: {
                 const std::string lower = "p" + std::to_string(instruction.param);
                 const std::string upper = "p" + std::to_string(instruction.param + 1);
@@ -401,8 +446,23 @@ static void rtc_instructions(std::string & source, const ggml_fusion_program & p
                     case GGML_UNARY_OP_SGN:
                         expression = "(" + a + " > 0.0f ? 1.0f : (" + a + " < 0.0f ? -1.0f : 0.0f))";
                         break;
+                    case GGML_UNARY_OP_STEP:
+                        expression = "(" + a + " > 0.0f ? 1.0f : 0.0f)";
+                        break;
                     case GGML_UNARY_OP_EXP:
                         expression = "expf(" + a + ")";
+                        break;
+                    case GGML_UNARY_OP_EXPM1:
+                        expression = "expm1f(" + a + ")";
+                        break;
+                    case GGML_UNARY_OP_ELU:
+                        expression = "(" + a + " > 0.0f ? " + a + " : expm1f(" + a + "))";
+                        break;
+                    case GGML_UNARY_OP_HARDSWISH:
+                        expression = "(" + a + " * fminf(1.0f, fmaxf(0.0f, (" + a + " + 3.0f) / 6.0f)))";
+                        break;
+                    case GGML_UNARY_OP_HARDSIGMOID:
+                        expression = "fminf(1.0f, fmaxf(0.0f, (" + a + " + 3.0f) / 6.0f))";
                         break;
                     case GGML_UNARY_OP_TANH:
                         expression = "tanhf(" + a + ")";
@@ -435,7 +495,8 @@ static void rtc_instructions(std::string & source, const ggml_fusion_program & p
 static bool rtc_parameter_domain(const ggml_fusion_program & program, int slot, uint8_t domain) {
     for (int i = 0; i < program.count; ++i) {
         const auto & value = program.values[i];
-        const int params = rtc_is_norm_op(value.op) ? 1 : 2;
+        const int params = (rtc_is_norm_op(value.op) || value.op == GGML_OP_LEAKY_RELU ||
+                            (value.op == GGML_OP_GLU && value.glu == GGML_GLU_OP_SWIGLU_CLAMP)) ? 1 : 2;
         if (value.domain == domain && value.param >= 0 && slot >= value.param && slot < value.param + params) {
             return true;
         }
@@ -451,7 +512,7 @@ static std::string rtc_reduce_signature(const ggml_fusion_program & program, con
         source += "float * partial";
     } else {
         for (int k = 0; k < program.outputs; ++k) {
-            source += (k ? ", " : "") + std::string("float * out") + std::to_string(k);
+            source += (k ? ", " : "") + std::string(rtc_type(program.stores[k].type)) + " * out" + std::to_string(k);
         }
     }
 
@@ -490,7 +551,7 @@ static uint32_t rtc_normalization_width(const ggml_fusion_program & program, con
             continue;
         }
 
-        if (access.nb[0] != sizeof(float)) {
+        if (access.nb[0] != ggml_type_size(access.type)) {
             return 1;
         }
 
@@ -515,7 +576,8 @@ static void rtc_reduce_loads(std::string & source, const ggml_fusion_program & p
             continue;
         }
 
-        std::string offset = "i * 4ULL";
+        const size_t elem_bytes = ggml_type_size(access.type);
+        std::string offset = "i * " + std::to_string(elem_bytes) + "ULL";
         if (program.indexed && !rtc_flat_access(access)) {
             offset = "0ULL";
             uint64_t divisor = 1;
@@ -541,9 +603,15 @@ static void rtc_reduce_loads(std::string & source, const ggml_fusion_program & p
         }
 
         const bool broadcast = width > 1 && !rtc_flat_access(access) && access.ne[0] == 1;
-        const std::string type = width == 1 || broadcast ? "float" : rtc_vector_type(GGML_TYPE_F32);
-        const std::string name = width == 1 ? "x" : "a";
-        source += "        " + type + " " + name + std::to_string(k) + " = *(const " + type + " *)(in" + std::to_string(k) + " + " + offset + ");\n";
+        const std::string scalar_type = rtc_type(access.type);
+        if (width == 1 || broadcast) {
+            const std::string name = width == 1 ? "x" : "a";
+            const std::string load_expr = "*(const " + scalar_type + " *)(in" + std::to_string(k) + " + " + offset + ")";
+            source += "        float " + name + std::to_string(k) + " = " + (access.type == GGML_TYPE_F32 ? load_expr : "(float)(" + load_expr + ")") + ";\n";
+        } else {
+            const std::string vtype = rtc_vector_type(access.type);
+            source += "        " + vtype + " a" + std::to_string(k) + " = *(const " + vtype + " *)(in" + std::to_string(k) + " + " + offset + ");\n";
+        }
     }
 }
 
@@ -590,12 +658,24 @@ static std::string rtc_emit_reduction(const ggml_fusion_program & program, const
     source += rtc_reduce_signature(program, kernel_name, two_stage ? 1 : 0);
     const uint32_t vector_width = rtc_normalizes(program) ? rtc_normalization_width(program, schedule) : 1;
     if (vector_width > 1) {
+        for (ggml_type t : { GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16 }) {
+            bool used = (t == GGML_TYPE_F32);
+            for (int k = 0; !used && k < program.inputs; ++k) {
+                used |= program.accesses[k].type == t;
+            }
+            for (int k = 0; !used && k < program.outputs; ++k) {
+                used |= program.stores[k].type == t;
+            }
+            if (!used) {
+                continue;
+            }
 #ifdef GGML_USE_HIP
-        source += "    typedef float " + rtc_vector_type(GGML_TYPE_F32) + " __attribute__((ext_vector_type(" +
-            std::to_string(vector_width) + "), aligned(4), may_alias));\n";
+            source += "    typedef " + std::string(rtc_type(t)) + " " + rtc_vector_type(t) + " __attribute__((ext_vector_type(" +
+                std::to_string(vector_width) + "), aligned(" + std::to_string(ggml_type_size(t)) + "), may_alias));\n";
 #else
-        source += "    typedef rtc_vec<float, " + std::to_string(vector_width) + "> " + rtc_vector_type(GGML_TYPE_F32) + ";\n";
+            source += "    typedef rtc_vec<" + std::string(rtc_type(t)) + ", " + std::to_string(vector_width) + "> " + rtc_vector_type(t) + ";\n";
 #endif
+        }
     }
     if (!wave_only) {
         source += "    __shared__ float row_shared[8 * " + tile + "];\n"
@@ -646,7 +726,8 @@ static std::string rtc_emit_reduction(const ggml_fusion_program & program, const
             }
             int found_out = -1;
             for (int o = 0; o < program.outputs; ++o) {
-                if (program.roots[o] == red_src && program.stores[o].domain == uint8_t(r + 1)) {
+                if (program.roots[o] == red_src && program.stores[o].domain == uint8_t(r + 1) &&
+                    program.stores[o].type == GGML_TYPE_F32) {
                     found_out = o;
                     break;
                 }
@@ -660,7 +741,7 @@ static std::string rtc_emit_reduction(const ggml_fusion_program & program, const
                     continue;
                 }
                 const auto & val = program.values[j];
-                const int nsrc = (val.op == GGML_OP_ADD || val.op == GGML_OP_SUB || val.op == GGML_OP_MUL || val.op == GGML_OP_DIV) ? 2 : 1;
+                const int nsrc = (val.op == GGML_OP_ADD || val.op == GGML_OP_SUB || val.op == GGML_OP_MUL || val.op == GGML_OP_DIV || val.op == GGML_OP_GLU) ? 2 : 1;
                 for (int s = 0; s < nsrc; ++s) {
                     if (val.src[s] >= 0 && program.values[val.src[s]].domain <= uint8_t(r + 1)) {
                         clean = false;
@@ -737,7 +818,9 @@ static std::string rtc_emit_reduction(const ggml_fusion_program & program, const
                 if (r == 1) {
                     for (int o = 0; o < program.outputs; ++o) {
                         if (program.stores[o].domain == 1) {
-                            source += "        out" + std::to_string(o) + "[i] = v" + std::to_string(program.roots[o]) + ";\n";
+                            const std::string v = "v" + std::to_string(program.roots[o]);
+                            source += "        out" + std::to_string(o) + "[i] = " +
+                                (program.stores[o].type == GGML_TYPE_F32 ? v : "(" + std::string(rtc_type(program.stores[o].type)) + ")(" + v + ")") + ";\n";
                         }
                     }
                 }
@@ -751,7 +834,9 @@ static std::string rtc_emit_reduction(const ggml_fusion_program & program, const
             if (r >= 1) {
                 for (int o = 0; o < program.outputs; ++o) {
                     if (program.stores[o].domain == uint8_t(r + 1)) {
-                        source += "        out" + std::to_string(o) + "[i] = v" + std::to_string(program.roots[o]) + ";\n";
+                        const std::string v = "v" + std::to_string(program.roots[o]);
+                        source += "        out" + std::to_string(o) + "[i] = " +
+                            (program.stores[o].type == GGML_TYPE_F32 ? v : "(" + std::string(rtc_type(program.stores[o].type)) + ")(" + v + ")") + ";\n";
                     }
                 }
             }
@@ -815,7 +900,7 @@ static std::string rtc_emit_reduction(const ggml_fusion_program & program, const
                 }
                 for (int o = 0; o < program.outputs; ++o) {
                     if (output_stored_in_final(o)) {
-                        source += "        " + rtc_vector_type(GGML_TYPE_F32) + " b" + std::to_string(o) + ";\n";
+                        source += "        " + rtc_vector_type(program.stores[o].type) + " b" + std::to_string(o) + ";\n";
                     }
                 }
                 source += "        #pragma unroll\n"
@@ -823,8 +908,10 @@ static std::string rtc_emit_reduction(const ggml_fusion_program & program, const
                 auto unpack_domain = [&](uint8_t d) {
                     for (int k = 0; k < program.inputs; ++k) {
                         if (program.accesses[k].domain == d) {
-                            source += "        float x" + std::to_string(k) + " = a" + std::to_string(k) +
-                                (!rtc_flat_access(program.accesses[k]) && program.accesses[k].ne[0] == 1 ? "" : "[lane]") + ";\n";
+                            const bool bcast = !rtc_flat_access(program.accesses[k]) && program.accesses[k].ne[0] == 1;
+                            const std::string elem = "a" + std::to_string(k) + (bcast ? "" : "[lane]");
+                            source += "        float x" + std::to_string(k) + " = " +
+                                (bcast || program.accesses[k].type == GGML_TYPE_F32 ? elem : "(float)(" + elem + ")") + ";\n";
                         }
                     }
                 };
@@ -847,13 +934,15 @@ static std::string rtc_emit_reduction(const ggml_fusion_program & program, const
                 }
                 for (int o = 0; o < program.outputs; ++o) {
                     if (output_stored_in_final(o)) {
-                        source += "        b" + std::to_string(o) + "[lane] = v" + std::to_string(program.roots[o]) + ";\n";
+                        const std::string v = "v" + std::to_string(program.roots[o]);
+                        source += "        b" + std::to_string(o) + "[lane] = " +
+                            (program.stores[o].type == GGML_TYPE_F32 ? v : "(" + std::string(rtc_type(program.stores[o].type)) + ")(" + v + ")") + ";\n";
                     }
                 }
                 source += "        }\n";
                 for (int o = 0; o < program.outputs; ++o) {
                     if (output_stored_in_final(o)) {
-                        source += "        *(" + rtc_vector_type(GGML_TYPE_F32) + " *)(out" + std::to_string(o) + " + i) = b" + std::to_string(o) + ";\n";
+                        source += "        *(" + rtc_vector_type(program.stores[o].type) + " *)(out" + std::to_string(o) + " + i) = b" + std::to_string(o) + ";\n";
                     }
                 }
             } else {
@@ -876,7 +965,9 @@ static std::string rtc_emit_reduction(const ggml_fusion_program & program, const
                 }
                 for (int o = 0; o < program.outputs; ++o) {
                     if (output_stored_in_final(o)) {
-                        source += "        out" + std::to_string(o) + "[i] = v" + std::to_string(program.roots[o]) + ";\n";
+                        const std::string v = "v" + std::to_string(program.roots[o]);
+                        source += "        out" + std::to_string(o) + "[i] = " +
+                            (program.stores[o].type == GGML_TYPE_F32 ? v : "(" + std::string(rtc_type(program.stores[o].type)) + ")(" + v + ")") + ";\n";
                     }
                 }
             }

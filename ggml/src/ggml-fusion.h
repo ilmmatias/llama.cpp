@@ -23,6 +23,7 @@ struct ggml_fusion_access {
 struct ggml_fusion_value {
     ggml_op op = GGML_OP_NONE;
     ggml_unary_op unary = GGML_UNARY_OP_NEG;
+    ggml_glu_op glu = GGML_GLU_OP_REGLU;
     ggml_type type = GGML_TYPE_F32;
     int src[2] = {0, 0};
     int param = -1;

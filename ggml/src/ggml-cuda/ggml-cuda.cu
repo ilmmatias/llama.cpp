@@ -7862,6 +7862,15 @@ static int ggml_cuda_try_fuse_fork(ggml_backend_cuda_context * cuda_ctx, ggml_cg
         }
     }
 
+#ifdef GGML_HIP_RTC
+    if (node->op == GGML_OP_UNARY) {
+        const int skipped = ggml_cuda_rtc_fusion_try(*cuda_ctx, cgraph, i, allow_compile, 3);
+        if (skipped) {
+            return skipped;
+        }
+    }
+#endif
+
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL }, { GGML_UNARY_OP_SILU }) ||
         ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL }, { GGML_UNARY_OP_SIGMOID }) ||
         ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL }, { GGML_UNARY_OP_SOFTPLUS })) {
@@ -7904,6 +7913,15 @@ static int ggml_cuda_try_fuse_fork(ggml_backend_cuda_context * cuda_ctx, ggml_cg
             return softcap_relu_sqr_skip;
         }
     }
+
+#ifdef GGML_HIP_RTC
+    if (node->op == GGML_OP_SCALE) {
+        const int skipped = ggml_cuda_rtc_fusion_try(*cuda_ctx, cgraph, i, allow_compile, 4);
+        if (skipped) {
+            return skipped;
+        }
+    }
+#endif
 
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE }, { GGML_UNARY_OP_TANH })) {
 #ifdef GGML_HIP_RTC

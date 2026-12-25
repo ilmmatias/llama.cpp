@@ -61,10 +61,14 @@ bool fusion_supported_op(ggml_op op, ggml_unary_op unary) {
         case GGML_OP_SUB:
         case GGML_OP_MUL:
         case GGML_OP_DIV:
+        case GGML_OP_GLU:
         case GGML_OP_SCALE:
         case GGML_OP_SQR:
         case GGML_OP_SQRT:
         case GGML_OP_LOG:
+        case GGML_OP_SIN:
+        case GGML_OP_COS:
+        case GGML_OP_LEAKY_RELU:
         case GGML_OP_CLAMP:
         case GGML_OP_CONT:
         case GGML_OP_RMS_NORM:
@@ -74,7 +78,9 @@ bool fusion_supported_op(ggml_op op, ggml_unary_op unary) {
         case GGML_OP_UNARY:
             return unary == GGML_UNARY_OP_NEG || unary == GGML_UNARY_OP_ABS || unary == GGML_UNARY_OP_RELU ||
                    unary == GGML_UNARY_OP_SILU || unary == GGML_UNARY_OP_SIGMOID || unary == GGML_UNARY_OP_SOFTPLUS ||
-                   unary == GGML_UNARY_OP_SGN || unary == GGML_UNARY_OP_EXP || unary == GGML_UNARY_OP_TANH ||
+                   unary == GGML_UNARY_OP_SGN || unary == GGML_UNARY_OP_STEP || unary == GGML_UNARY_OP_EXP ||
+                   unary == GGML_UNARY_OP_EXPM1 || unary == GGML_UNARY_OP_ELU || unary == GGML_UNARY_OP_HARDSWISH ||
+                   unary == GGML_UNARY_OP_HARDSIGMOID || unary == GGML_UNARY_OP_TANH ||
                    unary == GGML_UNARY_OP_GELU || unary == GGML_UNARY_OP_GELU_ERF || unary == GGML_UNARY_OP_GELU_QUICK;
         default:
             return false;
@@ -331,6 +337,62 @@ std::unique_ptr<llvm::Module> fusion_module(const ggml_fusion_program & program,
             case GGML_OP_SQR:  return b.CreateFMul(x, x);
             case GGML_OP_SQRT: return b.CreateUnaryIntrinsic(llvm::Intrinsic::sqrt, x);
             case GGML_OP_LOG:  return emit_unary_libm("logf", x, width);
+            case GGML_OP_SIN:  return emit_unary_libm("sinf", x, width);
+            case GGML_OP_COS:  return emit_unary_libm("cosf", x, width);
+            case GGML_OP_LEAKY_RELU: {
+                auto * zero = llvm::Constant::getNullValue(value_type);
+                return b.CreateSelect(b.CreateFCmpOGT(x, zero), x, b.CreateFMul(splat(params[op.param]), x));
+            }
+            case GGML_OP_GLU: {
+                auto * zero = llvm::Constant::getNullValue(value_type);
+                switch (op.glu) {
+                    case GGML_GLU_OP_REGLU:
+                        return b.CreateFMul(b.CreateSelect(b.CreateFCmpOGT(x, zero), x, zero), y);
+                    case GGML_GLU_OP_GEGLU: {
+                        auto * x2 = b.CreateFMul(x, x);
+                        auto * inner = b.CreateFMul(fconst(0.79788456080286535587989211986876f),
+                            b.CreateFMul(x, b.CreateFAdd(fconst(1.0f), b.CreateFMul(fconst(0.044715f), x2))));
+                        auto * g = b.CreateFMul(b.CreateFMul(fconst(0.5f), x), b.CreateFAdd(fconst(1.0f), emit_unary_libm("tanhf", inner, width)));
+                        return b.CreateFMul(g, y);
+                    }
+                    case GGML_GLU_OP_SWIGLU: {
+                        auto * e = emit_unary_libm("expf", b.CreateFNeg(x), width);
+                        return b.CreateFMul(b.CreateFDiv(x, b.CreateFAdd(fconst(1.0f), e)), y);
+                    }
+                    case GGML_GLU_OP_GEGLU_ERF: {
+                        auto * s = fconst(0.70710678118654752440084436210484f);
+                        auto * pos = b.CreateFMul(b.CreateFMul(fconst(0.5f), x),
+                            b.CreateFAdd(fconst(1.0f), emit_unary_libm("erff", b.CreateFMul(x, s), width)));
+                        auto * neg = b.CreateFMul(b.CreateFMul(fconst(0.5f), x),
+                            emit_unary_libm("erfcf", b.CreateFMul(b.CreateFNeg(x), s), width));
+                        return b.CreateFMul(b.CreateSelect(b.CreateFCmpOLT(x, fconst(-5.5f)), neg, pos), y);
+                    }
+                    case GGML_GLU_OP_GEGLU_QUICK: {
+                        auto * e = emit_unary_libm("expf", b.CreateFMul(fconst(-1.702f), x), width);
+                        return b.CreateFMul(b.CreateFDiv(x, b.CreateFAdd(fconst(1.0f), e)), y);
+                    }
+                    case GGML_GLU_OP_SWIGLU_OAI: {
+                        auto * alpha = splat(params[op.param]);
+                        auto * lim   = splat(params[op.param + 1]);
+                        auto * nlim  = b.CreateFNeg(lim);
+                        auto * gx = b.CreateSelect(b.CreateFCmpOLT(x, lim), x, lim);
+                        auto * uy = b.CreateSelect(b.CreateFCmpOLT(y, lim), y, lim);
+                        uy = b.CreateSelect(b.CreateFCmpOGT(uy, nlim), uy, nlim);
+                        auto * e = emit_unary_libm("expf", b.CreateFMul(b.CreateFNeg(gx), alpha), width);
+                        return b.CreateFMul(b.CreateFDiv(gx, b.CreateFAdd(fconst(1.0f), e)), b.CreateFAdd(fconst(1.0f), uy));
+                    }
+                    case GGML_GLU_OP_SWIGLU_CLAMP: {
+                        auto * lim  = splat(params[op.param]);
+                        auto * nlim = b.CreateFNeg(lim);
+                        auto * gx = b.CreateSelect(b.CreateFCmpOLT(x, lim), x, lim);
+                        auto * uy = b.CreateSelect(b.CreateFCmpOLT(y, lim), y, lim);
+                        uy = b.CreateSelect(b.CreateFCmpOGT(uy, nlim), uy, nlim);
+                        auto * e = emit_unary_libm("expf", b.CreateFNeg(gx), width);
+                        return b.CreateFMul(b.CreateFDiv(gx, b.CreateFAdd(fconst(1.0f), e)), uy);
+                    }
+                    default: GGML_ABORT("unsupported CPU fusion GLU op");
+                }
+            }
             case GGML_OP_CONT: return x;
             case GGML_OP_UNARY:
                 switch (op.unary) {
@@ -346,7 +408,29 @@ std::unique_ptr<llvm::Module> fusion_module(const ggml_fusion_program & program,
                         auto * pos1 = fconst(1.0f);
                         return b.CreateSelect(b.CreateFCmpOGT(x, zero), pos1, b.CreateSelect(b.CreateFCmpOLT(x, zero), neg1, zero));
                     }
+                    case GGML_UNARY_OP_STEP: {
+                        auto * zero = llvm::Constant::getNullValue(value_type);
+                        return b.CreateSelect(b.CreateFCmpOGT(x, zero), fconst(1.0f), zero);
+                    }
                     case GGML_UNARY_OP_EXP: return emit_unary_libm("expf", x, width);
+                    case GGML_UNARY_OP_EXPM1: return emit_unary_libm("expm1f", x, width);
+                    case GGML_UNARY_OP_ELU: {
+                        auto * zero = llvm::Constant::getNullValue(value_type);
+                        return b.CreateSelect(b.CreateFCmpOGT(x, zero), x, emit_unary_libm("expm1f", x, width));
+                    }
+                    case GGML_UNARY_OP_HARDSIGMOID: {
+                        auto * zero = llvm::Constant::getNullValue(value_type);
+                        auto * t = b.CreateFDiv(b.CreateFAdd(x, fconst(3.0f)), fconst(6.0f));
+                        t = b.CreateSelect(b.CreateFCmpOGT(t, zero), t, zero);
+                        return b.CreateSelect(b.CreateFCmpOLT(t, fconst(1.0f)), t, fconst(1.0f));
+                    }
+                    case GGML_UNARY_OP_HARDSWISH: {
+                        auto * zero = llvm::Constant::getNullValue(value_type);
+                        auto * t = b.CreateFDiv(b.CreateFAdd(x, fconst(3.0f)), fconst(6.0f));
+                        t = b.CreateSelect(b.CreateFCmpOGT(t, zero), t, zero);
+                        t = b.CreateSelect(b.CreateFCmpOLT(t, fconst(1.0f)), t, fconst(1.0f));
+                        return b.CreateFMul(x, t);
+                    }
                     case GGML_UNARY_OP_TANH: return emit_unary_libm("tanhf", x, width);
                     case GGML_UNARY_OP_SIGMOID: {
                         auto * e = emit_unary_libm("expf", b.CreateFNeg(x), width);
@@ -498,7 +582,7 @@ std::unique_ptr<llvm::Module> fusion_module(const ggml_fusion_program & program,
             for (int j = 0; j < program.count && clean; ++j) {
                 if (j == red_val || program.values[j].domain <= uint8_t(r + 1)) continue;
                 const auto & val = program.values[j];
-                const int nsrc = (val.op == GGML_OP_ADD || val.op == GGML_OP_SUB || val.op == GGML_OP_MUL || val.op == GGML_OP_DIV) ? 2 : 1;
+                const int nsrc = (val.op == GGML_OP_ADD || val.op == GGML_OP_SUB || val.op == GGML_OP_MUL || val.op == GGML_OP_DIV || val.op == GGML_OP_GLU) ? 2 : 1;
                 for (int s = 0; s < nsrc; ++s) {
                     if (val.src[s] >= 0 && program.values[val.src[s]].domain <= uint8_t(r + 1)) {
                         clean = false;
@@ -540,7 +624,7 @@ std::unique_ptr<llvm::Module> fusion_module(const ggml_fusion_program & program,
                     const auto & op = program.values[j];
                     if (op.domain != d || fusion_is_reduction_value(program, j)) continue;
                     auto * x = op.src[0] < 0 ? sources[-1 - op.src[0]] : values[op.src[0]];
-                    const bool bin = op.op == GGML_OP_ADD || op.op == GGML_OP_SUB || op.op == GGML_OP_MUL || op.op == GGML_OP_DIV;
+                    const bool bin = op.op == GGML_OP_ADD || op.op == GGML_OP_SUB || op.op == GGML_OP_MUL || op.op == GGML_OP_DIV || op.op == GGML_OP_GLU;
                     auto * y = bin ? (op.src[1] < 0 ? sources[-1 - op.src[1]] : values[op.src[1]]) : nullptr;
                     values[j] = emit_op(op, x, y, width);
                 }
@@ -783,7 +867,7 @@ std::unique_ptr<llvm::Module> fusion_module(const ggml_fusion_program & program,
         for (int i = 0; i < program.count; ++i) {
             const auto & op = program.values[i];
             auto * x = source(op.src[0]);
-            const bool bin = op.op == GGML_OP_ADD || op.op == GGML_OP_SUB || op.op == GGML_OP_MUL || op.op == GGML_OP_DIV;
+            const bool bin = op.op == GGML_OP_ADD || op.op == GGML_OP_SUB || op.op == GGML_OP_MUL || op.op == GGML_OP_DIV || op.op == GGML_OP_GLU;
             auto * y = bin ? source(op.src[1]) : nullptr;
             values.push_back(emit_op(op, x, y, width));
         }
@@ -1003,7 +1087,7 @@ public:
         module->print(stream, nullptr);
         stream.flush();
 
-        const std::string name = "ggml_cpu_fusion_" + fusion_digest("cpu-fusion-v2\n" + target + "\n" + inserted->first + "\n" + ir);
+        const std::string name = "ggml_cpu_fusion_" + fusion_digest("cpu-fusion-v3\n" + target + "\n" + inserted->first + "\n" + ir);
         module->getFunction("ggml_cpu_fusion")->setName(name);
         module->setModuleIdentifier(name);
 
