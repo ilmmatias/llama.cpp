@@ -323,13 +323,32 @@ void llama_model_hy_v4_flash::load_arch_tensors(llama_model_loader &) {
                 layer.ffn_routed_up   = create_tensor(tn(LLM_TENSOR_FFN_ROUTED_UP,   "weight", i), {n_embd_latent, n_embd}, flags);
             }
 
-            layer.ffn_gate_exps = create_tensor(tn(LLM_TENSOR_FFN_GATE_EXPS, "weight", i), {n_embd_latent, n_ff_exp,      n_expert}, flags);
-            layer.ffn_up_exps   = create_tensor(tn(LLM_TENSOR_FFN_UP_EXPS,   "weight", i), {n_embd_latent, n_ff_exp,      n_expert}, flags);
-            layer.ffn_down_exps = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", i), {n_ff_exp,      n_embd_latent, n_expert}, flags);
+            if (flags & TENSOR_SKIP) {
+                const int skip = TENSOR_NOT_REQUIRED | TENSOR_SKIP;
+                create_tensor(tn(LLM_TENSOR_FFN_GATE_UP_EXPS,  "weight", i), {n_embd_latent, n_ff_exp * 2, n_expert}, skip | TENSOR_SKIP_IF_VIRTUAL);
+                create_tensor(tn(LLM_TENSOR_FFN_GATE_EXPS,     "weight", i), {n_embd_latent, n_ff_exp,     n_expert}, skip);
+                create_tensor(tn(LLM_TENSOR_FFN_UP_EXPS,       "weight", i), {n_embd_latent, n_ff_exp,     n_expert}, skip);
+                create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS,     "weight", i), {n_ff_exp,      n_embd_latent, n_expert}, skip);
 
-            layer.ffn_gate_shexp = create_tensor(tn(LLM_TENSOR_FFN_GATE_SHEXP, "weight", i), {n_embd, n_ff_exp * n_expert_shared}, flags);
-            layer.ffn_down_shexp = create_tensor(tn(LLM_TENSOR_FFN_DOWN_SHEXP, "weight", i), {n_ff_exp * n_expert_shared, n_embd}, flags);
-            layer.ffn_up_shexp   = create_tensor(tn(LLM_TENSOR_FFN_UP_SHEXP,   "weight", i), {n_embd, n_ff_exp * n_expert_shared}, flags);
+                create_tensor(tn(LLM_TENSOR_FFN_GATE_UP_SHEXP, "weight", i), {n_embd, n_ff_exp * n_expert_shared * 2}, skip | TENSOR_SKIP_IF_VIRTUAL);
+                create_tensor(tn(LLM_TENSOR_FFN_GATE_SHEXP,    "weight", i), {n_embd, n_ff_exp * n_expert_shared},     skip);
+                create_tensor(tn(LLM_TENSOR_FFN_UP_SHEXP,      "weight", i), {n_embd, n_ff_exp * n_expert_shared},     skip);
+                create_tensor(tn(LLM_TENSOR_FFN_DOWN_SHEXP,    "weight", i), {n_ff_exp * n_expert_shared, n_embd},     skip);
+            } else {
+                layer.ffn_gate_up_exps = create_tensor(tn(LLM_TENSOR_FFN_GATE_UP_EXPS, "weight", i), {n_embd_latent, n_ff_exp * 2, n_expert}, flags | TENSOR_NOT_REQUIRED | TENSOR_SKIP_IF_VIRTUAL);
+                if (!layer.ffn_gate_up_exps) {
+                    layer.ffn_gate_exps = create_tensor(tn(LLM_TENSOR_FFN_GATE_EXPS, "weight", i), {n_embd_latent, n_ff_exp, n_expert}, flags);
+                    layer.ffn_up_exps   = create_tensor(tn(LLM_TENSOR_FFN_UP_EXPS,   "weight", i), {n_embd_latent, n_ff_exp, n_expert}, flags);
+                }
+                layer.ffn_down_exps = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", i), {n_ff_exp, n_embd_latent, n_expert}, flags);
+
+                layer.ffn_gate_up_shexp = create_tensor(tn(LLM_TENSOR_FFN_GATE_UP_SHEXP, "weight", i), {n_embd, n_ff_exp * n_expert_shared * 2}, flags | TENSOR_NOT_REQUIRED | TENSOR_SKIP_IF_VIRTUAL);
+                if (!layer.ffn_gate_up_shexp) {
+                    layer.ffn_gate_shexp = create_tensor(tn(LLM_TENSOR_FFN_GATE_SHEXP, "weight", i), {n_embd, n_ff_exp * n_expert_shared}, flags);
+                    layer.ffn_up_shexp   = create_tensor(tn(LLM_TENSOR_FFN_UP_SHEXP,   "weight", i), {n_embd, n_ff_exp * n_expert_shared}, flags);
+                }
+                layer.ffn_down_shexp = create_tensor(tn(LLM_TENSOR_FFN_DOWN_SHEXP, "weight", i), {n_ff_exp * n_expert_shared, n_embd}, flags);
+            }
         }
     }
 }
@@ -987,7 +1006,8 @@ ggml_tensor * llama_model_hy_v4_flash::graph::build_latent_moe(
             hparams.expert_weights_scale,
             (llama_expert_gating_func_type) hparams.expert_gating_func,
             il,
-            logits);
+            logits,
+            layer.ffn_gate_up_exps);
     cb(moe_out, "ffn_moe_out", il);
 
     if (layer.ffn_routed_up) {
@@ -999,7 +1019,8 @@ ggml_tensor * llama_model_hy_v4_flash::graph::build_latent_moe(
             layer.ffn_up_shexp,   NULL,
             layer.ffn_gate_shexp, NULL,
             layer.ffn_down_shexp, NULL,
-            NULL, LLM_FFN_SILU, LLM_FFN_PAR, il);
+            NULL, LLM_FFN_SILU, LLM_FFN_PAR, il,
+            layer.ffn_gate_up_shexp);
     cb(shexp, "ffn_shexp", il);
 
     return ggml_add(ctx0, moe_out, shexp);

@@ -27,6 +27,7 @@ class HYV4FlashModel(HYV4Model):
 
     # the draft block is exported under block ids past the trunk, which skip_mtp would drop
     skip_mtp = False
+    supports_mtp_export = True
 
     # dropped subsystems, see the class docstring
     DROP_PREFIXES = ("vit.", "model.dfly_layers.")
@@ -66,7 +67,14 @@ class HYV4FlashModel(HYV4Model):
         name = item[0]
         if name.startswith(cls.DROP_PREFIXES) or any(s in name for s in cls.DROP_SUBSTRINGS):
             return None
-        if name.startswith("model.mtp_layers."):
+        is_mtp = name.startswith("model.mtp_layers.")
+        if is_mtp and cls.no_mtp:
+            return None
+        if cls.mtp_only and not is_mtp and name not in (
+            "model.embed_tokens.weight", "model.norm.weight", "lm_head.weight",
+        ):
+            return None
+        if is_mtp:
             # hy_v4 drops the draft block; this model exports it, so skip that filter
             return super(HYV4Model, cls).filter_tensors(item)
         return super().filter_tensors(item)
@@ -89,7 +97,9 @@ class HYV4FlashModel(HYV4Model):
     # Engram: one n-gram hash module per Engram layer, all buckets in one table as in deepseek41
 
     def _engram_enabled(self) -> bool:
-        # engram_enable is optional, a False turns Engram off
+        # engram_enable is optional, a False turns Engram off; --mtp exports only the draft block
+        if getattr(self, "mtp_only", False):
+            return False
         return bool(self.hparams.get("engram_enable", True)) and bool(self.hparams.get("engram_layer_ids"))
 
     def _engram_ids(self) -> list[int]:
@@ -379,7 +389,7 @@ class HYV4FlashModel(HYV4Model):
         """Which layers own a k-pool indexer: the sparse ones. The config indexer_types marks every layer."""
         if not self._indexer_enabled():
             return None
-        n_all = self.hparams["num_hidden_layers"] + self._n_nextn()
+        n_all = self.hparams["num_hidden_layers"] + (0 if getattr(self, "no_mtp", False) else self._n_nextn())
         return [self._layer_type_of(i) == "sparse_attention" for i in range(n_all)]
 
     def prepare_tensors(self):
@@ -387,7 +397,7 @@ class HYV4FlashModel(HYV4Model):
         self.hparams["num_key_value_heads"] = self.hparams["num_attention_heads"]
 
         is_full = self.indexer_is_full()
-        if is_full is not None:
+        if is_full is not None and not self.ple_only:
             want = set(self.INDEXER_MAP)
             n_layer = self.hparams["num_hidden_layers"]
             present: dict[int, set[str]] = {}
@@ -401,6 +411,8 @@ class HYV4FlashModel(HYV4Model):
                 elif head.startswith("model.mtp_layers."):
                     present.setdefault(n_layer + int(head.split(".")[2]), set()).add(tail)
             for il, expect in enumerate(is_full):
+                if getattr(self, "mtp_only", False) and il < n_layer:
+                    continue
                 seen = present.get(il, set())
                 if expect and seen != want:
                     raise ValueError(
@@ -417,9 +429,10 @@ class HYV4FlashModel(HYV4Model):
         if self._engram_enabled():
             T = gguf.MODEL_TENSOR
             want = {self.format_tensor_name(T.PER_LAYER_TOKEN_EMBD)}
-            for i in self._engram_ids():
-                for t in (T.ENGRAM_KV, T.ENGRAM_KV_B, T.ENGRAM_GATE, T.ENGRAM_LOOKUP_NORM, T.ENGRAM_HC_SCALE, T.ENGRAM_PRE_GAMMA):
-                    want.add(self.format_tensor_name(t, i - 1))
+            if not self.ple_only:
+                for i in self._engram_ids():
+                    for t in (T.ENGRAM_KV, T.ENGRAM_KV_B, T.ENGRAM_GATE, T.ENGRAM_LOOKUP_NORM, T.ENGRAM_HC_SCALE, T.ENGRAM_PRE_GAMMA):
+                        want.add(self.format_tensor_name(t, i - 1))
             if want - self._engram_done:
                 raise ValueError(f"HY_V4_FLASH: incomplete Engram tensors {sorted(want - self._engram_done)}")
 
@@ -497,6 +510,12 @@ class HYV4FlashModel(HYV4Model):
 
     def _write_engram_tables(self, tables: list[torch.Tensor]) -> None:
         # the concatenated tables are ~127 GB in BF16, so they are streamed one table at a time as deepseek41 does
+        name = self.format_tensor_name(gguf.MODEL_TENSOR.PER_LAYER_TOKEN_EMBD)
+        if (self.ple_only or self.no_ple) and not self._include_ple_tensor(name):
+            # --no-ple: record presence of PLE for validation, skip streaming the table
+            self._engram_done.add(name)
+            return
+
         f32 = self.ftype == gguf.LlamaFileType.ALL_F32
         dim = tables[0].shape[1]
         if any(t.shape[1] != dim for t in tables):
@@ -514,7 +533,6 @@ class HYV4FlashModel(HYV4Model):
 
         qt = gguf.GGMLQuantizationType.F32 if f32 else gguf.GGMLQuantizationType.BF16
         data = cast(np.ndarray, _StreamedBytes((n_rows, dim * (4 if f32 else 2)), chunks))
-        name = self.format_tensor_name(gguf.MODEL_TENSOR.PER_LAYER_TOKEN_EMBD)
         self.gguf_writer.add_tensor(name, data, raw_dtype=qt)
         self._engram_done.add(name)
 
@@ -526,6 +544,11 @@ class HYV4FlashModel(HYV4Model):
     }
 
     def modify_tensors(self, data_torch: torch.Tensor, name: str, bid: int | None) -> Iterable[tuple[str, torch.Tensor]]:
+        if self.ple_only:
+            if name.endswith(".engram_layer.multi_head_embedding.embedding.weight") and self._engram_enabled():
+                yield from self._engram_modify(data_torch, name, bid)
+            return
+
         if name.startswith("model.mtp_layers."):
             if not self._n_nextn() or getattr(self, "no_mtp", False):
                 return
@@ -583,6 +606,15 @@ class HYV4FlashModel(HYV4Model):
             tn = self.format_tensor_name
             yield from ModelBase.modify_tensors(self, k_b, tn(gguf.MODEL_TENSOR.ATTN_K_B, bid), bid)
             yield from ModelBase.modify_tensors(self, v_b, tn(gguf.MODEL_TENSOR.ATTN_V_B, bid), bid)
+            return
+
+        # keep pre-fused gate_up_proj intact when --fuse-gate-up-exps is active (avoids split+concat)
+        if (name.endswith("mlp.experts.gate_up_proj") and
+                self.fuse_gate_up_exps and bid is not None and
+                bid not in self._unfusable_gate_up_layers and
+                gguf.MODEL_TENSOR.FFN_GATE_UP_EXP in gguf.MODEL_TENSORS[self.model_arch]):
+            fused_name = self.format_tensor_name(gguf.MODEL_TENSOR.FFN_GATE_UP_EXP, bid)
+            yield from ModelBase.modify_tensors(self, data_torch, fused_name, bid)
             return
 
         yield from super().modify_tensors(data_torch, name, bid)
