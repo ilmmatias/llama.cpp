@@ -10,6 +10,7 @@ static constexpr int GGML_FUSION_MAX_VALUES = 16;
 static constexpr int GGML_FUSION_MAX_INPUTS = 32;
 static constexpr int GGML_FUSION_MAX_OUTPUTS = 8;
 static constexpr int GGML_FUSION_MAX_PARAMS = 32;
+static constexpr int GGML_FUSION_MAX_REDUCTIONS = 4;
 
 struct ggml_fusion_access {
     ggml_type type = GGML_TYPE_F32;
@@ -30,6 +31,8 @@ struct ggml_fusion_value {
 
 struct ggml_fusion_reduction {
     int value = -1;
+    int count = 0;
+    int values[GGML_FUSION_MAX_REDUCTIONS] = { -1, -1, -1, -1 };
     uint8_t axes = 0;
     ggml_type accumulator = GGML_TYPE_F32;
 };

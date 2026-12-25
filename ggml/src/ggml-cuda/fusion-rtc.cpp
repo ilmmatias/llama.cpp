@@ -115,14 +115,26 @@ static bool rtc_bind(const ggml_cgraph * graph, int device, const ggml_fusion_re
             }
 
             const bool overlaps = output_address < input_address + span && input_address < output_address + output_bytes;
-            const bool scalar_reduction = program.reduction.value >= 0 &&
-                program.values[program.reduction.value].op != GGML_OP_RMS_NORM;
+            const bool scalar_reduction = program.reduction.count > 0 &&
+                program.values[program.reduction.values[0]].op != GGML_OP_RMS_NORM &&
+                program.values[program.reduction.values[0]].op != GGML_OP_L2_NORM &&
+                program.values[program.reduction.values[0]].op != GGML_OP_NORM;
             if (overlaps && (scalar_reduction || output_address != input_address ||
                              !ggml_are_same_layout(output, input) || program.accesses[k].repeat)) {
                 return false;
             }
 
             if (output_address == input_address) {
+                if (program.reduction.count > 1) {
+                    const uint8_t d_out = program.stores[o].domain;
+                    const uint8_t d_in  = program.accesses[k].domain;
+                    if (d_out <= uint8_t(program.reduction.count)) {
+                        const int red_val = program.reduction.values[d_out - 1];
+                        if (d_in != d_out || program.roots[o] != program.values[red_val].src[0]) {
+                            return false;
+                        }
+                    }
+                }
                 // Ordinary execution stores this output before later nodes read the aliased input.
                 for (int j = program.roots[o] + 1; j < program.count; ++j) {
                     if (program.values[j].src[0] == -1 - k || program.values[j].src[1] == -1 - k) {
@@ -152,8 +164,21 @@ static std::string rtc_vector_type(ggml_type type) {
     return "vec" + std::to_string(type);
 }
 
+static bool rtc_is_norm_op(ggml_op op) {
+    return op == GGML_OP_RMS_NORM || op == GGML_OP_L2_NORM || op == GGML_OP_NORM;
+}
+
 static bool rtc_normalizes(const ggml_fusion_program & program) {
-    return program.reduction.value >= 0 && program.values[program.reduction.value].op == GGML_OP_RMS_NORM;
+    return program.reduction.count > 0 && rtc_is_norm_op(program.values[program.reduction.values[0]].op);
+}
+
+static bool rtc_is_reduction_value(const ggml_fusion_program & program, int j) {
+    for (int r = 0; r < program.reduction.count; ++r) {
+        if (program.reduction.values[r] == j) {
+            return true;
+        }
+    }
+    return false;
 }
 
 static uint32_t rtc_rows_per_block(const ggml_fusion_schedule & schedule) {
@@ -311,7 +336,7 @@ static std::string rtc_preamble() {
 static void rtc_instructions(std::string & source, const ggml_fusion_program & program, uint8_t domain) {
     for (int j = 0; j < program.count; ++j) {
         const auto & instruction = program.values[j];
-        if (instruction.domain != domain || j == program.reduction.value) {
+        if (instruction.domain != domain || rtc_is_reduction_value(program, j)) {
             continue;
         }
 
@@ -382,6 +407,15 @@ static void rtc_instructions(std::string & source, const ggml_fusion_program & p
                     case GGML_UNARY_OP_TANH:
                         expression = "tanhf(" + a + ")";
                         break;
+                    case GGML_UNARY_OP_GELU:
+                        expression = "0.5f * " + a + " * (1.0f + tanhf(0.79788456080286535587989211986876f * " + a + " * (1.0f + 0.044715f * " + a + " * " + a + ")))";
+                        break;
+                    case GGML_UNARY_OP_GELU_ERF:
+                        expression = "(" + a + " < -5.5f ? 0.5f * " + a + " * erfcf(-" + a + " * 0.70710678118654752440084436210484f) : 0.5f * " + a + " * (1.0f + erff(" + a + " * 0.70710678118654752440084436210484f)))";
+                        break;
+                    case GGML_UNARY_OP_GELU_QUICK:
+                        expression = a + " / (1.0f + expf(-1.702f * " + a + "))";
+                        break;
                     default:
                         GGML_ABORT("unsupported RTC unary");
                 }
@@ -401,7 +435,7 @@ static void rtc_instructions(std::string & source, const ggml_fusion_program & p
 static bool rtc_parameter_domain(const ggml_fusion_program & program, int slot, uint8_t domain) {
     for (int i = 0; i < program.count; ++i) {
         const auto & value = program.values[i];
-        const int params = value.op == GGML_OP_RMS_NORM ? 1 : 2;
+        const int params = rtc_is_norm_op(value.op) ? 1 : 2;
         if (value.domain == domain && value.param >= 0 && slot >= value.param && slot < value.param + params) {
             return true;
         }
@@ -586,74 +620,264 @@ static std::string rtc_emit_reduction(const ggml_fusion_program & program, const
         rtc_row_coordinates(source, program);
     }
 
-    source += "    float sum = 0.0f;\n";
-    source += split_rows ?
-        "    for (unsigned long long column = first_column + threadIdx.x; column < end_column; column += blockDim.x) {\n" :
-        "    for (unsigned long long column = threadIdx.x; " + row_guard + "column < columns; column += blockDim.x) {\n";
-    source += "        unsigned long long i = begin + column;\n";
-    rtc_reduce_loads(source, program, 1);
-    rtc_instructions(source, program, 1);
-
-    const std::string input = rtc_value(reduction.src[0]);
-    source += rtc_normalizes(program) ? "        sum = fmaf(" + input + ", " + input + ", sum);\n" : "        sum += " + input + ";\n";
-    source += schedule.threads == 1 ? "    }\n" : wave_only ? "    }\n    sum = rtc_wave_sum(sum);\n" : "    }\n    sum = rtc_block_sum(sum, shared);\n";
-
     if (rtc_normalizes(program)) {
-        if (wave_only) {
-#ifdef GGML_USE_HIP
-            source += "    union { float f; unsigned int u; } inv;\n"
-                      "    inv.f = threadIdx.x == 0 ? rsqrtf(sum / (float)columns + p" + std::to_string(reduction.param) + ") : 0.0f;\n"
-                      "    inv.u = __builtin_amdgcn_ds_bpermute(0, inv.u);\n"
-                      "    float inv_rms = inv.f;\n";
-#else
-            source += "    float inv = threadIdx.x == 0 ? rsqrtf(sum / (float)columns + p" + std::to_string(reduction.param) + ") : 0.0f;\n"
-                      "    float inv_rms = __shfl_sync(0xffffffffu, inv, 0);\n";
-#endif
-        } else {
-            source += "    if (threadIdx.x == 0) shared[0] = rsqrtf(sum / (float)columns + p" + std::to_string(reduction.param) + ");\n"
-                      "    __syncthreads();\n"
-                      "    float inv_rms = shared[0];\n";
+        const int K = program.reduction.count;
+        bool any_layernorm = false;
+        for (int r = 0; r < K; ++r) {
+            any_layernorm |= program.values[program.reduction.values[r]].op == GGML_OP_NORM;
         }
+
+        if (!wave_only && any_layernorm) {
+            source += "    __shared__ float row_shared_mean[8 * " + tile + "];\n"
+                      "    float * shared_mean = row_shared_mean + threadIdx.y * 8;\n";
+        }
+
+        // Detect live-out outputs that directly cache the input of reduction r (r >= 1),
+        // allowing subsequent passes to read out{o}[i] (L1-hot) instead of recomputing earlier stages.
+        int cached_out[GGML_FUSION_MAX_REDUCTIONS];
+        for (int r = 0; r < K; ++r) {
+            cached_out[r] = -1;
+        }
+        for (int r = 1; r < K; ++r) {
+            const int red_val = program.reduction.values[r];
+            const int red_src = program.values[red_val].src[0];
+            if (red_src < 0) {
+                continue;
+            }
+            int found_out = -1;
+            for (int o = 0; o < program.outputs; ++o) {
+                if (program.roots[o] == red_src && program.stores[o].domain == uint8_t(r + 1)) {
+                    found_out = o;
+                    break;
+                }
+            }
+            if (found_out < 0) {
+                continue;
+            }
+            bool clean = true;
+            for (int j = 0; j < program.count && clean; ++j) {
+                if (j == red_val || program.values[j].domain <= uint8_t(r + 1)) {
+                    continue;
+                }
+                const auto & val = program.values[j];
+                const int nsrc = (val.op == GGML_OP_ADD || val.op == GGML_OP_SUB || val.op == GGML_OP_MUL || val.op == GGML_OP_DIV) ? 2 : 1;
+                for (int s = 0; s < nsrc; ++s) {
+                    if (val.src[s] >= 0 && program.values[val.src[s]].domain <= uint8_t(r + 1)) {
+                        clean = false;
+                    }
+                }
+            }
+            if (clean) {
+                cached_out[r] = found_out;
+            }
+        }
+
+        auto emit_apply_norm = [&](int r) {
+            const int red_val = program.reduction.values[r];
+            const auto & rv = program.values[red_val];
+            const std::string in_expr = rtc_value(rv.src[0]);
+            if (rv.op == GGML_OP_NORM) {
+                source += "        float v" + std::to_string(red_val) + " = (" + in_expr + " - mean_" + std::to_string(r) + ") * inv_" + std::to_string(r) + ";\n";
+            } else {
+                source += "        float v" + std::to_string(red_val) + " = " + in_expr + " * inv_" + std::to_string(r) + ";\n";
+            }
+        };
+
+        auto emit_broadcast_scalar = [&](const std::string & var, const std::string & expr, const std::string & sh_ptr) {
+            if (wave_only) {
+#ifdef GGML_USE_HIP
+                source += "    { union { float f; unsigned int u; } tmp; tmp.f = threadIdx.x == 0 ? (" + expr + ") : 0.0f; "
+                          "tmp.u = __builtin_amdgcn_ds_bpermute(0, tmp.u); " + var + " = tmp.f; }\n";
+#else
+                source += "    { float tmp = threadIdx.x == 0 ? (" + expr + ") : 0.0f; " + var + " = __shfl_sync(0xffffffffu, tmp, 0); }\n";
+#endif
+            } else {
+                source += "    if (threadIdx.x == 0) " + sh_ptr + "[0] = (" + expr + ");\n"
+                          "    __syncthreads();\n"
+                          "    " + var + " = " + sh_ptr + "[0];\n"
+                          "    __syncthreads();\n";
+            }
+        };
+
+        // Passes 0 .. K-1: compute each reduction stage's statistics (and store intermediate live-out outputs).
+        for (int r = 0; r < K; ++r) {
+            const int red_val = program.reduction.values[r];
+            const auto & rv = program.values[red_val];
+            const bool is_ln = rv.op == GGML_OP_NORM;
+            const bool is_l2 = rv.op == GGML_OP_L2_NORM;
+            const std::string red_in = rtc_value(rv.src[0]);
+            const std::string eps_s = "p" + std::to_string(rv.param);
+
+            int start_stage = 0;
+            for (int c = r - 1; c >= 1; --c) {
+                if (cached_out[c] >= 0) {
+                    start_stage = c;
+                    break;
+                }
+            }
+
+            source += "    float sum_" + std::to_string(r) + " = 0.0f;\n";
+            if (is_ln) {
+                source += "    float sum_m_" + std::to_string(r) + " = 0.0f;\n";
+            }
+            source += "    for (unsigned long long column = threadIdx.x; " + row_guard + "column < columns; column += blockDim.x) {\n"
+                      "        unsigned long long i = begin + column;\n";
+
+            if (start_stage > 0) {
+                const int c_src = program.values[program.reduction.values[start_stage]].src[0];
+                source += "        float v" + std::to_string(c_src) + " = out" + std::to_string(cached_out[start_stage]) + "[i];\n";
+                for (int s = start_stage; s < r; ++s) {
+                    emit_apply_norm(s);
+                    rtc_reduce_loads(source, program, uint8_t(s + 2));
+                    rtc_instructions(source, program, uint8_t(s + 2));
+                }
+            } else {
+                rtc_reduce_loads(source, program, 1);
+                rtc_instructions(source, program, 1);
+                if (r == 1) {
+                    for (int o = 0; o < program.outputs; ++o) {
+                        if (program.stores[o].domain == 1) {
+                            source += "        out" + std::to_string(o) + "[i] = v" + std::to_string(program.roots[o]) + ";\n";
+                        }
+                    }
+                }
+                for (int s = 0; s < r; ++s) {
+                    emit_apply_norm(s);
+                    rtc_reduce_loads(source, program, uint8_t(s + 2));
+                    rtc_instructions(source, program, uint8_t(s + 2));
+                }
+            }
+
+            if (r >= 1) {
+                for (int o = 0; o < program.outputs; ++o) {
+                    if (program.stores[o].domain == uint8_t(r + 1)) {
+                        source += "        out" + std::to_string(o) + "[i] = v" + std::to_string(program.roots[o]) + ";\n";
+                    }
+                }
+            }
+
+            source += "        sum_" + std::to_string(r) + " = fmaf(" + red_in + ", " + red_in + ", sum_" + std::to_string(r) + ");\n";
+            if (is_ln) {
+                source += "        sum_m_" + std::to_string(r) + " += " + red_in + ";\n";
+            }
+            source += "    }\n";
+
+            if (schedule.threads > 1) {
+                source += wave_only ?
+                    "    sum_" + std::to_string(r) + " = rtc_wave_sum(sum_" + std::to_string(r) + ");\n" :
+                    "    sum_" + std::to_string(r) + " = rtc_block_sum(sum_" + std::to_string(r) + ", shared);\n";
+                if (is_ln) {
+                    source += wave_only ?
+                        "    sum_m_" + std::to_string(r) + " = rtc_wave_sum(sum_m_" + std::to_string(r) + ");\n" :
+                        "    sum_m_" + std::to_string(r) + " = rtc_block_sum(sum_m_" + std::to_string(r) + ", shared_mean);\n";
+                }
+            }
+
+            if (is_ln) {
+                source += "    float mean_" + std::to_string(r) + ", inv_" + std::to_string(r) + ";\n";
+                emit_broadcast_scalar("mean_" + std::to_string(r), "sum_m_" + std::to_string(r) + " / (float)columns", "shared_mean");
+                emit_broadcast_scalar("inv_" + std::to_string(r),
+                    "rsqrtf(sum_" + std::to_string(r) + " / (float)columns - mean_" + std::to_string(r) + " * mean_" + std::to_string(r) + " + " + eps_s + ")", "shared");
+            } else if (is_l2) {
+                source += "    float inv_" + std::to_string(r) + ";\n";
+                emit_broadcast_scalar("inv_" + std::to_string(r), "rsqrtf(fmaxf(sum_" + std::to_string(r) + ", " + eps_s + " * " + eps_s + "))", "shared");
+            } else {
+                source += "    float inv_" + std::to_string(r) + ";\n";
+                emit_broadcast_scalar("inv_" + std::to_string(r), "rsqrtf(sum_" + std::to_string(r) + " / (float)columns + " + eps_s + ")", "shared");
+            }
+        }
+
+        // Final pass K: compute and store domain K + 1 outputs (and domain 1 outputs if K == 1).
+        int final_start = 0;
+        for (int c = K - 1; c >= 1; --c) {
+            if (cached_out[c] >= 0) {
+                final_start = c;
+                break;
+            }
+        }
+
+        auto output_stored_in_final = [&](int o) {
+            return program.stores[o].domain == uint8_t(K + 1) || (K == 1 && program.stores[o].domain == 1);
+        };
 
         auto emit_body = [&](bool vectorized) {
             source += "        unsigned long long i = begin + column;\n";
-            rtc_reduce_loads(source, program, 1, vectorized ? vector_width : 1);
             if (vectorized) {
-                rtc_reduce_loads(source, program, 2, vector_width);
-                for (int k = 0; k < program.outputs; ++k) {
-                    source += "        " + rtc_vector_type(GGML_TYPE_F32) + " b" + std::to_string(k) + ";\n";
+                if (final_start > 0) {
+                    source += "        " + rtc_vector_type(GGML_TYPE_F32) + " ac = *(const " + rtc_vector_type(GGML_TYPE_F32) + " *)(out" + std::to_string(cached_out[final_start]) + " + i);\n";
+                    for (int d = final_start + 2; d <= K + 1; ++d) {
+                        rtc_reduce_loads(source, program, uint8_t(d), vector_width);
+                    }
+                } else {
+                    for (int d = 1; d <= K + 1; ++d) {
+                        rtc_reduce_loads(source, program, uint8_t(d), vector_width);
+                    }
+                }
+                for (int o = 0; o < program.outputs; ++o) {
+                    if (output_stored_in_final(o)) {
+                        source += "        " + rtc_vector_type(GGML_TYPE_F32) + " b" + std::to_string(o) + ";\n";
+                    }
                 }
                 source += "        #pragma unroll\n"
                           "        for (unsigned int lane = 0; lane < " + std::to_string(vector_width) + "; ++lane) {\n";
-                for (int k = 0; k < program.inputs; ++k) {
-                    if (program.accesses[k].domain == 1) {
-                        source += "        float x" + std::to_string(k) + " = a" + std::to_string(k) +
-                            (!rtc_flat_access(program.accesses[k]) && program.accesses[k].ne[0] == 1 ? "" : "[lane]") + ";\n";
+                auto unpack_domain = [&](uint8_t d) {
+                    for (int k = 0; k < program.inputs; ++k) {
+                        if (program.accesses[k].domain == d) {
+                            source += "        float x" + std::to_string(k) + " = a" + std::to_string(k) +
+                                (!rtc_flat_access(program.accesses[k]) && program.accesses[k].ne[0] == 1 ? "" : "[lane]") + ";\n";
+                        }
+                    }
+                };
+                if (final_start > 0) {
+                    const int c_src = program.values[program.reduction.values[final_start]].src[0];
+                    source += "        float v" + std::to_string(c_src) + " = ac[lane];\n";
+                    for (int s = final_start; s < K; ++s) {
+                        emit_apply_norm(s);
+                        unpack_domain(uint8_t(s + 2));
+                        rtc_instructions(source, program, uint8_t(s + 2));
+                    }
+                } else {
+                    unpack_domain(1);
+                    rtc_instructions(source, program, 1);
+                    for (int s = 0; s < K; ++s) {
+                        emit_apply_norm(s);
+                        unpack_domain(uint8_t(s + 2));
+                        rtc_instructions(source, program, uint8_t(s + 2));
                     }
                 }
-            }
-            rtc_instructions(source, program, 1);
-            source += "        float v" + std::to_string(program.reduction.value) + " = " + input + " * inv_rms;\n";
-            if (vectorized) {
-                for (int k = 0; k < program.inputs; ++k) {
-                    if (program.accesses[k].domain == 2) {
-                        source += "        float x" + std::to_string(k) + " = a" + std::to_string(k) +
-                            (!rtc_flat_access(program.accesses[k]) && program.accesses[k].ne[0] == 1 ? "" : "[lane]") + ";\n";
+                for (int o = 0; o < program.outputs; ++o) {
+                    if (output_stored_in_final(o)) {
+                        source += "        b" + std::to_string(o) + "[lane] = v" + std::to_string(program.roots[o]) + ";\n";
+                    }
+                }
+                source += "        }\n";
+                for (int o = 0; o < program.outputs; ++o) {
+                    if (output_stored_in_final(o)) {
+                        source += "        *(" + rtc_vector_type(GGML_TYPE_F32) + " *)(out" + std::to_string(o) + " + i) = b" + std::to_string(o) + ";\n";
                     }
                 }
             } else {
-                rtc_reduce_loads(source, program, 2);
-            }
-            rtc_instructions(source, program, 2);
-            for (int k = 0; k < program.outputs; ++k) {
-                source += vectorized ?
-                    "        b" + std::to_string(k) + "[lane] = v" + std::to_string(program.roots[k]) + ";\n" :
-                    "        out" + std::to_string(k) + "[i] = v" + std::to_string(program.roots[k]) + ";\n";
-            }
-            if (vectorized) {
-                source += "        }\n";
-                for (int k = 0; k < program.outputs; ++k) {
-                    source += "        *(" + rtc_vector_type(GGML_TYPE_F32) + " *)(out" + std::to_string(k) + " + i) = b" + std::to_string(k) + ";\n";
+                if (final_start > 0) {
+                    const int c_src = program.values[program.reduction.values[final_start]].src[0];
+                    source += "        float v" + std::to_string(c_src) + " = out" + std::to_string(cached_out[final_start]) + "[i];\n";
+                    for (int s = final_start; s < K; ++s) {
+                        emit_apply_norm(s);
+                        rtc_reduce_loads(source, program, uint8_t(s + 2));
+                        rtc_instructions(source, program, uint8_t(s + 2));
+                    }
+                } else {
+                    rtc_reduce_loads(source, program, 1);
+                    rtc_instructions(source, program, 1);
+                    for (int s = 0; s < K; ++s) {
+                        emit_apply_norm(s);
+                        rtc_reduce_loads(source, program, uint8_t(s + 2));
+                        rtc_instructions(source, program, uint8_t(s + 2));
+                    }
+                }
+                for (int o = 0; o < program.outputs; ++o) {
+                    if (output_stored_in_final(o)) {
+                        source += "        out" + std::to_string(o) + "[i] = v" + std::to_string(program.roots[o]) + ";\n";
+                    }
                 }
             }
         };
@@ -677,6 +901,18 @@ static std::string rtc_emit_reduction(const ggml_fusion_program & program, const
         }
         return source + "    }\n}\n";
     }
+
+    source += "    float sum = 0.0f;\n";
+    source += split_rows ?
+        "    for (unsigned long long column = first_column + threadIdx.x; column < end_column; column += blockDim.x) {\n" :
+        "    for (unsigned long long column = threadIdx.x; " + row_guard + "column < columns; column += blockDim.x) {\n";
+    source += "        unsigned long long i = begin + column;\n";
+    rtc_reduce_loads(source, program, 1);
+    rtc_instructions(source, program, 1);
+
+    const std::string input = rtc_value(reduction.src[0]);
+    source += "        sum += " + input + ";\n";
+    source += schedule.threads == 1 ? "    }\n" : wave_only ? "    }\n    sum = rtc_wave_sum(sum);\n" : "    }\n    sum = rtc_block_sum(sum, shared);\n";
 
     source += "    if (" + row_guard + "threadIdx.x == 0) {\n";
     if (two_stage) {
@@ -2073,8 +2309,13 @@ static bool rtc_profitable(const ggml_fusion_program & program, uint64_t n, bool
     }
 
     if (program.reduction.value >= 0) {
-        if (rtc_normalizes(program) && program.count < 3 && program.values[program.count - 1].op != GGML_OP_SCALE) {
-            return false;
+        if (rtc_normalizes(program)) {
+            if (program.reduction.count >= 2) {
+                return true;
+            }
+            if (program.count < 3 && program.outputs < 2 && program.values[program.count - 1].op != GGML_OP_SCALE) {
+                return false;
+            }
         }
 
         return !costly || (!rtc_normalizes(program) && (schedule.stages == 2 || program.ne[0] <= 256));
@@ -2086,7 +2327,8 @@ static bool rtc_profitable(const ggml_fusion_program & program, uint64_t n, bool
 
     if (program.count == 2 && program.values[0].op == GGML_OP_UNARY && program.values[1].op == GGML_OP_MUL) {
         const auto unary = program.values[0].unary;
-        if (unary == GGML_UNARY_OP_SILU || unary == GGML_UNARY_OP_SIGMOID || unary == GGML_UNARY_OP_SOFTPLUS) {
+        if (unary == GGML_UNARY_OP_SILU || unary == GGML_UNARY_OP_SIGMOID || unary == GGML_UNARY_OP_SOFTPLUS ||
+            unary == GGML_UNARY_OP_GELU || unary == GGML_UNARY_OP_GELU_ERF || unary == GGML_UNARY_OP_GELU_QUICK) {
             return true;
         }
     }

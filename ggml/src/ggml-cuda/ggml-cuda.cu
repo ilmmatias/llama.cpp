@@ -7735,13 +7735,22 @@ static int ggml_cuda_try_fuse_fork(ggml_backend_cuda_context * cuda_ctx, ggml_cg
         }
     }
 
+#ifdef GGML_HIP_RTC
+    if (node->op == GGML_OP_RMS_NORM || node->op == GGML_OP_L2_NORM || node->op == GGML_OP_NORM) {
+        const int skipped = ggml_cuda_rtc_fusion_try(*cuda_ctx, cgraph, i, allow_compile, 4);
+        if (skipped) {
+            return skipped;
+        }
+    }
+#endif
+
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ADD }, {})) {
         ggml_cuda_op_rms_norm_fused_add(*cuda_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2]);
         return 2;
     }
 
 #ifdef GGML_HIP_RTC
-    if (node->op == GGML_OP_RMS_NORM) {
+    if (node->op == GGML_OP_RMS_NORM || node->op == GGML_OP_L2_NORM || node->op == GGML_OP_NORM) {
         const int skipped = ggml_cuda_rtc_fusion_try(*cuda_ctx, cgraph, i, allow_compile, 3);
         if (skipped) {
             return skipped;

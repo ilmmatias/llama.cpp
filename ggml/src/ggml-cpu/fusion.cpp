@@ -5,6 +5,7 @@
 #include <llvm/Config/llvm-config.h>
 #include <llvm/ExecutionEngine/ObjectCache.h>
 #include <llvm/ExecutionEngine/Orc/CompileUtils.h>
+#include <llvm/ExecutionEngine/Orc/ExecutionUtils.h>
 #include <llvm/ExecutionEngine/Orc/LLJIT.h>
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/Intrinsics.h>
@@ -37,6 +38,23 @@ constexpr size_t   fusion_cache_capacity = 128;
 
 using fusion_kernel = void (*)(const float * const *, float * const *, const float *, uint64_t, uint64_t);
 
+bool fusion_is_norm_op(ggml_op op) {
+    return op == GGML_OP_RMS_NORM || op == GGML_OP_L2_NORM || op == GGML_OP_NORM;
+}
+
+bool fusion_normalizes(const ggml_fusion_program & program) {
+    return program.reduction.count > 0 && fusion_is_norm_op(program.values[program.reduction.values[0]].op);
+}
+
+bool fusion_is_reduction_value(const ggml_fusion_program & program, int j) {
+    for (int r = 0; r < program.reduction.count; ++r) {
+        if (program.reduction.values[r] == j) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool fusion_supported_op(ggml_op op, ggml_unary_op unary) {
     switch (op) {
         case GGML_OP_ADD:
@@ -46,18 +64,25 @@ bool fusion_supported_op(ggml_op op, ggml_unary_op unary) {
         case GGML_OP_SCALE:
         case GGML_OP_SQR:
         case GGML_OP_SQRT:
+        case GGML_OP_LOG:
         case GGML_OP_CLAMP:
         case GGML_OP_CONT:
+        case GGML_OP_RMS_NORM:
+        case GGML_OP_L2_NORM:
+        case GGML_OP_NORM:
             return true;
         case GGML_OP_UNARY:
-            return unary == GGML_UNARY_OP_NEG || unary == GGML_UNARY_OP_ABS || unary == GGML_UNARY_OP_RELU;
+            return unary == GGML_UNARY_OP_NEG || unary == GGML_UNARY_OP_ABS || unary == GGML_UNARY_OP_RELU ||
+                   unary == GGML_UNARY_OP_SILU || unary == GGML_UNARY_OP_SIGMOID || unary == GGML_UNARY_OP_SOFTPLUS ||
+                   unary == GGML_UNARY_OP_SGN || unary == GGML_UNARY_OP_EXP || unary == GGML_UNARY_OP_TANH ||
+                   unary == GGML_UNARY_OP_GELU || unary == GGML_UNARY_OP_GELU_ERF || unary == GGML_UNARY_OP_GELU_QUICK;
         default:
             return false;
     }
 }
 
 bool fusion_supported(const ggml_fusion_program & program) {
-    if (program.reduction.value >= 0) {
+    if (program.reduction.count > 0 && !fusion_normalizes(program)) {
         return false;
     }
 
@@ -113,9 +138,25 @@ bool fusion_bindings_valid(const ggml_fusion_region & region, const ggml_fusion_
 
         for (int j = 0; j < program.inputs; ++j) {
             const auto * input = region.inputs[j];
-            if (overlaps(output, input) && (output->data != input->data ||
-                    !ggml_is_contiguous(input) || !ggml_are_same_shape(output, input))) {
-                return false;
+            if (overlaps(output, input)) {
+                if (output->data != input->data || !ggml_is_contiguous(input) || !ggml_are_same_shape(output, input)) {
+                    return false;
+                }
+                if (program.reduction.count > 1) {
+                    const uint8_t d_out = program.stores[i].domain;
+                    const uint8_t d_in  = program.accesses[j].domain;
+                    if (d_out <= uint8_t(program.reduction.count)) {
+                        const int red_val = program.reduction.values[d_out - 1];
+                        if (d_in != d_out || program.roots[i] != program.values[red_val].src[0]) {
+                            return false;
+                        }
+                    }
+                }
+                for (int v = program.roots[i] + 1; v < program.count; ++v) {
+                    if (program.values[v].src[0] == -1 - j || program.values[v].src[1] == -1 - j) {
+                        return false;
+                    }
+                }
             }
         }
 
@@ -141,6 +182,10 @@ bool fusion_flat_access(const ggml_fusion_access & access) {
 }
 
 ggml_fusion_program fusion_kernel_program(const ggml_fusion_program & program) {
+    if (fusion_normalizes(program)) {
+        return program;
+    }
+
     bool periodic = false;
     for (int i = 0; i < program.inputs; ++i) {
         const auto & access = program.accesses[i];
@@ -243,157 +288,504 @@ std::unique_ptr<llvm::Module> fusion_module(const ggml_fusion_program & program,
         params.push_back(b.CreateLoad(f32, b.CreateInBoundsGEP(f32, function->getArg(2), b.getInt64(i))));
     }
 
-    auto emit = [&](llvm::Value * index, unsigned width) {
-        llvm::Type * value_type = width == 1 ? f32 : llvm::FixedVectorType::get(f32, width);
+    auto emit_unary_libm = [&](const char * fn_name, llvm::Value * x, unsigned width) -> llvm::Value * {
+        auto * fn_ty = llvm::FunctionType::get(f32, {f32}, false);
+        auto fn = module->getOrInsertFunction(fn_name, fn_ty);
+        if (width == 1) {
+            return b.CreateCall(fn, {x});
+        }
+        llvm::Value * res = llvm::UndefValue::get(llvm::FixedVectorType::get(f32, width));
+        for (unsigned lane = 0; lane < width; ++lane) {
+            auto * elem = b.CreateExtractElement(x, b.getInt64(lane));
+            auto * call = b.CreateCall(fn, {elem});
+            res = b.CreateInsertElement(res, call, b.getInt64(lane));
+        }
+        return res;
+    };
 
+    auto emit_op = [&](const ggml_fusion_value & op, llvm::Value * x, llvm::Value * y, unsigned width) -> llvm::Value * {
+        llvm::Type * value_type = width == 1 ? f32 : llvm::FixedVectorType::get(f32, width);
         auto splat = [&](llvm::Value * value) -> llvm::Value * {
             return width == 1 ? value : b.CreateVectorSplat(width, value);
         };
+        auto fconst = [&](float c) -> llvm::Value * {
+            return splat(llvm::ConstantFP::get(f32, c));
+        };
 
-        std::vector<llvm::Value *> sources;
-
-        for (int i = 0; i < program.inputs; ++i) {
-            auto * input = inputs[i];
-            const auto & access = program.accesses[i];
-            if (fusion_flat_access(access)) {
-                auto * pointer = b.CreateInBoundsGEP(f32, input, index);
-                pointer = b.CreateBitCast(pointer, fusion_pointer_type(value_type));
-                sources.push_back(b.CreateAlignedLoad(value_type, pointer, llvm::Align(alignof(float))));
-                continue;
+        switch (op.op) {
+            case GGML_OP_ADD: return b.CreateFAdd(x, y);
+            case GGML_OP_SUB:  return b.CreateFSub(x, y);
+            case GGML_OP_MUL:  return b.CreateFMul(x, y);
+            case GGML_OP_DIV:  return b.CreateFDiv(x, y);
+            case GGML_OP_SCALE: {
+                auto * product = b.CreateFMul(x, splat(params[op.param]));
+                auto * bias    = params[op.param + 1];
+                return b.CreateSelect(b.CreateFCmpOEQ(bias, llvm::ConstantFP::get(f32, 0)), product, b.CreateFAdd(product, splat(bias)));
             }
-
-            if (access.ne[0] == 1 && access.ne[1] == 1 && access.ne[2] == 1 && access.ne[3] == 1) {
-                sources.push_back(splat(b.CreateAlignedLoad(f32, input, llvm::Align(alignof(float)))));
-                continue;
+            case GGML_OP_CLAMP: {
+                auto * lo    = splat(params[op.param]);
+                auto * hi    = splat(params[op.param + 1]);
+                auto * upper = b.CreateSelect(b.CreateFCmpOLT(x, hi), x, hi);
+                return b.CreateSelect(b.CreateFCmpOGT(upper, lo), upper, lo);
             }
-
-            auto offset_for = [&](llvm::Value * position, bool vector) {
-                auto constant = [&](uint64_t value) -> llvm::Value * {
-                    return vector ? splat(b.getInt64(value)) : b.getInt64(value);
-                };
-                llvm::Value * offset = constant(0);
-                for (int d = 0; d < 4; ++d) {
-                    if (access.ne[d] > 1) {
-                        auto * coordinate = b.CreateURem(position, constant(program.ne[d]));
-                        if (access.ne[d] != program.ne[d]) {
-                            coordinate = b.CreateURem(coordinate, constant(access.ne[d]));
-                        }
-                        offset = b.CreateAdd(offset, b.CreateMul(coordinate, constant(access.nb[d] / sizeof(float))));
+            case GGML_OP_SQR:  return b.CreateFMul(x, x);
+            case GGML_OP_SQRT: return b.CreateUnaryIntrinsic(llvm::Intrinsic::sqrt, x);
+            case GGML_OP_LOG:  return emit_unary_libm("logf", x, width);
+            case GGML_OP_CONT: return x;
+            case GGML_OP_UNARY:
+                switch (op.unary) {
+                    case GGML_UNARY_OP_NEG: return b.CreateFNeg(x);
+                    case GGML_UNARY_OP_ABS: return b.CreateUnaryIntrinsic(llvm::Intrinsic::fabs, x);
+                    case GGML_UNARY_OP_RELU: {
+                        auto * zero = llvm::Constant::getNullValue(value_type);
+                        return b.CreateSelect(b.CreateFCmpOGT(x, zero), x, zero);
                     }
-                    if (d != 3) {
-                        position = b.CreateUDiv(position, constant(program.ne[d]));
+                    case GGML_UNARY_OP_SGN: {
+                        auto * zero = llvm::Constant::getNullValue(value_type);
+                        auto * neg1 = fconst(-1.0f);
+                        auto * pos1 = fconst(1.0f);
+                        return b.CreateSelect(b.CreateFCmpOGT(x, zero), pos1, b.CreateSelect(b.CreateFCmpOLT(x, zero), neg1, zero));
+                    }
+                    case GGML_UNARY_OP_EXP: return emit_unary_libm("expf", x, width);
+                    case GGML_UNARY_OP_TANH: return emit_unary_libm("tanhf", x, width);
+                    case GGML_UNARY_OP_SIGMOID: {
+                        auto * e = emit_unary_libm("expf", b.CreateFNeg(x), width);
+                        return b.CreateFDiv(fconst(1.0f), b.CreateFAdd(fconst(1.0f), e));
+                    }
+                    case GGML_UNARY_OP_SILU: {
+                        auto * e = emit_unary_libm("expf", b.CreateFNeg(x), width);
+                        return b.CreateFDiv(x, b.CreateFAdd(fconst(1.0f), e));
+                    }
+                    case GGML_UNARY_OP_SOFTPLUS: {
+                        auto * e = emit_unary_libm("expf", x, width);
+                        auto * sp = emit_unary_libm("logf", b.CreateFAdd(fconst(1.0f), e), width);
+                        return b.CreateSelect(b.CreateFCmpOGT(x, fconst(20.0f)), x, sp);
+                    }
+                    case GGML_UNARY_OP_GELU: {
+                        auto * x2 = b.CreateFMul(x, x);
+                        auto * inner = b.CreateFMul(fconst(0.79788456080286535587989211986876f),
+                            b.CreateFMul(x, b.CreateFAdd(fconst(1.0f), b.CreateFMul(fconst(0.044715f), x2))));
+                        auto * th = emit_unary_libm("tanhf", inner, width);
+                        return b.CreateFMul(b.CreateFMul(fconst(0.5f), x), b.CreateFAdd(fconst(1.0f), th));
+                    }
+                    case GGML_UNARY_OP_GELU_QUICK: {
+                        auto * e = emit_unary_libm("expf", b.CreateFMul(fconst(-1.702f), x), width);
+                        return b.CreateFDiv(x, b.CreateFAdd(fconst(1.0f), e));
+                    }
+                    case GGML_UNARY_OP_GELU_ERF: {
+                        auto * s = fconst(0.70710678118654752440084436210484f);
+                        auto * pos = b.CreateFMul(b.CreateFMul(fconst(0.5f), x),
+                            b.CreateFAdd(fconst(1.0f), emit_unary_libm("erff", b.CreateFMul(x, s), width)));
+                        auto * neg = b.CreateFMul(b.CreateFMul(fconst(0.5f), x),
+                            emit_unary_libm("erfcf", b.CreateFMul(b.CreateFNeg(x), s), width));
+                        return b.CreateSelect(b.CreateFCmpOLT(x, fconst(-5.5f)), neg, pos);
+                    }
+                    default: GGML_ABORT("unsupported CPU fusion unary op");
+                }
+            default: GGML_ABORT("unsupported CPU fusion op");
+        }
+    };
+
+    auto load_input = [&](int i, llvm::Value * index, unsigned width) -> llvm::Value * {
+        llvm::Type * value_type = width == 1 ? f32 : llvm::FixedVectorType::get(f32, width);
+        auto splat = [&](llvm::Value * value) -> llvm::Value * {
+            return width == 1 ? value : b.CreateVectorSplat(width, value);
+        };
+        auto * input = inputs[i];
+        const auto & access = program.accesses[i];
+        if (fusion_flat_access(access)) {
+            auto * pointer = b.CreateInBoundsGEP(f32, input, index);
+            pointer = b.CreateBitCast(pointer, fusion_pointer_type(value_type));
+            return b.CreateAlignedLoad(value_type, pointer, llvm::Align(alignof(float)));
+        }
+        if (access.ne[0] == 1 && access.ne[1] == 1 && access.ne[2] == 1 && access.ne[3] == 1) {
+            return splat(b.CreateAlignedLoad(f32, input, llvm::Align(alignof(float))));
+        }
+        auto offset_for = [&](llvm::Value * position, bool vector) {
+            auto constant = [&](uint64_t value) -> llvm::Value * {
+                return vector ? splat(b.getInt64(value)) : b.getInt64(value);
+            };
+            llvm::Value * offset = constant(0);
+            for (int d = 0; d < 4; ++d) {
+                if (access.ne[d] > 1) {
+                    auto * coordinate = b.CreateURem(position, constant(program.ne[d]));
+                    if (access.ne[d] != program.ne[d]) {
+                        coordinate = b.CreateURem(coordinate, constant(access.ne[d]));
+                    }
+                    offset = b.CreateAdd(offset, b.CreateMul(coordinate, constant(access.nb[d] / sizeof(float))));
+                }
+                if (d != 3) {
+                    position = b.CreateUDiv(position, constant(program.ne[d]));
+                }
+            }
+            return offset;
+        };
+        if (width == 1) {
+            auto * pointer = b.CreateInBoundsGEP(f32, input, offset_for(index, false));
+            return b.CreateAlignedLoad(f32, pointer, llvm::Align(alignof(float)));
+        }
+        std::vector<llvm::Constant *> lane_values;
+        for (unsigned lane = 0; lane < width; ++lane) {
+            lane_values.push_back(b.getInt64(lane));
+        }
+        auto * lanes = llvm::ConstantVector::get(lane_values);
+        auto gather = [&](llvm::Value * offset) {
+            auto * pointer = b.CreateInBoundsGEP(f32, input, offset);
+            auto * mask = llvm::Constant::getAllOnesValue(llvm::FixedVectorType::get(b.getInt1Ty(), width));
+            return b.CreateMaskedGather(value_type, pointer, llvm::Align(alignof(float)), mask);
+        };
+        auto indexed = [&] {
+            return gather(offset_for(b.CreateAdd(splat(index), lanes), true));
+        };
+        const auto linear = fusion_linear_access(access, program.ne);
+        if (linear.first < width) {
+            return indexed();
+        }
+        auto * fast  = llvm::BasicBlock::Create(context, "access.linear", function);
+        auto * slow  = llvm::BasicBlock::Create(context, "access.indexed", function);
+        auto * merge = llvm::BasicBlock::Create(context, "access.merge", function);
+        auto * position = b.CreateURem(index, b.getInt64(linear.first));
+        b.CreateCondBr(b.CreateICmpULE(position, b.getInt64(linear.first - width)), fast, slow);
+
+        b.SetInsertPoint(fast);
+        auto * offset = offset_for(index, false);
+        llvm::Value * loaded;
+        if (linear.second == 0) {
+            auto * pointer = b.CreateInBoundsGEP(f32, input, offset);
+            loaded = splat(b.CreateAlignedLoad(f32, pointer, llvm::Align(alignof(float))));
+        } else if (linear.second == 1) {
+            auto * pointer = b.CreateInBoundsGEP(f32, input, offset);
+            pointer = b.CreateBitCast(pointer, fusion_pointer_type(value_type));
+            loaded = b.CreateAlignedLoad(value_type, pointer, llvm::Align(alignof(float)));
+        } else {
+            loaded = gather(b.CreateAdd(splat(offset), b.CreateMul(lanes, splat(b.getInt64(linear.second)))));
+        }
+        b.CreateBr(merge);
+
+        b.SetInsertPoint(slow);
+        auto * boundary = indexed();
+        b.CreateBr(merge);
+
+        b.SetInsertPoint(merge);
+        auto * value = b.CreatePHI(value_type, 2);
+        value->addIncoming(loaded, fast);
+        value->addIncoming(boundary, slow);
+        return value;
+    };
+
+    if (fusion_normalizes(program)) {
+        // Multi-stage row normalization: arg3 = begin_row, arg4 = end_row.
+        const int K = program.reduction.count;
+        const uint64_t cols = uint64_t(program.ne[0]);
+        auto * cols_i64 = b.getInt64(cols);
+        auto * cols_f32 = llvm::ConstantFP::get(f32, float(cols));
+
+        int cached_out[GGML_FUSION_MAX_REDUCTIONS];
+        for (int r = 0; r < K; ++r) { cached_out[r] = -1; }
+        for (int r = 1; r < K; ++r) {
+            const int red_val = program.reduction.values[r];
+            const int red_src = program.values[red_val].src[0];
+            if (red_src < 0) continue;
+            int found_out = -1;
+            for (int o = 0; o < program.outputs; ++o) {
+                if (program.roots[o] == red_src && program.stores[o].domain == uint8_t(r + 1)) {
+                    found_out = o;
+                    break;
+                }
+            }
+            if (found_out < 0) continue;
+            bool clean = true;
+            for (int j = 0; j < program.count && clean; ++j) {
+                if (j == red_val || program.values[j].domain <= uint8_t(r + 1)) continue;
+                const auto & val = program.values[j];
+                const int nsrc = (val.op == GGML_OP_ADD || val.op == GGML_OP_SUB || val.op == GGML_OP_MUL || val.op == GGML_OP_DIV) ? 2 : 1;
+                for (int s = 0; s < nsrc; ++s) {
+                    if (val.src[s] >= 0 && program.values[val.src[s]].domain <= uint8_t(r + 1)) {
+                        clean = false;
                     }
                 }
-                return offset;
+            }
+            if (clean) cached_out[r] = found_out;
+        }
+
+        auto * row_test = llvm::BasicBlock::Create(context, "row.test", function);
+        auto * row_body = llvm::BasicBlock::Create(context, "row.body", function);
+        b.CreateBr(row_test);
+
+        b.SetInsertPoint(row_test);
+        auto * row = b.CreatePHI(b.getInt64Ty(), 2);
+        row->addIncoming(function->getArg(3), entry);
+        b.CreateCondBr(b.CreateICmpULT(row, function->getArg(4)), row_body, done);
+
+        b.SetInsertPoint(row_body);
+        auto * row_base = b.CreateMul(row, cols_i64);
+
+        llvm::Value * inv_vals[GGML_FUSION_MAX_REDUCTIONS]  = {};
+        llvm::Value * mean_vals[GGML_FUSION_MAX_REDUCTIONS] = {};
+
+        auto emit_stage_values = [&](int start_stage, int max_stage, llvm::Value * idx, unsigned width,
+                                     std::vector<llvm::Value *> & values) {
+            llvm::Type * value_type = width == 1 ? f32 : llvm::FixedVectorType::get(f32, width);
+            auto splat = [&](llvm::Value * v) -> llvm::Value * {
+                return width == 1 ? v : b.CreateVectorSplat(width, v);
+            };
+            std::vector<llvm::Value *> sources(program.inputs, nullptr);
+            auto eval_domain = [&](uint8_t d) {
+                for (int k = 0; k < program.inputs; ++k) {
+                    if (program.accesses[k].domain == d) {
+                        sources[k] = load_input(k, idx, width);
+                    }
+                }
+                for (int j = 0; j < program.count; ++j) {
+                    const auto & op = program.values[j];
+                    if (op.domain != d || fusion_is_reduction_value(program, j)) continue;
+                    auto * x = op.src[0] < 0 ? sources[-1 - op.src[0]] : values[op.src[0]];
+                    const bool bin = op.op == GGML_OP_ADD || op.op == GGML_OP_SUB || op.op == GGML_OP_MUL || op.op == GGML_OP_DIV;
+                    auto * y = bin ? (op.src[1] < 0 ? sources[-1 - op.src[1]] : values[op.src[1]]) : nullptr;
+                    values[j] = emit_op(op, x, y, width);
+                }
+            };
+            auto apply_norm = [&](int s) {
+                const int rv = program.reduction.values[s];
+                const auto & op = program.values[rv];
+                auto * x = op.src[0] < 0 ? sources[-1 - op.src[0]] : values[op.src[0]];
+                if (op.op == GGML_OP_NORM) {
+                    values[rv] = b.CreateFMul(b.CreateFSub(x, splat(mean_vals[s])), splat(inv_vals[s]));
+                } else {
+                    values[rv] = b.CreateFMul(x, splat(inv_vals[s]));
+                }
             };
 
-            if (width == 1) {
-                auto * pointer = b.CreateInBoundsGEP(f32, input, offset_for(index, false));
-                sources.push_back(b.CreateAlignedLoad(f32, pointer, llvm::Align(alignof(float))));
-                continue;
-            }
-
-            std::vector<llvm::Constant *> lane_values;
-            for (unsigned lane = 0; lane < width; ++lane) {
-                lane_values.push_back(b.getInt64(lane));
-            }
-            auto * lanes = llvm::ConstantVector::get(lane_values);
-            auto gather = [&](llvm::Value * offset) {
-                auto * pointer = b.CreateInBoundsGEP(f32, input, offset);
-                auto * mask = llvm::Constant::getAllOnesValue(llvm::FixedVectorType::get(b.getInt1Ty(), width));
-                return b.CreateMaskedGather(value_type, pointer, llvm::Align(alignof(float)), mask);
-            };
-            auto indexed = [&] {
-                return gather(offset_for(b.CreateAdd(splat(index), lanes), true));
-            };
-
-            const auto linear = fusion_linear_access(access, program.ne);
-            if (linear.first < width) {
-                sources.push_back(indexed());
-                continue;
-            }
-
-            // Unravel only the first lane when the vector stays within an affine span.
-            auto * fast = llvm::BasicBlock::Create(context, "access.linear", function);
-            auto * slow = llvm::BasicBlock::Create(context, "access.indexed", function);
-            auto * merge = llvm::BasicBlock::Create(context, "access.merge", function);
-            auto * position = b.CreateURem(index, b.getInt64(linear.first));
-            b.CreateCondBr(b.CreateICmpULE(position, b.getInt64(linear.first - width)), fast, slow);
-
-            b.SetInsertPoint(fast);
-            auto * offset = offset_for(index, false);
-            llvm::Value * loaded;
-            if (linear.second == 0) {
-                auto * pointer = b.CreateInBoundsGEP(f32, input, offset);
-                loaded = splat(b.CreateAlignedLoad(f32, pointer, llvm::Align(alignof(float))));
-            } else if (linear.second == 1) {
-                auto * pointer = b.CreateInBoundsGEP(f32, input, offset);
-                pointer = b.CreateBitCast(pointer, fusion_pointer_type(value_type));
-                loaded = b.CreateAlignedLoad(value_type, pointer, llvm::Align(alignof(float)));
+            if (start_stage > 0) {
+                const int c_src = program.values[program.reduction.values[start_stage]].src[0];
+                auto * ptr = b.CreateBitCast(b.CreateInBoundsGEP(f32, outputs[cached_out[start_stage]], idx), fusion_pointer_type(value_type));
+                values[c_src] = b.CreateAlignedLoad(value_type, ptr, llvm::Align(alignof(float)));
+                for (int s = start_stage; s < max_stage; ++s) {
+                    apply_norm(s);
+                    eval_domain(uint8_t(s + 2));
+                }
             } else {
-                loaded = gather(b.CreateAdd(splat(offset), b.CreateMul(lanes, splat(b.getInt64(linear.second)))));
+                eval_domain(1);
+                for (int s = 0; s < max_stage; ++s) {
+                    apply_norm(s);
+                    eval_domain(uint8_t(s + 2));
+                }
             }
-            b.CreateBr(merge);
+        };
 
-            b.SetInsertPoint(slow);
-            auto * boundary = indexed();
-            b.CreateBr(merge);
+        auto store_output = [&](int o, llvm::Value * val, llvm::Value * idx, unsigned width) {
+            llvm::Type * value_type = width == 1 ? f32 : llvm::FixedVectorType::get(f32, width);
+            auto * ptr = b.CreateBitCast(b.CreateInBoundsGEP(f32, outputs[o], idx), fusion_pointer_type(value_type));
+            b.CreateAlignedStore(val, ptr, llvm::Align(alignof(float)));
+        };
 
-            b.SetInsertPoint(merge);
-            auto * value = b.CreatePHI(value_type, 2);
-            value->addIncoming(loaded, fast);
-            value->addIncoming(boundary, slow);
-            sources.push_back(value);
+        // Passes 0 .. K-1: reduce each norm stage
+        auto * vec_ty = llvm::FixedVectorType::get(f32, fusion_width);
+        auto * zero_v = llvm::Constant::getNullValue(vec_ty);
+        auto * zero_s = llvm::ConstantFP::get(f32, 0.0f);
+
+        for (int r = 0; r < K; ++r) {
+            const int red_val = program.reduction.values[r];
+            const auto & rv = program.values[red_val];
+            const bool is_ln = rv.op == GGML_OP_NORM;
+            const bool is_l2 = rv.op == GGML_OP_L2_NORM;
+
+            int start_stage = 0;
+            for (int c = r - 1; c >= 1; --c) {
+                if (cached_out[c] >= 0) {
+                    start_stage = c;
+                    break;
+                }
+            }
+
+            auto * pre_bb = b.GetInsertBlock();
+            auto * vt = llvm::BasicBlock::Create(context, "red.vtest", function);
+            auto * vb = llvm::BasicBlock::Create(context, "red.vbody", function);
+            auto * st = llvm::BasicBlock::Create(context, "red.stest", function);
+            auto * sb = llvm::BasicBlock::Create(context, "red.sbody", function);
+            auto * rd = llvm::BasicBlock::Create(context, "red.done", function);
+            b.CreateBr(vt);
+
+            b.SetInsertPoint(vt);
+            auto * col_v = b.CreatePHI(b.getInt64Ty(), 2);
+            auto * sum_v = b.CreatePHI(vec_ty, 2);
+            llvm::PHINode * sm_v = is_ln ? b.CreatePHI(vec_ty, 2) : nullptr;
+            col_v->addIncoming(b.getInt64(0), pre_bb);
+            sum_v->addIncoming(zero_v, pre_bb);
+            if (is_ln) sm_v->addIncoming(zero_v, pre_bb);
+            b.CreateCondBr(b.CreateICmpUGE(b.CreateSub(cols_i64, col_v), b.getInt64(fusion_width)), vb, st);
+
+            b.SetInsertPoint(vb);
+            auto * idx_v = b.CreateAdd(row_base, col_v);
+            std::vector<llvm::Value *> vals_v(program.count, nullptr);
+            emit_stage_values(start_stage, r, idx_v, fusion_width, vals_v);
+            if (r == 1 && start_stage == 0) {
+                for (int o = 0; o < program.outputs; ++o) {
+                    if (program.stores[o].domain == 1) store_output(o, vals_v[program.roots[o]], idx_v, fusion_width);
+                }
+            }
+            if (r >= 1) {
+                for (int o = 0; o < program.outputs; ++o) {
+                    if (program.stores[o].domain == uint8_t(r + 1)) store_output(o, vals_v[program.roots[o]], idx_v, fusion_width);
+                }
+            }
+            llvm::Value * in_v = rv.src[0] < 0 ? load_input(-1 - rv.src[0], idx_v, fusion_width) : vals_v[rv.src[0]];
+            auto * next_sum_v = b.CreateFAdd(sum_v, b.CreateFMul(in_v, in_v));
+            llvm::Value * next_sm_v = is_ln ? b.CreateFAdd(sm_v, in_v) : nullptr;
+            auto * next_col_v = b.CreateAdd(col_v, b.getInt64(fusion_width));
+            auto * vb_end = b.GetInsertBlock();
+            b.CreateBr(vt);
+            col_v->addIncoming(next_col_v, vb_end);
+            sum_v->addIncoming(next_sum_v, vb_end);
+            if (is_ln) sm_v->addIncoming(next_sm_v, vb_end);
+
+            b.SetInsertPoint(st);
+            // Horizontal sum of sum_v (and sm_v)
+            llvm::Value * init_sum_s = zero_s;
+            llvm::Value * init_sm_s  = zero_s;
+            for (unsigned lane = 0; lane < fusion_width; ++lane) {
+                init_sum_s = b.CreateFAdd(init_sum_s, b.CreateExtractElement(sum_v, b.getInt64(lane)));
+                if (is_ln) init_sm_s = b.CreateFAdd(init_sm_s, b.CreateExtractElement(sm_v, b.getInt64(lane)));
+            }
+            auto * st_pre = b.GetInsertBlock();
+            auto * st_loop = llvm::BasicBlock::Create(context, "red.sloop", function);
+            b.CreateBr(st_loop);
+
+            b.SetInsertPoint(st_loop);
+            auto * col_s = b.CreatePHI(b.getInt64Ty(), 2);
+            auto * sum_s = b.CreatePHI(f32, 2);
+            llvm::PHINode * sm_s = is_ln ? b.CreatePHI(f32, 2) : nullptr;
+            col_s->addIncoming(col_v, st_pre);
+            sum_s->addIncoming(init_sum_s, st_pre);
+            if (is_ln) sm_s->addIncoming(init_sm_s, st_pre);
+            b.CreateCondBr(b.CreateICmpULT(col_s, cols_i64), sb, rd);
+
+            b.SetInsertPoint(sb);
+            auto * idx_s = b.CreateAdd(row_base, col_s);
+            std::vector<llvm::Value *> vals_s(program.count, nullptr);
+            emit_stage_values(start_stage, r, idx_s, 1, vals_s);
+            if (r == 1 && start_stage == 0) {
+                for (int o = 0; o < program.outputs; ++o) {
+                    if (program.stores[o].domain == 1) store_output(o, vals_s[program.roots[o]], idx_s, 1);
+                }
+            }
+            if (r >= 1) {
+                for (int o = 0; o < program.outputs; ++o) {
+                    if (program.stores[o].domain == uint8_t(r + 1)) store_output(o, vals_s[program.roots[o]], idx_s, 1);
+                }
+            }
+            llvm::Value * in_s = rv.src[0] < 0 ? load_input(-1 - rv.src[0], idx_s, 1) : vals_s[rv.src[0]];
+            auto * next_sum_s = b.CreateFAdd(sum_s, b.CreateFMul(in_s, in_s));
+            llvm::Value * next_sm_s = is_ln ? b.CreateFAdd(sm_s, in_s) : nullptr;
+            auto * next_col_s = b.CreateAdd(col_s, b.getInt64(1));
+            auto * sb_end = b.GetInsertBlock();
+            b.CreateBr(st_loop);
+            col_s->addIncoming(next_col_s, sb_end);
+            sum_s->addIncoming(next_sum_s, sb_end);
+            if (is_ln) sm_s->addIncoming(next_sm_s, sb_end);
+
+            b.SetInsertPoint(rd);
+            auto * eps = params[rv.param];
+            auto * one = llvm::ConstantFP::get(f32, 1.0f);
+            if (is_ln) {
+                mean_vals[r] = b.CreateFDiv(sm_s, cols_f32);
+                auto * var = b.CreateFSub(b.CreateFDiv(sum_s, cols_f32), b.CreateFMul(mean_vals[r], mean_vals[r]));
+                inv_vals[r] = b.CreateFDiv(one, b.CreateUnaryIntrinsic(llvm::Intrinsic::sqrt, b.CreateFAdd(var, eps)));
+            } else if (is_l2) {
+                auto * eps2 = b.CreateFMul(eps, eps);
+                auto * denom = b.CreateSelect(b.CreateFCmpOGT(sum_s, eps2), sum_s, eps2);
+                inv_vals[r] = b.CreateFDiv(one, b.CreateUnaryIntrinsic(llvm::Intrinsic::sqrt, denom));
+            } else {
+                inv_vals[r] = b.CreateFDiv(one, b.CreateUnaryIntrinsic(llvm::Intrinsic::sqrt, b.CreateFAdd(b.CreateFDiv(sum_s, cols_f32), eps)));
+            }
+        }
+
+        // Final Pass K: apply final norm & store outputs
+        int final_start = 0;
+        for (int c = K - 1; c >= 1; --c) {
+            if (cached_out[c] >= 0) {
+                final_start = c;
+                break;
+            }
+        }
+        auto output_stored_in_final = [&](int o) {
+            return program.stores[o].domain == uint8_t(K + 1) || (K == 1 && program.stores[o].domain == 1);
+        };
+
+        auto * fin_pre = b.GetInsertBlock();
+        auto * fvt = llvm::BasicBlock::Create(context, "fin.vtest", function);
+        auto * fvb = llvm::BasicBlock::Create(context, "fin.vbody", function);
+        auto * fst = llvm::BasicBlock::Create(context, "fin.stest", function);
+        auto * fsb = llvm::BasicBlock::Create(context, "fin.sbody", function);
+        auto * rnext = llvm::BasicBlock::Create(context, "row.next", function);
+        b.CreateBr(fvt);
+
+        b.SetInsertPoint(fvt);
+        auto * fcol_v = b.CreatePHI(b.getInt64Ty(), 2);
+        fcol_v->addIncoming(b.getInt64(0), fin_pre);
+        b.CreateCondBr(b.CreateICmpUGE(b.CreateSub(cols_i64, fcol_v), b.getInt64(fusion_width)), fvb, fst);
+
+        b.SetInsertPoint(fvb);
+        auto * fidx_v = b.CreateAdd(row_base, fcol_v);
+        std::vector<llvm::Value *> fvals_v(program.count, nullptr);
+        emit_stage_values(final_start, K, fidx_v, fusion_width, fvals_v);
+        for (int o = 0; o < program.outputs; ++o) {
+            if (output_stored_in_final(o)) store_output(o, fvals_v[program.roots[o]], fidx_v, fusion_width);
+        }
+        auto * fnext_v = b.CreateAdd(fcol_v, b.getInt64(fusion_width));
+        auto * fvb_end = b.GetInsertBlock();
+        b.CreateBr(fvt);
+        fcol_v->addIncoming(fnext_v, fvb_end);
+
+        b.SetInsertPoint(fst);
+        auto * fcol_s = b.CreatePHI(b.getInt64Ty(), 2);
+        fcol_s->addIncoming(fcol_v, fvt);
+        b.CreateCondBr(b.CreateICmpULT(fcol_s, cols_i64), fsb, rnext);
+
+        b.SetInsertPoint(fsb);
+        auto * fidx_s = b.CreateAdd(row_base, fcol_s);
+        std::vector<llvm::Value *> fvals_s(program.count, nullptr);
+        emit_stage_values(final_start, K, fidx_s, 1, fvals_s);
+        for (int o = 0; o < program.outputs; ++o) {
+            if (output_stored_in_final(o)) store_output(o, fvals_s[program.roots[o]], fidx_s, 1);
+        }
+        auto * fnext_s = b.CreateAdd(fcol_s, b.getInt64(1));
+        auto * fsb_end = b.GetInsertBlock();
+        b.CreateBr(fst);
+        fcol_s->addIncoming(fnext_s, fsb_end);
+
+        b.SetInsertPoint(rnext);
+        auto * next_row = b.CreateAdd(row, b.getInt64(1));
+        b.CreateBr(row_test);
+        row->addIncoming(next_row, rnext);
+
+        // Remove unused pointwise blocks so LLVM verifier is happy
+        vector_test->eraseFromParent();
+        vector_body->eraseFromParent();
+        scalar_test->eraseFromParent();
+        scalar_body->eraseFromParent();
+
+        b.SetInsertPoint(done);
+        b.CreateRetVoid();
+        return module;
+    }
+
+    auto emit = [&](llvm::Value * index, unsigned width) {
+        llvm::Type * value_type = width == 1 ? f32 : llvm::FixedVectorType::get(f32, width);
+        std::vector<llvm::Value *> sources;
+        for (int i = 0; i < program.inputs; ++i) {
+            sources.push_back(load_input(i, index, width));
         }
 
         std::vector<llvm::Value *> values;
-
         auto source = [&](int ref) { return ref < 0 ? sources[-1 - ref] : values[ref]; };
 
         for (int i = 0; i < program.count; ++i) {
             const auto & op = program.values[i];
-
             auto * x = source(op.src[0]);
-            llvm::Value * value = nullptr;
-
-            switch (op.op) {
-                case GGML_OP_ADD: value = b.CreateFAdd(x, source(op.src[1])); break;
-                case GGML_OP_SUB: value = b.CreateFSub(x, source(op.src[1])); break;
-                case GGML_OP_MUL: value = b.CreateFMul(x, source(op.src[1])); break;
-                case GGML_OP_DIV: value = b.CreateFDiv(x, source(op.src[1])); break;
-                case GGML_OP_SCALE: {
-                    auto * product = b.CreateFMul(x, splat(params[op.param]));
-                    auto * bias    = params[op.param + 1];
-
-                    // The CPU kernel omits the addition for either signed zero.
-                    value = b.CreateSelect(b.CreateFCmpOEQ(bias, llvm::ConstantFP::get(f32, 0)), product, b.CreateFAdd(product, splat(bias)));
-                } break;
-                case GGML_OP_CLAMP: {
-                    auto * lo    = splat(params[op.param]);
-                    auto * hi    = splat(params[op.param + 1]);
-                    auto * upper = b.CreateSelect(b.CreateFCmpOLT(x, hi), x, hi);
-
-                    value = b.CreateSelect(b.CreateFCmpOGT(upper, lo), upper, lo);
-                } break;
-                case GGML_OP_SQR:  value = b.CreateFMul(x, x);                               break;
-                case GGML_OP_SQRT: value = b.CreateUnaryIntrinsic(llvm::Intrinsic::sqrt, x); break;
-                case GGML_OP_CONT: value = x;                                                break;
-                case GGML_OP_UNARY:
-                    switch (op.unary) {
-                        case GGML_UNARY_OP_NEG: value = b.CreateFNeg(x);                                  break;
-                        case GGML_UNARY_OP_ABS: value = b.CreateUnaryIntrinsic(llvm::Intrinsic::fabs, x); break;
-                        case GGML_UNARY_OP_RELU: {
-                            auto * zero = llvm::Constant::getNullValue(value_type);
-
-                            value = b.CreateSelect(b.CreateFCmpOGT(x, zero), x, zero);
-                        } break;
-                        default: GGML_ABORT("unsupported CPU fusion unary op");
-                    }
-                    break;
-                default: GGML_ABORT("unsupported CPU fusion op");
-            }
-
-            values.push_back(value);
+            const bool bin = op.op == GGML_OP_ADD || op.op == GGML_OP_SUB || op.op == GGML_OP_MUL || op.op == GGML_OP_DIV;
+            auto * y = bin ? source(op.src[1]) : nullptr;
+            values.push_back(emit_op(op, x, y, width));
         }
 
         for (int i = 0; i < program.outputs; ++i) {
@@ -557,6 +949,13 @@ public:
             }).create();
         if (result) {
             jit = std::move(*result);
+            auto gen = llvm::orc::DynamicLibrarySearchGenerator::GetForCurrentProcess(
+                jit->getDataLayout().getGlobalPrefix());
+            if (gen) {
+                jit->getMainJITDylib().addGenerator(std::move(*gen));
+            } else {
+                GGML_LOG_WARN("CPU fusion: %s\n", llvm::toString(gen.takeError()).c_str());
+            }
         } else {
             GGML_LOG_WARN("CPU fusion: %s\n", llvm::toString(result.takeError()).c_str());
         }
@@ -565,7 +964,9 @@ public:
     fusion_kernel get(const ggml_fusion_program & program) {
         const auto normalized = fusion_kernel_program(program);
         ggml_fusion_schedule schedule;
-        schedule.kind    = normalized.indexed ? GGML_FUSION_SCHEDULE_POINTWISE_INDEXED : GGML_FUSION_SCHEDULE_POINTWISE_FLAT;
+        schedule.kind    = fusion_normalizes(normalized) ? GGML_FUSION_SCHEDULE_NORMALIZE_ROWS
+                         : normalized.indexed ? GGML_FUSION_SCHEDULE_POINTWISE_INDEXED
+                         : GGML_FUSION_SCHEDULE_POINTWISE_FLAT;
         schedule.threads = 1;
         schedule.tile    = fusion_width;
 
@@ -602,7 +1003,7 @@ public:
         module->print(stream, nullptr);
         stream.flush();
 
-        const std::string name = "ggml_cpu_fusion_" + fusion_digest("cpu-fusion-v1\n" + target + "\n" + inserted->first + "\n" + ir);
+        const std::string name = "ggml_cpu_fusion_" + fusion_digest("cpu-fusion-v2\n" + target + "\n" + inserted->first + "\n" + ir);
         module->getFunction("ggml_cpu_fusion")->setName(name);
         module->setModuleIdentifier(name);
 
@@ -716,7 +1117,7 @@ ggml_cpu_fusion_plan * ggml_cpu_fusion_plan_create(const ggml_cgraph * graph) {
 
             fusion_binding binding;
             binding.kernel = kernel;
-            binding.n      = region.n;
+            binding.n      = fusion_normalizes(program) ? (region.n / uint64_t(program.ne[0])) : region.n;
             binding.skip   = region.count - 1;
 
             for (int j = 0; j < program.inputs; ++j) {

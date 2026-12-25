@@ -8,8 +8,12 @@ static bool fusion_binary(ggml_op op) {
     return op == GGML_OP_ADD || op == GGML_OP_SUB || op == GGML_OP_MUL || op == GGML_OP_DIV;
 }
 
+static bool fusion_normalizes_op(ggml_op op) {
+    return op == GGML_OP_RMS_NORM || op == GGML_OP_L2_NORM || op == GGML_OP_NORM;
+}
+
 static bool fusion_reduces(const ggml_tensor * node) {
-    return node->op == GGML_OP_SUM_ROWS || node->op == GGML_OP_MEAN || node->op == GGML_OP_SUM || node->op == GGML_OP_RMS_NORM;
+    return node->op == GGML_OP_SUM_ROWS || node->op == GGML_OP_MEAN || node->op == GGML_OP_SUM || fusion_normalizes_op(node->op);
 }
 
 static int fusion_sources(const ggml_tensor * node) {
@@ -25,6 +29,8 @@ static int fusion_sources(const ggml_tensor * node) {
         case GGML_OP_LOG:
         case GGML_OP_CLAMP:
         case GGML_OP_RMS_NORM:
+        case GGML_OP_L2_NORM:
+        case GGML_OP_NORM:
         case GGML_OP_SUM_ROWS:
         case GGML_OP_MEAN:
         case GGML_OP_SUM: return 1;
@@ -38,7 +44,10 @@ static int fusion_sources(const ggml_tensor * node) {
                 case GGML_UNARY_OP_ABS:
                 case GGML_UNARY_OP_SGN:
                 case GGML_UNARY_OP_EXP:
-                case GGML_UNARY_OP_TANH: return 1;
+                case GGML_UNARY_OP_TANH:
+                case GGML_UNARY_OP_GELU:
+                case GGML_UNARY_OP_GELU_ERF:
+                case GGML_UNARY_OP_GELU_QUICK: return 1;
                 default: return 0;
             }
         default: return 0;
@@ -99,7 +108,7 @@ static bool fusion_dense(const ggml_tensor * tensor, const ggml_tensor * shape, 
 static bool fusion_reduction_input(const ggml_tensor * node, const ggml_tensor * shape, uint64_t & n) {
     const auto * input = node->src[0];
 
-    if (node->op == GGML_OP_RMS_NORM) {
+    if (fusion_normalizes_op(node->op)) {
         return fusion_layout(input, n) && ggml_are_same_shape(input, shape) && input->nb[0] == sizeof(float);
     }
 
@@ -215,7 +224,7 @@ struct fusion_builder {
             }
 
             auto access = fusion_access(source);
-            access.domain = fusion_reduces(node) ? 1 : value.domain;
+            access.domain = fusion_reduces(node) ? uint8_t(value.domain > 1 ? value.domain - 1 : 1) : value.domain;
             const auto * shape = fusion_reduces(node) ? source : node;
             for (int d = 0; d < 4; ++d) {
                 if (source->ne[d] != shape->ne[d]) {
@@ -244,7 +253,7 @@ struct fusion_builder {
             value.src[s] = -1 - slot;
         }
 
-        const int params = node->op == GGML_OP_RMS_NORM ? 1 : node->op == GGML_OP_SCALE || node->op == GGML_OP_CLAMP ? 2 : 0;
+        const int params = fusion_normalizes_op(node->op) ? 1 : node->op == GGML_OP_SCALE || node->op == GGML_OP_CLAMP ? 2 : 0;
         if (params) {
             if (program.params + params > GGML_FUSION_MAX_PARAMS) {
                 return -1;
@@ -363,29 +372,34 @@ bool ggml_fusion_build(const ggml_cgraph * graph, int start, ggml_fusion_region 
     int count = 0;
     uint64_t n;
     const ggml_tensor * shape = fusion_reduces(graph->nodes[start]) ? graph->nodes[start]->src[0] : graph->nodes[start];
-    int reduction = -1;
+    int reductions[GGML_FUSION_MAX_REDUCTIONS] = {};
+    int n_reductions = 0;
     while (count < GGML_FUSION_MAX_VALUES && count < graph->n_nodes - start) {
         const auto * node = graph->nodes[start + count];
         const int sources = fusion_sources(node);
         if (fusion_reduces(node)) {
             uint64_t elements;
-            if (reduction >= 0 || node->type != GGML_TYPE_F32 || !node->src[0] ||
+            const bool norm = fusion_normalizes_op(node->op);
+            if (n_reductions >= GGML_FUSION_MAX_REDUCTIONS ||
+                (n_reductions > 0 && (!norm || !fusion_normalizes_op(graph->nodes[start + reductions[0]]->op))) ||
+                node->type != GGML_TYPE_F32 || !node->src[0] ||
                 node->src[0]->type != GGML_TYPE_F32 || !fusion_reduction_input(node, shape, elements) ||
-                (node->op == GGML_OP_SUM ? elements > 16777216 : node->src[0]->ne[0] > 4096)) {
+                (node->op == GGML_OP_SUM ? elements > 16777216 : node->src[0]->ne[0] > (norm ? 32768 : 4096))) {
                 break;
             }
 
-            if (node->op != GGML_OP_RMS_NORM && fusion_sources(node->src[0]) &&
+            if (!norm && fusion_sources(node->src[0]) &&
                 fusion_member(graph, start, count, node->src[0]) < 0) {
                 break;
             }
 
-            reduction = count;
+            reductions[n_reductions++] = count;
             shape = node;
         }
 
+        const bool inplace_view = node->view_src && node->view_offs == 0 && node->view_src == node->src[0];
         if (!sources || !(node->flags & GGML_TENSOR_FLAG_COMPUTE) ||
-            (node->view_src && node->op != GGML_OP_RMS_NORM) ||
+            (node->view_src && !fusion_normalizes_op(node->op) && !inplace_view) ||
             !fusion_dense(node, shape, n)) {
             break;
         }
@@ -456,7 +470,7 @@ bool ggml_fusion_build(const ggml_cgraph * graph, int start, ggml_fusion_region 
         bool valid = true;
         for (int i = 0; i < count; ++i) {
             const auto * node = graph->nodes[start + i];
-            if ((node->flags & GGML_TENSOR_FLAG_OUTPUT) || (node->view_src && node->op == GGML_OP_RMS_NORM) ||
+            if ((node->flags & GGML_TENSOR_FLAG_OUTPUT) || node->view_src ||
                 ggml_node_get_use_count(graph, start + i) > region.uses[i] || region.uses[i] == 0) {
                 if (program.outputs == GGML_FUSION_MAX_OUTPUTS) {
                     valid = false;
@@ -471,31 +485,77 @@ bool ggml_fusion_build(const ggml_cgraph * graph, int start, ggml_fusion_region 
         }
 
         uint8_t domains[GGML_FUSION_MAX_VALUES] = {};
-        const int reduced = reduction < count ? reduction : -1;
-        if (valid && reduced >= 0) {
-            const auto * reduce = graph->nodes[start + reduced];
-            const int producer = fusion_member(graph, start, count, reduce->src[0]);
-            valid = producer < 0 || fusion_mark_domain(graph, start, count, producer, reduced, 1, domains);
-            for (int k = 0; valid && k < program.outputs; ++k) {
-                valid = fusion_mark_domain(graph, start, count, region.output_indices[k] - start, reduced, 2, domains);
-                program.stores[k].domain = 2;
-            }
-
-            int producers = 0;
-            for (int i = 0; valid && i < count; ++i) {
-                const auto * node = graph->nodes[start + i];
-                valid = domains[i] && node->type == GGML_TYPE_F32;
-                if (domains[i] == 1) {
-                    ++producers;
-                    valid = valid && !(node->flags & GGML_TENSOR_FLAG_OUTPUT) &&
-                        ggml_node_get_use_count(graph, start + i) == region.uses[i] && region.uses[i] > 0;
+        int n_red = 0;
+        while (n_red < n_reductions && reductions[n_red] < count) {
+            ++n_red;
+        }
+        const int reduced = n_red > 0 ? reductions[0] : -1;
+        if (valid && n_red > 0) {
+            const auto * first_reduce = graph->nodes[start + reductions[0]];
+            if (fusion_normalizes_op(first_reduce->op)) {
+                // Multi-stage row normalization: assign domains 1 .. n_red + 1.
+                // Live-out outputs are permitted in any domain.
+                for (int i = 0; valid && i < count; ++i) {
+                    const auto * node = graph->nodes[start + i];
+                    valid = node->type == GGML_TYPE_F32;
+                    int red_idx = -1;
+                    for (int r = 0; r < n_red; ++r) {
+                        if (reductions[r] == i) {
+                            red_idx = r;
+                            break;
+                        }
+                    }
+                    if (red_idx >= 0) {
+                        domains[i] = uint8_t(red_idx + 2);
+                        const int src_m = fusion_member(graph, start, count, node->src[0]);
+                        valid = valid && (src_m < 0 || domains[src_m] <= uint8_t(red_idx + 1));
+                    } else {
+                        uint8_t d = 1;
+                        for (int s = 0; s < fusion_sources(node); ++s) {
+                            const int src_m = fusion_member(graph, start, count, node->src[s]);
+                            if (src_m >= 0) {
+                                if (src_m >= i) {
+                                    valid = false;
+                                } else if (domains[src_m] > d) {
+                                    d = domains[src_m];
+                                }
+                            }
+                        }
+                        domains[i] = d;
+                    }
                 }
-            }
+                for (int k = 0; valid && k < program.outputs; ++k) {
+                    program.stores[k].domain = domains[region.output_indices[k] - start];
+                }
+                for (int r = 0; valid && r < n_red; ++r) {
+                    uint64_t elements;
+                    const auto * red_node = graph->nodes[start + reductions[r]];
+                    valid = fusion_reduction_input(red_node, red_node->src[0], elements);
+                }
+            } else {
+                const int producer = fusion_member(graph, start, count, first_reduce->src[0]);
+                valid = producer < 0 || fusion_mark_domain(graph, start, count, producer, reduced, 1, domains);
+                for (int k = 0; valid && k < program.outputs; ++k) {
+                    valid = fusion_mark_domain(graph, start, count, region.output_indices[k] - start, reduced, 2, domains);
+                    program.stores[k].domain = 2;
+                }
 
-            uint64_t elements;
-            valid = valid && fusion_reduction_input(reduce, reduce->src[0], elements);
-            if (valid && reduce->op == GGML_OP_SUM && elements > 4096 && producers < 2) {
-                valid = false;
+                int producers = 0;
+                for (int i = 0; valid && i < count; ++i) {
+                    const auto * node = graph->nodes[start + i];
+                    valid = domains[i] && node->type == GGML_TYPE_F32;
+                    if (domains[i] == 1) {
+                        ++producers;
+                        valid = valid && !(node->flags & GGML_TENSOR_FLAG_OUTPUT) &&
+                            ggml_node_get_use_count(graph, start + i) == region.uses[i] && region.uses[i] > 0;
+                    }
+                }
+
+                uint64_t elements;
+                valid = valid && fusion_reduction_input(first_reduce, first_reduce->src[0], elements);
+                if (valid && first_reduce->op == GGML_OP_SUM && elements > 4096 && producers < 2) {
+                    valid = false;
+                }
             }
         }
 
@@ -525,9 +585,18 @@ bool ggml_fusion_build(const ggml_cgraph * graph, int start, ggml_fusion_region 
             program.roots[k] = root;
         }
 
-        if (valid && reduced >= 0) {
-            program.reduction.value = builder.references[reduced];
-            program.reduction.axes = graph->nodes[start + reduced]->op == GGML_OP_SUM ? 15 : 1;
+        if (valid && n_red > 0) {
+            program.reduction.count = n_red;
+            for (int r = 0; r < n_red; ++r) {
+                const int ref = builder.references[reductions[r]];
+                if (ref < 0) {
+                    valid = false;
+                    break;
+                }
+                program.reduction.values[r] = ref;
+            }
+            program.reduction.value = program.reduction.values[0];
+            program.reduction.axes = graph->nodes[start + reductions[0]]->op == GGML_OP_SUM ? 15 : 1;
             for (int k = 0; k < program.inputs; ++k) {
                 const auto & access = program.accesses[k];
                 if (access.type != GGML_TYPE_F32) {
@@ -565,7 +634,7 @@ bool ggml_fusion_make_key(const ggml_fusion_program & program, const ggml_fusion
         return false;
     }
 
-    put(3, 4);
+    put(4, 4);
     put(program.count, 4);
     put(program.inputs, 4);
     put(program.outputs, 4);
@@ -612,9 +681,13 @@ bool ggml_fusion_make_key(const ggml_fusion_program & program, const ggml_fusion
     for (int i = 0; i < program.outputs; ++i) {
         put(program.roots[i], 4);
         put(program.stores[i].type, 4);
+        put(program.stores[i].domain, 1);
     }
 
-    put(program.reduction.value, 4);
+    put(program.reduction.count, 4);
+    for (int r = 0; r < program.reduction.count; ++r) {
+        put(program.reduction.values[r], 4);
+    }
     put(program.reduction.axes, 1);
     put(program.reduction.accumulator, 4);
 
