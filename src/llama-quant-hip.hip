@@ -13,6 +13,8 @@
 #define hipMemcpyHostToDevice     cudaMemcpyHostToDevice
 #define hipGetErrorString         cudaGetErrorString
 #define hipGetDeviceCount         cudaGetDeviceCount
+#define hipGetDevice              cudaGetDevice
+#define hipSetDevice              cudaSetDevice
 #define hipMalloc                 cudaMalloc
 #define hipFree                   cudaFree
 #define hipMemcpyAsync            cudaMemcpyAsync
@@ -462,10 +464,13 @@ __device__ __forceinline__ void znq_unpack_block_32(
 }
 
 // ---------------------------------------------------------------------------
-// Main GPU Kernel: 1 workgroup (64 threads) = 2 independent 32-lane rows.
-// Handles all experts in the current batch simultaneously!
+// Main GPU Kernel: 1 workgroup (256 threads) = 8 independent 32-lane rows.
+// Templated on HasHi (r > 32) and ExactR32 (r == 32) to eliminate dead registers
+// and branches for the common r == 32 case, with coalesced u_col_t [nb, r, 32]!
 // ---------------------------------------------------------------------------
-__global__ void k_znq_hessian_quantize(
+template <bool HasHi, bool ExactR32>
+__global__ __launch_bounds__(ZNQ_BLOCK_THREADS, 2)
+void k_znq_hessian_quantize(
         const float * __restrict__ src_all,       // [n_rows_total, n_per_row]
         uint8_t     * __restrict__ dst_all,       // [n_rows_total, row_size]
         const int32_t * __restrict__ row_to_exp,  // [n_rows_total] local expert index in batch
@@ -475,6 +480,7 @@ __global__ void k_znq_hessian_quantize(
         const float * __restrict__ inv_h_all,     // [n_exp_batch, n_per_row]
         const float * __restrict__ diag_uu_all,   // [n_exp_batch, n_per_row]
         const float * __restrict__ u_col_all,     // [n_exp_batch, n_per_row, r]
+        const float * __restrict__ u_col_t_all,   // [n_exp_batch, nb, r, 32] (coalesced across lane!)
         const float * __restrict__ m_block_all,   // [n_exp_batch, nb, r, r] (symmetric)
         const float * __restrict__ a_suffix_all,  // [n_exp_batch, nb, r, r] (symmetric)
         const int8_t * __restrict__ d_values,     // [nbooks * nlevels]
@@ -482,10 +488,10 @@ __global__ void k_znq_hessian_quantize(
         int64_t n_rows_total,
         int64_t n_per_row,
         int64_t nb,
-        int32_t r,
+        int32_t r_arg,
         int group, int bits, int sbits,
         int header, int block_size, size_t row_size) {
-    // Load lookup tables into LDS once per workgroup (shared by both rows)
+    // Load lookup tables into LDS once per workgroup (shared by all 8 rows)
     __shared__ alignas(16) int8_t s_nearest[512 * 16];
     __shared__ int8_t s_values[16 * 128];
 
@@ -510,10 +516,11 @@ __global__ void k_znq_hessian_quantize(
     const int32_t ex = row_to_exp[row];
     if (ex < 0) { return; } // degenerate expert handled on CPU
 
-    const size_t exp_k_off  = (size_t) ex * (size_t) n_per_row;
-    const size_t exp_u_off  = exp_k_off * (size_t) r;
-    const size_t rr         = (size_t) r * (size_t) r;
-    const size_t exp_m_off  = (size_t) ex * (size_t) nb * rr;
+    const int32_t r          = ExactR32 ? 32 : r_arg;
+    const size_t  exp_k_off  = (size_t) ex * (size_t) n_per_row;
+    const size_t  exp_u_off  = exp_k_off * (size_t) r;
+    const size_t  rr         = (size_t) r * (size_t) r;
+    const size_t  exp_m_off  = (size_t) ex * (size_t) nb * rr;
 
     const float * x_row     = src_all      + (size_t) row * (size_t) n_per_row;
     uint8_t     * y_row     = dst_all      + (size_t) row * row_size;
@@ -523,14 +530,14 @@ __global__ void k_znq_hessian_quantize(
     const float * inv_h     = inv_h_all    + exp_k_off;
     const float * diag_uu   = diag_uu_all  + exp_k_off;
     const float * u_col     = u_col_all    + exp_u_off;
+    const float * u_col_t   = u_col_t_all  + exp_u_off;
     const float * m_block   = m_block_all  + exp_m_off;
     const float * a_suffix  = a_suffix_all + exp_m_off;
 
-    const bool has_hi = (r > 32);
-    const int  r0     = (r < 32) ? r : 32;
-    const int  r1     = (r > 32) ? (r - 32) : 0;
+    const int r0 = ExactR32 ? 32 : (HasHi ? 32 : r);
+    const int r1 = HasHi ? (r - 32) : 0;
 
-    // Register-resident S[p] and g_acc[p] (lane owns p = lane, and p = lane + 32 when r > 32)
+    // Register-resident S[p] and g_acc[p] (lane owns p = lane, and p = lane + 32 when HasHi)
     float S0 = 0.0f, S1 = 0.0f;
     float g0 = 0.0f, g1 = 0.0f;
 
@@ -538,18 +545,25 @@ __global__ void k_znq_hessian_quantize(
     // Stage 1: Exact O(K * r) Woodbury Block-32 GPTQ
     // =========================================================================
     for (int64_t ib = 0; ib < nb; ++ib) {
-        const int64_t k = ib * ZNQ_QK + lane;
+        const int64_t k  = ib * ZNQ_QK + lane;
         const float   xk = x_row[k];
         const float   iv = inv_v[k];
-        const float * uk = u_col + (size_t) k * (size_t) r;
+        const float * ut_blk = u_col_t + (size_t) ib * (size_t) r * (size_t) ZNQ_QK;
 
         float dot = 0.0f;
-        for (int p = 0; p < r0; ++p) {
-            dot = fmaf(uk[p], shfl32(g0, p), dot);
-        }
-        if (has_hi) {
-            for (int p = 0; p < r1; ++p) {
-                dot = fmaf(uk[32 + p], shfl32(g1, p), dot);
+        if constexpr (ExactR32) {
+            #pragma unroll 8
+            for (int p = 0; p < 32; ++p) {
+                dot = fmaf(ut_blk[p * ZNQ_QK + lane], shfl32(g0, p), dot);
+            }
+        } else {
+            for (int p = 0; p < r0; ++p) {
+                dot = fmaf(ut_blk[p * ZNQ_QK + lane], shfl32(g0, p), dot);
+            }
+            if constexpr (HasHi) {
+                for (int p = 0; p < r1; ++p) {
+                    dot = fmaf(ut_blk[(32 + p) * ZNQ_QK + lane], shfl32(g1, p), dot);
+                }
             }
         }
         const float target_j = xk - iv * dot;
@@ -572,37 +586,50 @@ __global__ void k_znq_hessian_quantize(
 
         float e_inc_u0 = 0.0f, e_inc_u1 = 0.0f;
         const float * u_blk = u_col + (size_t) (ib * ZNQ_QK) * (size_t) r;
+        #pragma unroll 4
         for (int j = 0; j < ZNQ_QK; ++j) {
             const float et = shfl32(e_tot, j);
             const float ei = shfl32(e_inc, j);
             const float * uj = u_blk + (size_t) j * (size_t) r;
-            if (lane < r0) {
+            if (ExactR32 || lane < r0) {
                 const float uval = uj[lane];
                 S0       = fmaf(uval, et, S0);
                 e_inc_u0 = fmaf(uval, ei, e_inc_u0);
             }
-            if (has_hi && lane < r1) {
-                const float uval = uj[32 + lane];
-                S1       = fmaf(uval, et, S1);
-                e_inc_u1 = fmaf(uval, ei, e_inc_u1);
+            if constexpr (HasHi) {
+                if (lane < r1) {
+                    const float uval = uj[32 + lane];
+                    S1       = fmaf(uval, et, S1);
+                    e_inc_u1 = fmaf(uval, ei, e_inc_u1);
+                }
             }
         }
 
         if (ib + 1 < nb) {
             const float * a_mat = a_suffix + (size_t) ib * rr;
             // a_mat is symmetric, so a_mat[q * r + p] == a_mat[p * r + q] (100% coalesced across lane=p!)
-            for (int q = 0; q < r0; ++q) {
-                const float eq = shfl32(e_inc_u0, q);
-                const float * a_row = a_mat + (size_t) q * (size_t) r;
-                if (lane < r0) { g0 = fmaf(a_row[lane], eq, g0); }
-                if (has_hi && lane < r1) { g1 = fmaf(a_row[32 + lane], eq, g1); }
-            }
-            if (has_hi) {
-                for (int q = 0; q < r1; ++q) {
-                    const float eq = shfl32(e_inc_u1, q);
-                    const float * a_row = a_mat + (size_t) (32 + q) * (size_t) r;
+            if constexpr (ExactR32) {
+                #pragma unroll 8
+                for (int q = 0; q < 32; ++q) {
+                    const float eq = shfl32(e_inc_u0, q);
+                    g0 = fmaf(a_mat[q * 32 + lane], eq, g0);
+                }
+            } else {
+                for (int q = 0; q < r0; ++q) {
+                    const float eq = shfl32(e_inc_u0, q);
+                    const float * a_row = a_mat + (size_t) q * (size_t) r;
                     if (lane < r0) { g0 = fmaf(a_row[lane], eq, g0); }
-                    if (lane < r1) { g1 = fmaf(a_row[32 + lane], eq, g1); }
+                    if constexpr (HasHi) {
+                        if (lane < r1) { g1 = fmaf(a_row[32 + lane], eq, g1); }
+                    }
+                }
+                if constexpr (HasHi) {
+                    for (int q = 0; q < r1; ++q) {
+                        const float eq = shfl32(e_inc_u1, q);
+                        const float * a_row = a_mat + (size_t) (32 + q) * (size_t) r;
+                        if (lane < r0) { g0 = fmaf(a_row[lane], eq, g0); }
+                        if (lane < r1) { g1 = fmaf(a_row[32 + lane], eq, g1); }
+                    }
                 }
             }
         }
@@ -629,45 +656,65 @@ __global__ void k_znq_hessian_quantize(
 
             float s_other0 = S0, s_other1 = S1;
             const float old_s2 = warp32_sum(
-                    ((lane < r0) ? (S0 * S0) : 0.0f) +
-                    ((has_hi && lane < r1) ? (S1 * S1) : 0.0f));
+                    ((ExactR32 || lane < r0) ? (S0 * S0) : 0.0f) +
+                    ((HasHi && lane < r1) ? (S1 * S1) : 0.0f));
             const float old_diag_loss = warp32_sum(ve * old_e * old_e);
             const float old_loss      = old_diag_loss + old_s2;
 
             const float * u_blk = u_col + (size_t) (ib * ZNQ_QK) * (size_t) r;
+            #pragma unroll 4
             for (int j = 0; j < ZNQ_QK; ++j) {
                 const float oe = shfl32(old_e, j);
                 const float * uj = u_blk + (size_t) j * (size_t) r;
-                if (lane < r0) { s_other0 = fmaf(-uj[lane], oe, s_other0); }
-                if (has_hi && lane < r1) { s_other1 = fmaf(-uj[32 + lane], oe, s_other1); }
+                if (ExactR32 || lane < r0) { s_other0 = fmaf(-uj[lane], oe, s_other0); }
+                if constexpr (HasHi) {
+                    if (lane < r1) { s_other1 = fmaf(-uj[32 + lane], oe, s_other1); }
+                }
             }
 
             // t_vec = M_B * s_other (m_block is symmetric -> coalesced across lane!)
             const float * m_mat = m_block + (size_t) ib * rr;
             float t0 = 0.0f, t1 = 0.0f;
-            for (int q = 0; q < r0; ++q) {
-                const float sq = shfl32(s_other0, q);
-                const float * m_row = m_mat + (size_t) q * (size_t) r;
-                if (lane < r0) { t0 = fmaf(m_row[lane], sq, t0); }
-                if (has_hi && lane < r1) { t1 = fmaf(m_row[32 + lane], sq, t1); }
-            }
-            if (has_hi) {
-                for (int q = 0; q < r1; ++q) {
-                    const float sq = shfl32(s_other1, q);
-                    const float * m_row = m_mat + (size_t) (32 + q) * (size_t) r;
+            if constexpr (ExactR32) {
+                #pragma unroll 8
+                for (int q = 0; q < 32; ++q) {
+                    const float sq = shfl32(s_other0, q);
+                    t0 = fmaf(m_mat[q * 32 + lane], sq, t0);
+                }
+            } else {
+                for (int q = 0; q < r0; ++q) {
+                    const float sq = shfl32(s_other0, q);
+                    const float * m_row = m_mat + (size_t) q * (size_t) r;
                     if (lane < r0) { t0 = fmaf(m_row[lane], sq, t0); }
-                    if (lane < r1) { t1 = fmaf(m_row[32 + lane], sq, t1); }
+                    if constexpr (HasHi) {
+                        if (lane < r1) { t1 = fmaf(m_row[32 + lane], sq, t1); }
+                    }
+                }
+                if constexpr (HasHi) {
+                    for (int q = 0; q < r1; ++q) {
+                        const float sq = shfl32(s_other1, q);
+                        const float * m_row = m_mat + (size_t) (32 + q) * (size_t) r;
+                        if (lane < r0) { t0 = fmaf(m_row[lane], sq, t0); }
+                        if (lane < r1) { t1 = fmaf(m_row[32 + lane], sq, t1); }
+                    }
                 }
             }
 
-            const float * uk = u_col + (size_t) k * (size_t) r;
+            const float * ut_blk = u_col_t + (size_t) ib * (size_t) r * (size_t) ZNQ_QK;
             float dot = 0.0f;
-            for (int p = 0; p < r0; ++p) {
-                dot = fmaf(uk[p], shfl32(t0, p), dot);
-            }
-            if (has_hi) {
-                for (int p = 0; p < r1; ++p) {
-                    dot = fmaf(uk[32 + p], shfl32(t1, p), dot);
+            if constexpr (ExactR32) {
+                #pragma unroll 8
+                for (int p = 0; p < 32; ++p) {
+                    dot = fmaf(ut_blk[p * ZNQ_QK + lane], shfl32(t0, p), dot);
+                }
+            } else {
+                for (int p = 0; p < r0; ++p) {
+                    dot = fmaf(ut_blk[p * ZNQ_QK + lane], shfl32(t0, p), dot);
+                }
+                if constexpr (HasHi) {
+                    for (int p = 0; p < r1; ++p) {
+                        dot = fmaf(ut_blk[(32 + p) * ZNQ_QK + lane], shfl32(t1, p), dot);
+                    }
                 }
             }
             const float target_j = xk - inv_v[k] * dot;
@@ -684,22 +731,24 @@ __global__ void k_znq_hessian_quantize(
             float cand_e = (cand_sc ? (cand_d * (float) cand_q) : 0.0f) - xk;
 
             float s_cand0 = s_other0, s_cand1 = s_other1;
+            #pragma unroll 4
             for (int j = 0; j < ZNQ_QK; ++j) {
                 const float ce = shfl32(cand_e, j);
                 const float * uj = u_blk + (size_t) j * (size_t) r;
-                if (lane < r0) { s_cand0 = fmaf(uj[lane], ce, s_cand0); }
-                if (has_hi && lane < r1) { s_cand1 = fmaf(uj[32 + lane], ce, s_cand1); }
+                if (ExactR32 || lane < r0) { s_cand0 = fmaf(uj[lane], ce, s_cand0); }
+                if constexpr (HasHi) {
+                    if (lane < r1) { s_cand1 = fmaf(uj[32 + lane], ce, s_cand1); }
+                }
             }
 
             // 1 in-block elementwise code-refinement pass on the candidate
             if (cand_sc != 0) {
                 const float inv_d = 1.0f / cand_d;
                 for (int j = 0; j < ZNQ_QK; ++j) {
-                    const int64_t kj  = ib * ZNQ_QK + j;
                     const float * uj  = u_blk + (size_t) j * (size_t) r;
                     const float dot_s = warp32_sum(
-                            ((lane < r0) ? (uj[lane] * s_cand0) : 0.0f) +
-                            ((has_hi && lane < r1) ? (uj[32 + lane] * s_cand1) : 0.0f));
+                            ((ExactR32 || lane < r0) ? (uj[lane] * s_cand0) : 0.0f) +
+                            ((HasHi && lane < r1) ? (uj[32 + lane] * s_cand1) : 0.0f));
                     float de_bcast = 0.0f;
                     if (lane == j) {
                         const int8_t * lv = s_values + cand_sel * nlevels;
@@ -722,21 +771,23 @@ __global__ void k_znq_hessian_quantize(
                     }
                     const float de = shfl32(de_bcast, j);
                     if (de != 0.0f) {
-                        if (lane < r0) { s_cand0 = fmaf(uj[lane], de, s_cand0); }
-                        if (has_hi && lane < r1) { s_cand1 = fmaf(uj[32 + lane], de, s_cand1); }
+                        if (ExactR32 || lane < r0) { s_cand0 = fmaf(uj[lane], de, s_cand0); }
+                        if constexpr (HasHi) {
+                            if (lane < r1) { s_cand1 = fmaf(uj[32 + lane], de, s_cand1); }
+                        }
                     }
                 }
             }
 
             const float cand_diag_loss = warp32_sum(ve * cand_e * cand_e);
             const float cand_s2 = warp32_sum(
-                    ((lane < r0) ? (s_cand0 * s_cand0) : 0.0f) +
-                    ((has_hi && lane < r1) ? (s_cand1 * s_cand1) : 0.0f));
+                    ((ExactR32 || lane < r0) ? (s_cand0 * s_cand0) : 0.0f) +
+                    ((HasHi && lane < r1) ? (s_cand1 * s_cand1) : 0.0f));
             const float cand_loss = cand_diag_loss + cand_s2;
 
             if (cand_loss < old_loss) {
                 S0 = s_cand0;
-                S1 = s_cand1;
+                if constexpr (HasHi) { S1 = s_cand1; }
                 znq_pack_block_32(lane, blk, group, bits, sbits, header, block_size, cand_sc, cand_sel, cand_code);
                 any_changed = 1;
             }
@@ -768,8 +819,8 @@ __global__ void k_znq_hessian_quantize(
             for (int j = 0; j < ZNQ_QK; ++j) {
                 const float * uj  = u_blk + (size_t) j * (size_t) r;
                 const float dot_s = warp32_sum(
-                        ((lane < r0) ? (uj[lane] * S0) : 0.0f) +
-                        ((has_hi && lane < r1) ? (uj[32 + lane] * S1) : 0.0f));
+                        ((ExactR32 || lane < r0) ? (uj[lane] * S0) : 0.0f) +
+                        ((HasHi && lane < r1) ? (uj[32 + lane] * S1) : 0.0f));
                 float de_bcast = 0.0f;
                 if (lane == j) {
                     const int8_t * lv = s_values + sel_j * nlevels;
@@ -790,8 +841,10 @@ __global__ void k_znq_hessian_quantize(
                 }
                 const float de = shfl32(de_bcast, j);
                 if (de != 0.0f) {
-                    if (lane < r0) { S0 = fmaf(uj[lane], de, S0); }
-                    if (has_hi && lane < r1) { S1 = fmaf(uj[32 + lane], de, S1); }
+                    if (ExactR32 || lane < r0) { S0 = fmaf(uj[lane], de, S0); }
+                    if constexpr (HasHi) {
+                        if (lane < r1) { S1 = fmaf(uj[32 + lane], de, S1); }
+                    }
                     blk_changed = 1;
                     changed     = 1;
                 }
@@ -805,13 +858,115 @@ __global__ void k_znq_hessian_quantize(
     }
 }
 
+static inline void launch_znq_hessian_quantize(
+        unsigned grid_x, hipStream_t stream,
+        const float * d_src, uint8_t * d_dst, const int32_t * d_row_to_exp,
+        const float * d_ve, const float * d_iv, const float * d_hd, const float * d_ih,
+        const float * d_uu, const float * d_u, const float * d_ut, const float * d_m, const float * d_a,
+        const int8_t * d_values, const int8_t * d_nearest,
+        int64_t batch_rows, int64_t n_per_row, int64_t nb, int32_t r,
+        int group, int bits, int sbits, int header, int block_size, size_t row_size) {
+    if (r == 32) {
+        hipLaunchKernelGGL(
+                (k_znq_hessian_quantize<false, true>),
+                dim3(grid_x, 1, 1), dim3(ZNQ_BLOCK_THREADS, 1, 1), 0, stream,
+                d_src, d_dst, d_row_to_exp, d_ve, d_iv, d_hd, d_ih, d_uu, d_u, d_ut, d_m, d_a,
+                d_values, d_nearest, batch_rows, n_per_row, nb, r, group, bits, sbits, header, block_size, row_size);
+    } else if (r < 32) {
+        hipLaunchKernelGGL(
+                (k_znq_hessian_quantize<false, false>),
+                dim3(grid_x, 1, 1), dim3(ZNQ_BLOCK_THREADS, 1, 1), 0, stream,
+                d_src, d_dst, d_row_to_exp, d_ve, d_iv, d_hd, d_ih, d_uu, d_u, d_ut, d_m, d_a,
+                d_values, d_nearest, batch_rows, n_per_row, nb, r, group, bits, sbits, header, block_size, row_size);
+    } else {
+        hipLaunchKernelGGL(
+                (k_znq_hessian_quantize<true, false>),
+                dim3(grid_x, 1, 1), dim3(ZNQ_BLOCK_THREADS, 1, 1), 0, stream,
+                d_src, d_dst, d_row_to_exp, d_ve, d_iv, d_hd, d_ih, d_uu, d_u, d_ut, d_m, d_a,
+                d_values, d_nearest, batch_rows, n_per_row, nb, r, group, bits, sbits, header, block_size, row_size);
+    }
+}
+
 // ---------------------------------------------------------------------------
-// Persistent GPU workspace (reused across all tensors in llama-quantize)
+// Persistent multi-GPU workspace (reused across all tensors in llama-quantize)
 // ---------------------------------------------------------------------------
-struct QuantHipState {
-    std::mutex  mu;
-    bool        inited       = false;
-    bool        available    = false;
+struct QuantDeviceGuard {
+    int prev = 0;
+    bool active = false;
+    explicit QuantDeviceGuard(int dev) {
+        if (dev >= 0 && hipGetDevice(&prev) == hipSuccess) {
+            if (prev != dev) {
+                (void) hipSetDevice(dev);
+                active = true;
+            }
+        }
+    }
+    ~QuantDeviceGuard() {
+        if (active) { (void) hipSetDevice(prev); }
+    }
+};
+
+template <typename T>
+struct QuantPinnedBuf {
+    T *    ptr    = nullptr;
+    size_t cap    = 0;
+    size_t len    = 0;
+    bool   pinned = false;
+
+    bool resize(size_t n) {
+        if (n > cap) {
+            free_buf();
+            const size_t new_cap = std::max(n, cap * 2);
+            const size_t bytes   = new_cap * sizeof(T);
+#ifdef LLAMA_QUANT_USE_CUDA
+            if (cudaMallocHost((void **) &ptr, bytes) == cudaSuccess) {
+                pinned = true;
+            } else {
+                ptr    = (T *) std::malloc(bytes);
+                pinned = false;
+            }
+#else
+            if (hipHostMalloc((void **) &ptr, bytes, hipHostMallocDefault) == hipSuccess) {
+                pinned = true;
+            } else {
+                ptr    = (T *) std::malloc(bytes);
+                pinned = false;
+            }
+#endif
+            if (!ptr) { cap = 0; len = 0; return false; }
+            cap = new_cap;
+        }
+        len = n;
+        return true;
+    }
+
+    void free_buf() {
+        if (ptr) {
+            if (pinned) {
+#ifdef LLAMA_QUANT_USE_CUDA
+                (void) cudaFreeHost(ptr);
+#else
+                (void) hipHostFree(ptr);
+#endif
+            } else {
+                std::free(ptr);
+            }
+            ptr = nullptr;
+        }
+        cap = 0;
+        len = 0;
+        pinned = false;
+    }
+
+    T * data() { return ptr; }
+    const T * data() const { return ptr; }
+    size_t size() const { return len; }
+    T & operator[](size_t i) { return ptr[i]; }
+};
+
+struct QuantHipDev {
+    int         device_id    = -1;
+    bool        ok_init      = false;
     hipStream_t stream       = nullptr;
 
     int8_t  * d_values       = nullptr;
@@ -824,29 +979,22 @@ struct QuantHipState {
     int32_t * d_row_to_exp   = nullptr;
     size_t    cap_rows       = 0;
 
-    float   * d_exp_flt      = nullptr; // packed [v_eff, inv_v, h_diag, inv_h, diag_uu, u_col, m_block, a_suffix]
+    float   * d_exp_flt      = nullptr; // packed [v_eff, inv_v, h_diag, inv_h, diag_uu, u_col, u_col_t, m_block, a_suffix]
     size_t    cap_exp_flt    = 0;
 
-    bool init_once() {
-        if (inited) { return available; }
-        inited = true;
-        const char * env_no = std::getenv("LLAMA_QUANTIZE_NO_GPU");
-        if (env_no && env_no[0] != '\0' && env_no[0] != '0') {
-            available = false;
-            return false;
-        }
-        int count = 0;
-        if (hipGetDeviceCount(&count) != hipSuccess || count <= 0) {
-            available = false;
-            return false;
-        }
+    QuantPinnedBuf<float>   h_exp_flt;
+    QuantPinnedBuf<int32_t> h_row_to_exp;
+
+    bool init(int dev_id) {
+        device_id = dev_id;
+        QuantDeviceGuard dg(dev_id);
         if (!hip_ok(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking), "stream create") ||
             !hip_ok(hipMalloc(&d_values, 16 * 128), "malloc d_values") ||
             !hip_ok(hipMalloc(&d_nearest, 512 * 16), "malloc d_nearest")) {
-            available = false;
+            destroy();
             return false;
         }
-        available = true;
+        ok_init = true;
         return true;
     }
 
@@ -874,20 +1022,239 @@ struct QuantHipState {
         return true;
     }
 
-    ~QuantHipState() {
-        if (stream)       { (void) hipStreamSynchronize(stream); (void) hipStreamDestroy(stream); }
-        if (d_values)     { (void) hipFree(d_values); }
-        if (d_nearest)    { (void) hipFree(d_nearest); }
-        if (d_src)        { (void) hipFree(d_src); }
-        if (d_dst)        { (void) hipFree(d_dst); }
-        if (d_row_to_exp) { (void) hipFree(d_row_to_exp); }
-        if (d_exp_flt)    { (void) hipFree(d_exp_flt); }
+    void destroy() {
+        if (device_id < 0) { return; }
+        QuantDeviceGuard dg(device_id);
+        if (stream)       { (void) hipStreamSynchronize(stream); (void) hipStreamDestroy(stream); stream = nullptr; }
+        if (d_values)     { (void) hipFree(d_values);     d_values     = nullptr; }
+        if (d_nearest)    { (void) hipFree(d_nearest);    d_nearest    = nullptr; }
+        if (d_src)        { (void) hipFree(d_src);        d_src        = nullptr; }
+        if (d_dst)        { (void) hipFree(d_dst);        d_dst        = nullptr; }
+        if (d_row_to_exp) { (void) hipFree(d_row_to_exp); d_row_to_exp = nullptr; }
+        if (d_exp_flt)    { (void) hipFree(d_exp_flt);    d_exp_flt    = nullptr; }
+        h_exp_flt.free_buf();
+        h_row_to_exp.free_buf();
+        ok_init = false;
     }
 };
 
-static QuantHipState & get_quant_hip_state() {
-    static QuantHipState st;
-    return st;
+struct QuantHipPool {
+    std::mutex               mu;
+    bool                     inited    = false;
+    bool                     available = false;
+    std::vector<QuantHipDev> devs;
+
+    bool init_once() {
+        if (inited) { return available; }
+        inited = true;
+        const char * env_no = std::getenv("LLAMA_QUANTIZE_NO_GPU");
+        if (env_no && env_no[0] != '\0' && env_no[0] != '0') {
+            available = false;
+            return false;
+        }
+        int count = 0;
+        if (hipGetDeviceCount(&count) != hipSuccess || count <= 0) {
+            available = false;
+            return false;
+        }
+        devs.resize((size_t) count);
+        int ok_count = 0;
+        for (int d = 0; d < count; ++d) {
+            if (devs[d].init(d)) { ++ok_count; }
+        }
+        // Keep only initialized devices
+        std::vector<QuantHipDev> good;
+        good.reserve((size_t) ok_count);
+        for (int d = 0; d < count; ++d) {
+            if (devs[d].ok_init) { good.push_back(devs[d]); }
+        }
+        // Prevent double-destroy from moved raw pointers by clearing devs without destroying
+        for (auto & dv : devs) { dv.device_id = -1; }
+        devs.swap(good);
+        available = !devs.empty();
+        return available;
+    }
+
+    ~QuantHipPool() {
+        for (auto & dv : devs) { dv.destroy(); }
+    }
+};
+
+static QuantHipPool & get_quant_hip_pool() {
+    static QuantHipPool pool;
+    return pool;
+}
+
+// Compute Woodbury tables for a single expert into caller-provided output buffers.
+// When par_threads > 1 (e.g. dense tensor with b_cnt == 1), parallelizes per-block
+// S_ib accumulation, m_block Cholesky, and a_suffix Cholesky across CPU threads (exact FP64).
+static bool precomp_single_expert(
+        const float * im_e,
+        const float * uf_e,
+        int64_t n_per_row, int64_t nb, int32_t r,
+        float * ve_e, float * iv_e, float * hd_e, float * ih_e, float * uu_e,
+        float * u_e, float * ut_e, float * m_e, float * a_e,
+        int par_threads) {
+    const size_t rr = (size_t) r * (size_t) r;
+    double sum_ex2 = 0.0;
+    double sum_u2  = 0.0;
+    for (int64_t j = 0; j < n_per_row; ++j) {
+        const float ex2 = std::isfinite(im_e[j]) ? std::fmax(im_e[j], 0.0f) : 0.0f;
+        sum_ex2 += (double) ex2;
+    }
+    for (int p = 0; p < r; ++p) {
+        const float * up = uf_e + (size_t) p * (size_t) n_per_row;
+        for (int64_t j = 0; j < n_per_row; ++j) {
+            const float u = std::isfinite(up[j]) ? up[j] : 0.0f;
+            sum_u2 += (double) u * (double) u;
+        }
+    }
+    if (sum_ex2 <= 0.0 || sum_u2 <= 1e-4 * sum_ex2) {
+        return false;
+    }
+
+    const double mean_ex2  = sum_ex2 / (double) n_per_row;
+    const float  var_floor = (float) (1e-8 * mean_ex2);
+    const float  tikhonov  = (float) (0.01 * mean_ex2);
+
+    for (int64_t j = 0; j < n_per_row; ++j) {
+        const float ex2 = std::isfinite(im_e[j]) ? std::fmax(im_e[j], 0.0f) : 0.0f;
+        float diag_uu = 0.0f;
+        const int64_t ib = j / ZNQ_QK;
+        const int64_t jl = j - ib * ZNQ_QK;
+        for (int p = 0; p < r; ++p) {
+            const float raw_u = uf_e[(size_t) p * (size_t) n_per_row + (size_t) j];
+            const float u = std::isfinite(raw_u) ? raw_u : 0.0f;
+            u_e[(size_t) j * (size_t) r + (size_t) p] = u;
+            ut_e[(size_t) ib * (size_t) r * (size_t) ZNQ_QK + (size_t) p * (size_t) ZNQ_QK + (size_t) jl] = u;
+            diag_uu += u * u;
+        }
+        const float var = std::fmax(var_floor, ex2 - diag_uu);
+        const float ve  = var + 0.05f * ex2 + tikhonov;
+        const float hd  = ve + diag_uu;
+        ve_e[j] = ve;
+        iv_e[j] = 1.0f / ve;
+        hd_e[j] = hd;
+        ih_e[j] = 1.0f / hd;
+        uu_e[j] = diag_uu;
+    }
+
+    if (par_threads <= 1 || nb < 8) {
+        std::vector<double> tmp_mat(rr);
+        std::vector<double> suffix_s(rr, 0.0);
+        std::vector<double> chol_l(rr);
+        std::vector<double> inv_tmp(rr);
+
+        for (int64_t ib = nb - 1; ib >= 0; --ib) {
+            if (ib < nb - 1) {
+                for (size_t idx = 0; idx < rr; ++idx) { tmp_mat[idx] = suffix_s[idx]; }
+                for (int p = 0; p < r; ++p) { tmp_mat[(size_t) p * (size_t) r + (size_t) p] += 1.0; }
+                znq_spd_invert_host(r, tmp_mat.data(), inv_tmp.data(), chol_l.data());
+                float * a_dst = a_e + (size_t) ib * rr;
+                for (size_t idx = 0; idx < rr; ++idx) { a_dst[idx] = (float) inv_tmp[idx]; }
+            } else {
+                std::memset(a_e + (size_t) ib * rr, 0, rr * sizeof(float));
+            }
+
+            std::fill(tmp_mat.begin(), tmp_mat.end(), 0.0);
+            for (int j = 0; j < ZNQ_QK; ++j) {
+                const int64_t k = ib * ZNQ_QK + j;
+                const double iv = (double) iv_e[k];
+                const float * uk = u_e + (size_t) k * (size_t) r;
+                for (int p = 0; p < r; ++p) {
+                    const double up = iv * (double) uk[p];
+                    for (int q = p; q < r; ++q) {
+                        tmp_mat[(size_t) p * (size_t) r + (size_t) q] += up * (double) uk[q];
+                    }
+                }
+            }
+            for (int p = 0; p < r; ++p) {
+                for (int q = 0; q < p; ++q) {
+                    tmp_mat[(size_t) p * (size_t) r + (size_t) q] = tmp_mat[(size_t) q * (size_t) r + (size_t) p];
+                }
+                for (int q = 0; q < r; ++q) {
+                    suffix_s[(size_t) p * (size_t) r + (size_t) q] += tmp_mat[(size_t) p * (size_t) r + (size_t) q];
+                }
+                tmp_mat[(size_t) p * (size_t) r + (size_t) p] += 1.0;
+            }
+            znq_spd_invert_host(r, tmp_mat.data(), inv_tmp.data(), chol_l.data());
+            float * m_dst = m_e + (size_t) ib * rr;
+            for (size_t idx = 0; idx < rr; ++idx) { m_dst[idx] = (float) inv_tmp[idx]; }
+        }
+    } else {
+        // Parallel per-block S_ib + m_block, then exact backward suffix sum, then parallel a_suffix Cholesky!
+        const int nt = (int) std::min<int64_t>(par_threads, nb);
+        std::vector<double> all_s((size_t) nb * rr, 0.0);
+
+        auto phase1 = [&](int tid) {
+            std::vector<double> tmp_mat(rr), chol_l(rr), inv_tmp(rr);
+            for (int64_t ib = tid; ib < nb; ib += nt) {
+                double * s_ib = all_s.data() + (size_t) ib * rr;
+                for (int j = 0; j < ZNQ_QK; ++j) {
+                    const int64_t k = ib * ZNQ_QK + j;
+                    const double iv = (double) iv_e[k];
+                    const float * uk = u_e + (size_t) k * (size_t) r;
+                    for (int p = 0; p < r; ++p) {
+                        const double up = iv * (double) uk[p];
+                        for (int q = p; q < r; ++q) {
+                            s_ib[(size_t) p * (size_t) r + (size_t) q] += up * (double) uk[q];
+                        }
+                    }
+                }
+                for (int p = 0; p < r; ++p) {
+                    for (int q = 0; q < p; ++q) {
+                        s_ib[(size_t) p * (size_t) r + (size_t) q] = s_ib[(size_t) q * (size_t) r + (size_t) p];
+                    }
+                }
+                for (size_t idx = 0; idx < rr; ++idx) { tmp_mat[idx] = s_ib[idx]; }
+                for (int p = 0; p < r; ++p) { tmp_mat[(size_t) p * (size_t) r + (size_t) p] += 1.0; }
+                znq_spd_invert_host(r, tmp_mat.data(), inv_tmp.data(), chol_l.data());
+                float * m_dst = m_e + (size_t) ib * rr;
+                for (size_t idx = 0; idx < rr; ++idx) { m_dst[idx] = (float) inv_tmp[idx]; }
+            }
+        };
+        {
+            std::vector<std::thread> ths;
+            ths.reserve((size_t) (nt - 1));
+            for (int t = 1; t < nt; ++t) { ths.emplace_back(phase1, t); }
+            phase1(0);
+            for (auto & th : ths) { th.join(); }
+        }
+
+        // Exact backward suffix scan (same summation order as serial loop -> bit-exact!)
+        std::vector<double> suffix_all((size_t) nb * rr, 0.0);
+        for (int64_t ib = nb - 2; ib >= 0; --ib) {
+            const double * prev_suf = (ib + 1 < nb - 1) ? (suffix_all.data() + (size_t) (ib + 1) * rr) : nullptr;
+            const double * s_next   = all_s.data() + (size_t) (ib + 1) * rr;
+            double * cur_suf        = suffix_all.data() + (size_t) ib * rr;
+            if (prev_suf) {
+                for (size_t idx = 0; idx < rr; ++idx) { cur_suf[idx] = prev_suf[idx] + s_next[idx]; }
+            } else {
+                for (size_t idx = 0; idx < rr; ++idx) { cur_suf[idx] = s_next[idx]; }
+            }
+        }
+        std::memset(a_e + (size_t) (nb - 1) * rr, 0, rr * sizeof(float));
+
+        auto phase2 = [&](int tid) {
+            std::vector<double> tmp_mat(rr), chol_l(rr), inv_tmp(rr);
+            for (int64_t ib = tid; ib < nb - 1; ib += nt) {
+                const double * cur_suf = suffix_all.data() + (size_t) ib * rr;
+                for (size_t idx = 0; idx < rr; ++idx) { tmp_mat[idx] = cur_suf[idx]; }
+                for (int p = 0; p < r; ++p) { tmp_mat[(size_t) p * (size_t) r + (size_t) p] += 1.0; }
+                znq_spd_invert_host(r, tmp_mat.data(), inv_tmp.data(), chol_l.data());
+                float * a_dst = a_e + (size_t) ib * rr;
+                for (size_t idx = 0; idx < rr; ++idx) { a_dst[idx] = (float) inv_tmp[idx]; }
+            }
+        };
+        {
+            std::vector<std::thread> ths;
+            ths.reserve((size_t) (nt - 1));
+            for (int t = 1; t < nt; ++t) { ths.emplace_back(phase2, t); }
+            phase2(0);
+            for (auto & th : ths) { th.join(); }
+        }
+    }
+    return true;
 }
 
 } // namespace
@@ -915,9 +1282,9 @@ bool llama_quantize_znq_hip(
         return false;
     }
 
-    QuantHipState & st = get_quant_hip_state();
-    std::lock_guard<std::mutex> lock(st.mu);
-    if (!st.init_once()) {
+    QuantHipPool & pool = get_quant_hip_pool();
+    std::lock_guard<std::mutex> lock(pool.mu);
+    if (!pool.init_once()) {
         return false;
     }
 
@@ -931,15 +1298,9 @@ bool llama_quantize_znq_hip(
     const int     nlevels    = 1 << bits;
     const size_t  rr         = (size_t) r * (size_t) r;
 
-    // Upload codebook tables for this ZNQ type
     int8_t h_nearest[512 * 16];
     znq_local_init_host(nbooks, nlevels, values, h_nearest);
-    if (!hip_ok(hipMemcpyAsync(st.d_values, values, (size_t) nbooks * (size_t) nlevels, hipMemcpyHostToDevice, st.stream), "H2D values") ||
-        !hip_ok(hipMemcpyAsync(st.d_nearest, h_nearest, 512 * 16, hipMemcpyHostToDevice, st.stream), "H2D nearest")) {
-        return false;
-    }
 
-    // Identify the expert slices spanned by [first_row, first_row + nrows)
     struct ExpSlice {
         int64_t exp_id;
         int64_t row_off;  // offset into f32_data / new_data
@@ -954,246 +1315,282 @@ bool llama_quantize_znq_hip(
         row += this_nrow;
     }
 
-    // Per-expert float count: 5 * n_per_row + n_per_row * r + 2 * nb * r * r
-    const size_t flt_per_exp = (size_t) (5 + r) * (size_t) n_per_row + 2u * (size_t) nb * rr;
-
-    // Choose batch size so GPU working set stays modest (~512 MiB max -> works on both 12 GB RDNA2 and 192 GB MI300X)
-    const size_t target_bytes = 512ULL << 20;
-    size_t max_batch_exps = 1;
-    {
-        const size_t bytes_per_exp =
-            flt_per_exp * sizeof(float) +
-            (size_t) slices[0].n_rows * ((size_t) n_per_row * sizeof(float) + row_size + sizeof(int32_t));
-        if (bytes_per_exp > 0 && target_bytes > bytes_per_exp) {
-            max_batch_exps = std::min<size_t>(slices.size(), std::max<size_t>(1, target_bytes / bytes_per_exp));
-        }
-    }
-
-    const int n_cpu = std::max(1, nthread);
-    std::vector<float>   h_exp_flt;
-    std::vector<int32_t> h_row_to_exp;
-    std::vector<uint8_t> h_exp_valid;
+    // Per-expert float count: 5 * n_per_row + 2 * n_per_row * r (u_col + u_col_t) + 2 * nb * r * r
+    const size_t flt_per_exp = (size_t) (5 + 2 * r) * (size_t) n_per_row + 2u * (size_t) nb * rr;
+    const int    n_cpu       = std::max(1, nthread);
+    const int    n_gpus_all  = (int) pool.devs.size();
 
     const bool prof = std::getenv("LLAMA_QUANT_HIP_PROFILE") && std::getenv("LLAMA_QUANT_HIP_PROFILE")[0] != '0';
-    double t_pre_ms = 0.0, t_h2d_ms = 0.0, t_kern_ms = 0.0, t_d2h_ms = 0.0;
     auto now_ms = []() {
         using clk = std::chrono::steady_clock;
         return std::chrono::duration<double, std::milli>(clk::now().time_since_epoch()).count();
     };
 
-    for (size_t b0 = 0; b0 < slices.size(); b0 += max_batch_exps) {
-        const size_t b_cnt = std::min(max_batch_exps, slices.size() - b0);
+    // Fast multi-GPU path for single-expert (dense) tensors: compute Woodbury tables ONCE on CPU,
+    // then shard [0, nrows) across all available GPUs concurrently!
+    if (slices.size() == 1 && n_gpus_all > 1 && nrows >= 1024) {
+        const double tp0 = prof ? now_ms() : 0.0;
+        QuantHipDev & d0 = pool.devs[0];
+        if (!d0.h_exp_flt.resize(flt_per_exp)) { return false; }
+        const size_t off_ve = 0;
+        const size_t off_iv = off_ve + (size_t) n_per_row;
+        const size_t off_hd = off_iv + (size_t) n_per_row;
+        const size_t off_ih = off_hd + (size_t) n_per_row;
+        const size_t off_uu = off_ih + (size_t) n_per_row;
+        const size_t off_u  = off_uu + (size_t) n_per_row;
+        const size_t off_ut = off_u  + (size_t) n_per_row * (size_t) r;
+        const size_t off_m  = off_ut + (size_t) n_per_row * (size_t) r;
+        const size_t off_a  = off_m  + (size_t) nb * rr;
 
-        int64_t batch_rows = 0;
-        for (size_t i = 0; i < b_cnt; ++i) { batch_rows += slices[b0 + i].n_rows; }
-        const int64_t batch_row_off = slices[b0].row_off;
+        const int64_t exp_id = slices[0].exp_id;
+        const bool valid = precomp_single_expert(
+                imatrix + exp_id * n_per_row,
+                cov_factors + exp_id * (int64_t) cov_rank * n_per_row,
+                n_per_row, nb, r,
+                d0.h_exp_flt.data() + off_ve, d0.h_exp_flt.data() + off_iv,
+                d0.h_exp_flt.data() + off_hd, d0.h_exp_flt.data() + off_ih,
+                d0.h_exp_flt.data() + off_uu, d0.h_exp_flt.data() + off_u,
+                d0.h_exp_flt.data() + off_ut, d0.h_exp_flt.data() + off_m,
+                d0.h_exp_flt.data() + off_a, n_cpu);
+        const double t_pre_ms = prof ? (now_ms() - tp0) : 0.0;
 
-        h_exp_flt.resize(b_cnt * flt_per_exp);
-        h_exp_valid.assign(b_cnt, 0);
+        if (!valid) {
+            ggml_quantize_chunk(new_type, f32_data, new_data, 0, nrows, n_per_row, imatrix + exp_id * n_per_row);
+            if (out_size) { *out_size = (size_t) nrows * row_size; }
+            return true;
+        }
 
-        // Layout inside h_exp_flt (contiguous per-field across batch experts so kernel indexing is simple):
-        //   v_eff   [b_cnt, n_per_row]
-        //   inv_v   [b_cnt, n_per_row]
-        //   h_diag  [b_cnt, n_per_row]
-        //   inv_h   [b_cnt, n_per_row]
-        //   diag_uu [b_cnt, n_per_row]
-        //   u_col   [b_cnt, n_per_row * r]
-        //   m_block [b_cnt, nb * rr]
-        //   a_suff  [b_cnt, nb * rr]
-        const size_t off_ve   = 0;
-        const size_t off_iv   = off_ve   + b_cnt * (size_t) n_per_row;
-        const size_t off_hd   = off_iv   + b_cnt * (size_t) n_per_row;
-        const size_t off_ih   = off_hd   + b_cnt * (size_t) n_per_row;
-        const size_t off_uu   = off_ih   + b_cnt * (size_t) n_per_row;
-        const size_t off_u    = off_uu   + b_cnt * (size_t) n_per_row;
-        const size_t off_m    = off_u    + b_cnt * (size_t) n_per_row * (size_t) r;
-        const size_t off_a    = off_m    + b_cnt * (size_t) nb * rr;
-
-        // Parallel CPU precomputation of per-expert Woodbury inverses in double
-        auto precomp_worker = [&](int tid) {
-            std::vector<double> tmp_mat(rr);
-            std::vector<double> suffix_s(rr);
-            std::vector<double> chol_l(rr);
-            std::vector<double> inv_tmp(rr);
-
-            for (size_t i = (size_t) tid; i < b_cnt; i += (size_t) n_cpu) {
-                const int64_t exp_id = slices[b0 + i].exp_id;
-                const float * im_e   = imatrix + exp_id * n_per_row;
-                const float * uf_e   = cov_factors + exp_id * (int64_t) cov_rank * n_per_row;
-
-                double sum_ex2 = 0.0;
-                double sum_u2  = 0.0;
-                for (int64_t j = 0; j < n_per_row; ++j) {
-                    const float ex2 = std::isfinite(im_e[j]) ? std::fmax(im_e[j], 0.0f) : 0.0f;
-                    sum_ex2 += (double) ex2;
-                }
-                for (int p = 0; p < r; ++p) {
-                    const float * up = uf_e + (size_t) p * (size_t) n_per_row;
-                    for (int64_t j = 0; j < n_per_row; ++j) {
-                        const float u = std::isfinite(up[j]) ? up[j] : 0.0f;
-                        sum_u2 += (double) u * (double) u;
-                    }
-                }
-                if (sum_ex2 <= 0.0 || sum_u2 <= 1e-4 * sum_ex2) {
-                    h_exp_valid[i] = 0;
-                    continue;
-                }
-                h_exp_valid[i] = 1;
-
-                float * ve_e = h_exp_flt.data() + off_ve + i * (size_t) n_per_row;
-                float * iv_e = h_exp_flt.data() + off_iv + i * (size_t) n_per_row;
-                float * hd_e = h_exp_flt.data() + off_hd + i * (size_t) n_per_row;
-                float * ih_e = h_exp_flt.data() + off_ih + i * (size_t) n_per_row;
-                float * uu_e = h_exp_flt.data() + off_uu + i * (size_t) n_per_row;
-                float * u_e  = h_exp_flt.data() + off_u  + i * (size_t) n_per_row * (size_t) r;
-                float * m_e  = h_exp_flt.data() + off_m  + i * (size_t) nb * rr;
-                float * a_e  = h_exp_flt.data() + off_a  + i * (size_t) nb * rr;
-
-                const double mean_ex2 = sum_ex2 / (double) n_per_row;
-                const float  var_floor = (float) (1e-8 * mean_ex2);
-                const float  tikhonov  = (float) (0.01 * mean_ex2);
-
-                for (int64_t j = 0; j < n_per_row; ++j) {
-                    const float ex2 = std::isfinite(im_e[j]) ? std::fmax(im_e[j], 0.0f) : 0.0f;
-                    float diag_uu = 0.0f;
-                    for (int p = 0; p < r; ++p) {
-                        const float raw_u = uf_e[(size_t) p * (size_t) n_per_row + (size_t) j];
-                        const float u = std::isfinite(raw_u) ? raw_u : 0.0f;
-                        u_e[(size_t) j * (size_t) r + (size_t) p] = u;
-                        diag_uu += u * u;
-                    }
-                    const float var = std::fmax(var_floor, ex2 - diag_uu);
-                    const float ve  = var + 0.05f * ex2 + tikhonov;
-                    const float hd  = ve + diag_uu;
-                    ve_e[j] = ve;
-                    iv_e[j] = 1.0f / ve;
-                    hd_e[j] = hd;
-                    ih_e[j] = 1.0f / hd;
-                    uu_e[j] = diag_uu;
-                }
-
-                std::fill(suffix_s.begin(), suffix_s.end(), 0.0);
-                for (int64_t ib = nb - 1; ib >= 0; --ib) {
-                    if (ib < nb - 1) {
-                        for (size_t idx = 0; idx < rr; ++idx) { tmp_mat[idx] = suffix_s[idx]; }
-                        for (int p = 0; p < r; ++p) { tmp_mat[(size_t) p * (size_t) r + (size_t) p] += 1.0; }
-                        znq_spd_invert_host(r, tmp_mat.data(), inv_tmp.data(), chol_l.data());
-                        float * a_dst = a_e + (size_t) ib * rr;
-                        for (size_t idx = 0; idx < rr; ++idx) { a_dst[idx] = (float) inv_tmp[idx]; }
-                    } else {
-                        std::memset(a_e + (size_t) ib * rr, 0, rr * sizeof(float));
-                    }
-
-                    std::fill(tmp_mat.begin(), tmp_mat.end(), 0.0);
-                    for (int j = 0; j < ZNQ_QK; ++j) {
-                        const int64_t k = ib * ZNQ_QK + j;
-                        const double iv = (double) iv_e[k];
-                        const float * uk = u_e + (size_t) k * (size_t) r;
-                        for (int p = 0; p < r; ++p) {
-                            const double up = iv * (double) uk[p];
-                            for (int q = p; q < r; ++q) {
-                                tmp_mat[(size_t) p * (size_t) r + (size_t) q] += up * (double) uk[q];
-                            }
-                        }
-                    }
-                    for (int p = 0; p < r; ++p) {
-                        for (int q = 0; q < p; ++q) {
-                            tmp_mat[(size_t) p * (size_t) r + (size_t) q] = tmp_mat[(size_t) q * (size_t) r + (size_t) p];
-                        }
-                        for (int q = 0; q < r; ++q) {
-                            suffix_s[(size_t) p * (size_t) r + (size_t) q] += tmp_mat[(size_t) p * (size_t) r + (size_t) q];
-                        }
-                        tmp_mat[(size_t) p * (size_t) r + (size_t) p] += 1.0;
-                    }
-                    znq_spd_invert_host(r, tmp_mat.data(), inv_tmp.data(), chol_l.data());
-                    float * m_dst = m_e + (size_t) ib * rr;
-                    for (size_t idx = 0; idx < rr; ++idx) { m_dst[idx] = (float) inv_tmp[idx]; }
-                }
+        const int used_gpus = std::min<int>(n_gpus_all, (int) ((nrows + 255) / 256));
+        std::vector<uint8_t> gpu_ok((size_t) used_gpus, 0);
+        auto dense_gpu_worker = [&](int g) {
+            QuantHipDev & dv = pool.devs[(size_t) g];
+            QuantDeviceGuard dg(dv.device_id);
+            const int64_t r0 = (nrows * g) / used_gpus;
+            const int64_t r1 = (nrows * (g + 1)) / used_gpus;
+            const int64_t nr = r1 - r0;
+            if (nr <= 0) { gpu_ok[g] = 1; return; }
+            if (!hip_ok(hipMemcpyAsync(dv.d_values, values, (size_t) nbooks * (size_t) nlevels, hipMemcpyHostToDevice, dv.stream), "H2D values") ||
+                !hip_ok(hipMemcpyAsync(dv.d_nearest, h_nearest, 512 * 16, hipMemcpyHostToDevice, dv.stream), "H2D nearest") ||
+                !dv.h_row_to_exp.resize((size_t) nr)) {
+                return;
             }
+            for (int64_t k = 0; k < nr; ++k) { dv.h_row_to_exp[(size_t) k] = 0; }
+            const size_t src_floats = (size_t) nr * (size_t) n_per_row;
+            const size_t dst_bytes  = (size_t) nr * row_size;
+            if (!dv.ensure_buffers(src_floats, dst_bytes, (size_t) nr, flt_per_exp) ||
+                !hip_ok(hipMemcpyAsync(dv.d_src, f32_data + r0 * n_per_row, src_floats * sizeof(float), hipMemcpyHostToDevice, dv.stream), "H2D src") ||
+                !hip_ok(hipMemcpyAsync(dv.d_row_to_exp, dv.h_row_to_exp.data(), (size_t) nr * sizeof(int32_t), hipMemcpyHostToDevice, dv.stream), "H2D row_to_exp") ||
+                !hip_ok(hipMemcpyAsync(dv.d_exp_flt, d0.h_exp_flt.data(), flt_per_exp * sizeof(float), hipMemcpyHostToDevice, dv.stream), "H2D exp_flt")) {
+                return;
+            }
+            const unsigned grid_x = (unsigned) ((nr + ZNQ_ROWS_PER_BLK - 1) / ZNQ_ROWS_PER_BLK);
+            launch_znq_hessian_quantize(
+                    grid_x, dv.stream,
+                    dv.d_src, dv.d_dst, dv.d_row_to_exp,
+                    dv.d_exp_flt + off_ve, dv.d_exp_flt + off_iv, dv.d_exp_flt + off_hd,
+                    dv.d_exp_flt + off_ih, dv.d_exp_flt + off_uu, dv.d_exp_flt + off_u,
+                    dv.d_exp_flt + off_ut, dv.d_exp_flt + off_m,  dv.d_exp_flt + off_a,
+                    dv.d_values, dv.d_nearest,
+                    nr, n_per_row, nb, r, group, bits, sbits, header, block_size, row_size);
+            if (!hip_ok(hipMemcpyAsync((uint8_t *) new_data + (size_t) r0 * row_size, dv.d_dst, dst_bytes, hipMemcpyDeviceToHost, dv.stream), "D2H dst") ||
+                !hip_ok(hipStreamSynchronize(dv.stream), "sync dense multi-gpu")) {
+                return;
+            }
+            gpu_ok[g] = 1;
         };
 
-        const double tp0 = prof ? now_ms() : 0.0;
-        const int used_threads = (int) std::min<size_t>((size_t) n_cpu, b_cnt);
-        if (used_threads <= 1) {
-            precomp_worker(0);
-        } else {
-            std::vector<std::thread> threads;
-            threads.reserve((size_t) (used_threads - 1));
-            for (int t = 1; t < used_threads; ++t) { threads.emplace_back(precomp_worker, t); }
-            precomp_worker(0);
-            for (auto & th : threads) { th.join(); }
+        const double tg0 = prof ? now_ms() : 0.0;
+        std::vector<std::thread> gthreads;
+        gthreads.reserve((size_t) (used_gpus - 1));
+        for (int g = 1; g < used_gpus; ++g) { gthreads.emplace_back(dense_gpu_worker, g); }
+        dense_gpu_worker(0);
+        for (auto & th : gthreads) { th.join(); }
+        for (int g = 0; g < used_gpus; ++g) { if (!gpu_ok[g]) { return false; } }
+        if (prof) {
+            std::fprintf(stderr, "[quant-hip] %s nrows=%lld k=%lld r=%d exps=1 (%d GPUs): pre=%.1fms gpu=%.1fms\n",
+                    ggml_type_name(new_type), (long long) nrows, (long long) n_per_row, (int) r, used_gpus,
+                    t_pre_ms, now_ms() - tg0);
         }
-        if (prof) { t_pre_ms += now_ms() - tp0; }
-
-        h_row_to_exp.resize((size_t) batch_rows);
-        int64_t rpos = 0;
-        bool any_valid = false;
-        for (size_t i = 0; i < b_cnt; ++i) {
-            const int32_t tag = h_exp_valid[i] ? (int32_t) i : -1;
-            if (tag >= 0) { any_valid = true; }
-            for (int64_t k = 0; k < slices[b0 + i].n_rows; ++k) {
-                h_row_to_exp[(size_t) (rpos++)] = tag;
-            }
-        }
-
-        const size_t src_floats = (size_t) batch_rows * (size_t) n_per_row;
-        const size_t dst_bytes  = (size_t) batch_rows * row_size;
-        if (any_valid) {
-            if (!st.ensure_buffers(src_floats, dst_bytes, (size_t) batch_rows, h_exp_flt.size())) {
-                return false;
-            }
-            const double th0 = prof ? now_ms() : 0.0;
-            if (!hip_ok(hipMemcpyAsync(st.d_src, f32_data + batch_row_off * n_per_row, src_floats * sizeof(float), hipMemcpyHostToDevice, st.stream), "H2D src") ||
-                !hip_ok(hipMemcpyAsync(st.d_row_to_exp, h_row_to_exp.data(), (size_t) batch_rows * sizeof(int32_t), hipMemcpyHostToDevice, st.stream), "H2D row_to_exp") ||
-                !hip_ok(hipMemcpyAsync(st.d_exp_flt, h_exp_flt.data(), h_exp_flt.size() * sizeof(float), hipMemcpyHostToDevice, st.stream), "H2D exp_flt")) {
-                return false;
-            }
-            if (prof) { (void) hipStreamSynchronize(st.stream); t_h2d_ms += now_ms() - th0; }
-
-            const double tk0 = prof ? now_ms() : 0.0;
-            const unsigned grid_x = (unsigned) ((batch_rows + ZNQ_ROWS_PER_BLK - 1) / ZNQ_ROWS_PER_BLK);
-            hipLaunchKernelGGL(
-                    k_znq_hessian_quantize,
-                    dim3(grid_x, 1, 1), dim3(ZNQ_BLOCK_THREADS, 1, 1), 0, st.stream,
-                    st.d_src, st.d_dst, st.d_row_to_exp,
-                    st.d_exp_flt + off_ve,
-                    st.d_exp_flt + off_iv,
-                    st.d_exp_flt + off_hd,
-                    st.d_exp_flt + off_ih,
-                    st.d_exp_flt + off_uu,
-                    st.d_exp_flt + off_u,
-                    st.d_exp_flt + off_m,
-                    st.d_exp_flt + off_a,
-                    st.d_values, st.d_nearest,
-                    batch_rows, n_per_row, nb, r,
-                    group, bits, sbits, header, block_size, row_size);
-            if (prof) { (void) hipStreamSynchronize(st.stream); t_kern_ms += now_ms() - tk0; }
-
-            const double td0 = prof ? now_ms() : 0.0;
-            if (!hip_ok(hipMemcpyAsync((uint8_t *) new_data + (size_t) batch_row_off * row_size, st.d_dst, dst_bytes, hipMemcpyDeviceToHost, st.stream), "D2H dst") ||
-                !hip_ok(hipStreamSynchronize(st.stream), "sync quant")) {
-                return false;
-            }
-            if (prof) { t_d2h_ms += now_ms() - td0; }
-        }
-
-        // Handle any degenerate experts (sum_u2 <= 1e-4 * sum_ex2) on CPU via standard fallback
-        for (size_t i = 0; i < b_cnt; ++i) {
-            if (!h_exp_valid[i]) {
-                const auto & sl = slices[b0 + i];
-                const float * im_e = imatrix + sl.exp_id * n_per_row;
-                ggml_quantize_chunk(new_type,
-                        f32_data + sl.row_off * n_per_row,
-                        (uint8_t *) new_data + (size_t) sl.row_off * row_size,
-                        0, sl.n_rows, n_per_row, im_e);
-            }
-        }
+        if (out_size) { *out_size = (size_t) nrows * row_size; }
+        return true;
     }
 
+    // Multi-GPU (or single-GPU) worker over a contiguous sub-range of slices[s_begin .. s_end)
+    const int used_gpus = (int) std::min<size_t>((size_t) n_gpus_all, slices.size());
+    std::vector<uint8_t> gpu_ok((size_t) used_gpus, 0);
+    std::vector<double>  prof_pre((size_t) used_gpus, 0.0), prof_h2d((size_t) used_gpus, 0.0),
+                         prof_kern((size_t) used_gpus, 0.0), prof_d2h((size_t) used_gpus, 0.0);
+
+    auto run_gpu_range = [&](int g) {
+        QuantHipDev & dv = pool.devs[(size_t) g];
+        QuantDeviceGuard dg(dv.device_id);
+
+        const size_t s_begin = (slices.size() * (size_t) g) / (size_t) used_gpus;
+        const size_t s_end   = (slices.size() * (size_t) (g + 1)) / (size_t) used_gpus;
+        const size_t s_cnt   = s_end - s_begin;
+        if (s_cnt == 0) { gpu_ok[g] = 1; return; }
+
+        if (!hip_ok(hipMemcpyAsync(dv.d_values, values, (size_t) nbooks * (size_t) nlevels, hipMemcpyHostToDevice, dv.stream), "H2D values") ||
+            !hip_ok(hipMemcpyAsync(dv.d_nearest, h_nearest, 512 * 16, hipMemcpyHostToDevice, dv.stream), "H2D nearest")) {
+            return;
+        }
+
+        const size_t target_bytes = 512ULL << 20;
+        size_t max_batch_exps = 1;
+        {
+            const size_t bytes_per_exp =
+                flt_per_exp * sizeof(float) +
+                (size_t) slices[s_begin].n_rows * ((size_t) n_per_row * sizeof(float) + row_size + sizeof(int32_t));
+            if (bytes_per_exp > 0 && target_bytes > bytes_per_exp) {
+                max_batch_exps = std::min<size_t>(s_cnt, std::max<size_t>(1, target_bytes / bytes_per_exp));
+            }
+        }
+
+        const int local_cpu = std::max(1, n_cpu / used_gpus);
+        std::vector<uint8_t> h_exp_valid;
+
+        for (size_t b0 = s_begin; b0 < s_end; b0 += max_batch_exps) {
+            const size_t b_cnt = std::min(max_batch_exps, s_end - b0);
+
+            int64_t batch_rows = 0;
+            for (size_t i = 0; i < b_cnt; ++i) { batch_rows += slices[b0 + i].n_rows; }
+            const int64_t batch_row_off = slices[b0].row_off;
+
+            if (!dv.h_exp_flt.resize(b_cnt * flt_per_exp) ||
+                !dv.h_row_to_exp.resize((size_t) batch_rows)) {
+                return;
+            }
+            h_exp_valid.assign(b_cnt, 0);
+
+            const size_t off_ve = 0;
+            const size_t off_iv = off_ve + b_cnt * (size_t) n_per_row;
+            const size_t off_hd = off_iv + b_cnt * (size_t) n_per_row;
+            const size_t off_ih = off_hd + b_cnt * (size_t) n_per_row;
+            const size_t off_uu = off_ih + b_cnt * (size_t) n_per_row;
+            const size_t off_u  = off_uu + b_cnt * (size_t) n_per_row;
+            const size_t off_ut = off_u  + b_cnt * (size_t) n_per_row * (size_t) r;
+            const size_t off_m  = off_ut + b_cnt * (size_t) n_per_row * (size_t) r;
+            const size_t off_a  = off_m  + b_cnt * (size_t) nb * rr;
+
+            const double tp0 = prof ? now_ms() : 0.0;
+            if (b_cnt == 1) {
+                const int64_t exp_id = slices[b0].exp_id;
+                h_exp_valid[0] = precomp_single_expert(
+                        imatrix + exp_id * n_per_row,
+                        cov_factors + exp_id * (int64_t) cov_rank * n_per_row,
+                        n_per_row, nb, r,
+                        dv.h_exp_flt.data() + off_ve, dv.h_exp_flt.data() + off_iv,
+                        dv.h_exp_flt.data() + off_hd, dv.h_exp_flt.data() + off_ih,
+                        dv.h_exp_flt.data() + off_uu, dv.h_exp_flt.data() + off_u,
+                        dv.h_exp_flt.data() + off_ut, dv.h_exp_flt.data() + off_m,
+                        dv.h_exp_flt.data() + off_a, local_cpu) ? 1 : 0;
+            } else {
+                const int used_threads = (int) std::min<size_t>((size_t) local_cpu, b_cnt);
+                auto precomp_worker = [&](int tid) {
+                    for (size_t i = (size_t) tid; i < b_cnt; i += (size_t) used_threads) {
+                        const int64_t exp_id = slices[b0 + i].exp_id;
+                        h_exp_valid[i] = precomp_single_expert(
+                                imatrix + exp_id * n_per_row,
+                                cov_factors + exp_id * (int64_t) cov_rank * n_per_row,
+                                n_per_row, nb, r,
+                                dv.h_exp_flt.data() + off_ve + i * (size_t) n_per_row,
+                                dv.h_exp_flt.data() + off_iv + i * (size_t) n_per_row,
+                                dv.h_exp_flt.data() + off_hd + i * (size_t) n_per_row,
+                                dv.h_exp_flt.data() + off_ih + i * (size_t) n_per_row,
+                                dv.h_exp_flt.data() + off_uu + i * (size_t) n_per_row,
+                                dv.h_exp_flt.data() + off_u  + i * (size_t) n_per_row * (size_t) r,
+                                dv.h_exp_flt.data() + off_ut + i * (size_t) n_per_row * (size_t) r,
+                                dv.h_exp_flt.data() + off_m  + i * (size_t) nb * rr,
+                                dv.h_exp_flt.data() + off_a  + i * (size_t) nb * rr,
+                                1) ? 1 : 0;
+                    }
+                };
+                if (used_threads <= 1) {
+                    precomp_worker(0);
+                } else {
+                    std::vector<std::thread> threads;
+                    threads.reserve((size_t) (used_threads - 1));
+                    for (int t = 1; t < used_threads; ++t) { threads.emplace_back(precomp_worker, t); }
+                    precomp_worker(0);
+                    for (auto & th : threads) { th.join(); }
+                }
+            }
+            if (prof) { prof_pre[g] += now_ms() - tp0; }
+
+            int64_t rpos = 0;
+            bool any_valid = false;
+            for (size_t i = 0; i < b_cnt; ++i) {
+                const int32_t tag = h_exp_valid[i] ? (int32_t) i : -1;
+                if (tag >= 0) { any_valid = true; }
+                for (int64_t k = 0; k < slices[b0 + i].n_rows; ++k) {
+                    dv.h_row_to_exp[(size_t) (rpos++)] = tag;
+                }
+            }
+
+            const size_t src_floats = (size_t) batch_rows * (size_t) n_per_row;
+            const size_t dst_bytes  = (size_t) batch_rows * row_size;
+            if (any_valid) {
+                if (!dv.ensure_buffers(src_floats, dst_bytes, (size_t) batch_rows, dv.h_exp_flt.size())) {
+                    return;
+                }
+                const double th0 = prof ? now_ms() : 0.0;
+                if (!hip_ok(hipMemcpyAsync(dv.d_src, f32_data + batch_row_off * n_per_row, src_floats * sizeof(float), hipMemcpyHostToDevice, dv.stream), "H2D src") ||
+                    !hip_ok(hipMemcpyAsync(dv.d_row_to_exp, dv.h_row_to_exp.data(), (size_t) batch_rows * sizeof(int32_t), hipMemcpyHostToDevice, dv.stream), "H2D row_to_exp") ||
+                    !hip_ok(hipMemcpyAsync(dv.d_exp_flt, dv.h_exp_flt.data(), dv.h_exp_flt.size() * sizeof(float), hipMemcpyHostToDevice, dv.stream), "H2D exp_flt")) {
+                    return;
+                }
+                if (prof) { (void) hipStreamSynchronize(dv.stream); prof_h2d[g] += now_ms() - th0; }
+
+                const double tk0 = prof ? now_ms() : 0.0;
+                const unsigned grid_x = (unsigned) ((batch_rows + ZNQ_ROWS_PER_BLK - 1) / ZNQ_ROWS_PER_BLK);
+                launch_znq_hessian_quantize(
+                        grid_x, dv.stream,
+                        dv.d_src, dv.d_dst, dv.d_row_to_exp,
+                        dv.d_exp_flt + off_ve, dv.d_exp_flt + off_iv, dv.d_exp_flt + off_hd,
+                        dv.d_exp_flt + off_ih, dv.d_exp_flt + off_uu, dv.d_exp_flt + off_u,
+                        dv.d_exp_flt + off_ut, dv.d_exp_flt + off_m,  dv.d_exp_flt + off_a,
+                        dv.d_values, dv.d_nearest,
+                        batch_rows, n_per_row, nb, r, group, bits, sbits, header, block_size, row_size);
+                if (prof) { (void) hipStreamSynchronize(dv.stream); prof_kern[g] += now_ms() - tk0; }
+
+                const double td0 = prof ? now_ms() : 0.0;
+                if (!hip_ok(hipMemcpyAsync((uint8_t *) new_data + (size_t) batch_row_off * row_size, dv.d_dst, dst_bytes, hipMemcpyDeviceToHost, dv.stream), "D2H dst") ||
+                    !hip_ok(hipStreamSynchronize(dv.stream), "sync quant")) {
+                    return;
+                }
+                if (prof) { prof_d2h[g] += now_ms() - td0; }
+            }
+
+            // Handle any degenerate experts (sum_u2 <= 1e-4 * sum_ex2) on CPU via standard fallback
+            for (size_t i = 0; i < b_cnt; ++i) {
+                if (!h_exp_valid[i]) {
+                    const auto & sl = slices[b0 + i];
+                    const float * im_e = imatrix + sl.exp_id * n_per_row;
+                    ggml_quantize_chunk(new_type,
+                            f32_data + sl.row_off * n_per_row,
+                            (uint8_t *) new_data + (size_t) sl.row_off * row_size,
+                            0, sl.n_rows, n_per_row, im_e);
+                }
+            }
+        }
+        gpu_ok[g] = 1;
+    };
+
+    if (used_gpus <= 1) {
+        run_gpu_range(0);
+    } else {
+        std::vector<std::thread> gthreads;
+        gthreads.reserve((size_t) (used_gpus - 1));
+        for (int g = 1; g < used_gpus; ++g) { gthreads.emplace_back(run_gpu_range, g); }
+        run_gpu_range(0);
+        for (auto & th : gthreads) { th.join(); }
+    }
+    for (int g = 0; g < used_gpus; ++g) { if (!gpu_ok[g]) { return false; } }
+
     if (prof) {
-        std::fprintf(stderr, "[quant-hip] %s nrows=%lld k=%lld r=%d exps=%zu: pre=%.1fms h2d=%.1fms kern=%.1fms d2h=%.1fms\n",
-                ggml_type_name(new_type), (long long) nrows, (long long) n_per_row, (int) r, slices.size(),
-                t_pre_ms, t_h2d_ms, t_kern_ms, t_d2h_ms);
+        std::fprintf(stderr, "[quant-hip] %s nrows=%lld k=%lld r=%d exps=%zu (%d GPUs): pre=%.1fms h2d=%.1fms kern=%.1fms d2h=%.1fms\n",
+                ggml_type_name(new_type), (long long) nrows, (long long) n_per_row, (int) r, slices.size(), used_gpus,
+                prof_pre[0], prof_h2d[0], prof_kern[0], prof_d2h[0]);
     }
     if (out_size) {
         *out_size = (size_t) nrows * row_size;
