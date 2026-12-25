@@ -143,8 +143,9 @@ void ggml_cuda_flash_attn_ext_tile(ggml_backend_cuda_context & ctx, ggml_tensor 
 
     const ggml_tensor * K = dst->src[1];
     const ggml_tensor * V = dst->src[2];
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
 
-    if (ggml_cuda_flash_attn_ext_tile_can_use_quant(ggml_cuda_info().devices[ctx.device].cc, dst)) {
+    if (ggml_cuda_flash_attn_ext_tile_can_use_quant(cc, dst)) {
         if constexpr (GGML_CUDA_FA_Q4_0_Q4_0) {
             if (K->type == GGML_TYPE_Q4_0 && V->type == GGML_TYPE_Q4_0) {
                 ggml_cuda_flash_attn_ext_tile_switch_head_size<GGML_TYPE_Q4_0, GGML_TYPE_Q4_0>(ctx, dst);
@@ -158,6 +159,23 @@ void ggml_cuda_flash_attn_ext_tile(ggml_backend_cuda_context & ctx, ggml_tensor 
             }
         }
     }
+
+#ifdef GGML_USE_HIP
+    if (K->ne[0] % 32 == 0 && V->ne[0] % 32 == 0) {
+        if constexpr (GGML_CUDA_FA_Q8_0_Q8_0) {
+            if (K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q8_0) {
+                ggml_cuda_flash_attn_ext_tile_switch_head_size<GGML_TYPE_Q8_0, GGML_TYPE_Q8_0>(ctx, dst);
+                return;
+            }
+        }
+        if constexpr (GGML_CUDA_FA_ZNQ7_S_ZNQ7_S) {
+            if (K->type == GGML_TYPE_ZNQ7_S && V->type == GGML_TYPE_ZNQ7_S) {
+                ggml_cuda_flash_attn_ext_tile_switch_head_size<GGML_TYPE_ZNQ7_S, GGML_TYPE_ZNQ7_S>(ctx, dst);
+                return;
+            }
+        }
+    }
+#endif // GGML_USE_HIP
 
     if constexpr (GGML_CUDA_FA_F16_F16) {
         if (K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16) {

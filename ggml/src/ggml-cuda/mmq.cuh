@@ -756,14 +756,28 @@ static __global__ void mul_mat_q(
     constexpr bool jiwz_available = false;
 #endif // __CUDA_ARCH__ == GGML_CUDA_CC_GB10
 
-    // Skip unused template specializations for faster compilation (the host only uses 4-bit src1 with native FP4
-    // and the JIWZ order on GB10):
-    if (ggml_cuda_mmq_get_config(type, J, fallback, prec_src1).type == GGML_TYPE_COUNT ||
+#if defined(GGML_USE_HIP) && defined(RDNA2)
+    constexpr bool rdna2_force_stream_k_available = (type == GGML_TYPE_Q8_0 || znq_bits_cuda(type) != 0);
+#else
+    constexpr bool rdna2_force_stream_k_available = false;
+#endif
+
+#if defined(GGML_USE_HIP) && (defined(GCN) || defined(CDNA))
+    constexpr bool multi_block_cu_available = true;
+#else
+    constexpr bool multi_block_cu_available = false;
+#endif
+
+    // Skip unused template specializations for faster compilation (the host only uses 4-bit src1 with native FP4,
+    // the JIWZ order on GB10, force_stream_k on RDNA2, and force_tiling on GCN/CDNA):
+    if constexpr (ggml_cuda_mmq_get_config(type, J, fallback, prec_src1).type == GGML_TYPE_COUNT ||
             (has_fusion && (!fusion_available || (prec_src1 == GGML_PREC_Q4 && !native_fp4_available))) ||
-            (iter_order == MMQ_ITER_ORDER_JIWZ && !jiwz_available)) {
+            (iter_order == MMQ_ITER_ORDER_JIWZ && !jiwz_available) ||
+            (force_stream_k && !rdna2_force_stream_k_available) ||
+            (force_tiling && (force_stream_k || !multi_block_cu_available))) {
         NO_DEVICE_CODE;
         return;
-    }
+    } else {
 
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
     constexpr int nwarps    = ggml_cuda_mmq_get_nthreads(type, J, fallback, prec_src1) / warp_size;
@@ -1015,6 +1029,7 @@ static __global__ void mul_mat_q(
         (x, x_gate, offset_x, y + offset_y, ids_dst_shared, dst, offset_dst, tmp_fixup, y_scale_tile,
          glu_op, glu_limit, x_scale_tile, gate_scale, stride_row_x, ncols_y, stride_col_dst,
          tile_x_i_max, col_high - col_low, kb0_start, kb0_stop, type_dst);
+    }
 }
 
 template <ggml_type type, int J, bool fallback, ggml_prec prec_src1>
@@ -1035,6 +1050,16 @@ static __global__ void mul_mat_q_stream_k_fixup(
         float * __restrict__ tmp_last_tile, const uint3 blocks_per_ne00, const int nrows_x, const int ncols_dst,
         const int stride_col_dst, const uint3 nchannels_y, const int stride_channel_dst, const uint3 nsamples_y,
         const int stride_sample_dst, const uint3 ntj, const uint3 ntizw) {
+    constexpr ggml_cuda_mmq_config cfg = ggml_cuda_mmq_get_config(type, J, fallback, prec_src1);
+#if defined(GGML_USE_HIP) && defined(RDNA2)
+    constexpr bool rdna2_force_stream_k = (type == GGML_TYPE_Q8_0 || znq_bits_cuda(type) != 0);
+#else
+    constexpr bool rdna2_force_stream_k = false;
+#endif
+    if constexpr (cfg.type == GGML_TYPE_COUNT || (!cfg.stream_k && !rdna2_force_stream_k)) {
+        NO_DEVICE_CODE;
+        return;
+    } else {
     typedef ggml_cuda_float_type_t<type_dst> dst_t;
     constexpr int warp_size       = ggml_cuda_get_physical_warp_size();
     constexpr int nwarps          = mul_mat_q_stream_k_fixup_nthreads<type, J, fallback, prec_src1>() / warp_size;
@@ -1174,6 +1199,7 @@ static __global__ void mul_mat_q_stream_k_fixup(
 
         dst[ids_dst_shared[j]*stride_col_dst + i] = ggml_cuda_cast<dst_t>(ggml_cuda_cast<float>(dst[ids_dst_shared[j]*stride_col_dst + i]) + sum[j0/nwarps]);
     }
+    }
 }
 
 template <ggml_type type, int J, bool fallback, ggml_prec prec_src1, bool has_fusion, bool force_stream_k = false>
@@ -1185,6 +1211,7 @@ static void launch_mul_mat_q_impl(ggml_backend_cuda_context & ctx, const mmq_arg
 
     const ggml_cuda_mmq_config config = ggml_cuda_mmq_get_config(type, J, fallback, cc, prec_src1);
 
+#ifdef GGML_USE_HIP
     if constexpr (!has_fusion && !force_stream_k && (type == GGML_TYPE_Q8_0 || znq_bits_cuda(type) != 0)) {
         const int64_t ntiles = ((args.nrows_x + config.I - 1) / config.I) * args.ntj * args.nchannels_y * args.nsamples_y;
 
@@ -1195,6 +1222,7 @@ static void launch_mul_mat_q_impl(ggml_backend_cuda_context & ctx, const mmq_arg
             return;
         }
     }
+#endif // GGML_USE_HIP
 
     const bool stream_k = !has_fusion && (force_stream_k || config.stream_k);
     GGML_ASSERT(config.nthreads % warp_size == 0);
@@ -1254,24 +1282,26 @@ static void launch_mul_mat_q_impl(ggml_backend_cuda_context & ctx, const mmq_arg
 
     const int k_chunks = (args.ncols_x + config.K_vram - 1) / config.K_vram;
 #ifdef GGML_USE_HIP
-    // Use tiling when Stream-K is unlikely to improve performance:
-    // Prefer tiling after one full wave for per-column tiles and two waves for other layouts.
-    // With few K chunks per tile, the extra parallelism of Stream-K is not needed.
-    const bool force_tiling = multi_block_cu &&
-        ((tiles_by_col && ntiles_dst >= stream_k_blocks) ||
-         tiles_efficiency_percent >= 90 || ntiles_dst >= 2*stream_k_blocks ||
-         k_chunks <= config.occupancy * tiles_nwaves);
+    if constexpr (!force_stream_k) {
+        // Use tiling when Stream-K is unlikely to improve performance:
+        // Prefer tiling after one full wave for per-column tiles and two waves for other layouts.
+        // With few K chunks per tile, the extra parallelism of Stream-K is not needed.
+        const bool force_tiling = multi_block_cu &&
+            ((tiles_by_col && ntiles_dst >= stream_k_blocks) ||
+             tiles_efficiency_percent >= 90 || ntiles_dst >= 2*stream_k_blocks ||
+             k_chunks <= config.occupancy * tiles_nwaves);
 
-    if (force_tiling && block_nums_xy_tiling.y <= 65535) {
-        CUDA_SET_SHARED_MEMORY_LIMIT((mul_mat_q<type, J, fallback, prec_src1, has_fusion, force_stream_k, true>), nbytes_shared);
-        mul_mat_q<type, J, fallback, prec_src1, has_fusion, force_stream_k, true><<<block_nums_xy_tiling, block_dims, nbytes_shared, stream>>>
-            (args.x, (const char *) args.fusion.gate, args.y, args.ids_dst, args.tile_spec, args.dst, nullptr,
-             args.y_scale, args.fusion.glu_op, args.fusion.glu_limit, (const float *) args.fusion.x_scale, (const float *) args.fusion.gate_scale,
-             blocks_per_ne00_fd, args.nrows_x, args.ncols_dst, args.stride_row_x, args.ncols_y, args.nrows_dst,
-             channel_ratio_fd, nchannels_y_fd, args.stride_channel_x, args.stride_channel_y, args.stride_channel_dst,
-             sample_ratio_fd, nsamples_y_fd, args.stride_sample_x, args.stride_sample_y, args.stride_sample_dst,
-             ntj_fd, make_uint3(0, 0, 0), args.type_dst);
-        return;
+        if (force_tiling && block_nums_xy_tiling.y <= 65535) {
+            CUDA_SET_SHARED_MEMORY_LIMIT((mul_mat_q<type, J, fallback, prec_src1, has_fusion, force_stream_k, true>), nbytes_shared);
+            mul_mat_q<type, J, fallback, prec_src1, has_fusion, force_stream_k, true><<<block_nums_xy_tiling, block_dims, nbytes_shared, stream>>>
+                (args.x, (const char *) args.fusion.gate, args.y, args.ids_dst, args.tile_spec, args.dst, nullptr,
+                 args.y_scale, args.fusion.glu_op, args.fusion.glu_limit, (const float *) args.fusion.x_scale, (const float *) args.fusion.gate_scale,
+                 blocks_per_ne00_fd, args.nrows_x, args.ncols_dst, args.stride_row_x, args.ncols_y, args.nrows_dst,
+                 channel_ratio_fd, nchannels_y_fd, args.stride_channel_x, args.stride_channel_y, args.stride_channel_dst,
+                 sample_ratio_fd, nsamples_y_fd, args.stride_sample_x, args.stride_sample_y, args.stride_sample_dst,
+                 ntj_fd, make_uint3(0, 0, 0), args.type_dst);
+            return;
+        }
     }
 #endif // GGML_USE_HIP
 

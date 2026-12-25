@@ -101,6 +101,7 @@ function(ggml_cuda_fattn_instances DIR OUT_SRCS)
 
     string(REPLACE ";" "," FA_QUANTS_DEFINE "${FA_QUANTS}")
     set_property(SOURCE "${DIR}/ggml-cuda.cu" APPEND PROPERTY COMPILE_DEFINITIONS GGML_CUDA_FA_QUANTS="${FA_QUANTS_DEFINE}")
+    set(FA_COMBINATION_DEFS "")
     foreach (TYPE_V IN LISTS FA_TYPES)
         foreach (TYPE_K IN LISTS FA_TYPES)
             if ("${TYPE_K}-${TYPE_V}" IN_LIST FA_COMBINATIONS)
@@ -109,13 +110,14 @@ function(ggml_cuda_fattn_instances DIR OUT_SRCS)
                 set(COMPILED 0)
             endif()
             string(TOUPPER "GGML_CUDA_FA_${TYPE_K}_${TYPE_V}" COMBINATION_DEF)
-            set_property(SOURCE "${DIR}/fattn.cu" "${DIR}/fattn-tile.cu" APPEND PROPERTY COMPILE_DEFINITIONS ${COMBINATION_DEF}=${COMPILED})
+            list(APPEND FA_COMBINATION_DEFS "${COMBINATION_DEF}=${COMPILED}")
         endforeach()
     endforeach()
 
     message(STATUS "FlashAttention K-V type combinations: ${FA_COMBINATIONS}")
 
     set(SRCS "")
+    set(ALL_TILE_SRCS "")
     foreach (COMBINATION IN LISTS FA_COMBINATIONS)
         set(SRC "${DIR}/template-instances/fattn-vec-instance-${COMBINATION}.cu")
         if (NOT EXISTS "${SRC}")
@@ -125,10 +127,15 @@ function(ggml_cuda_fattn_instances DIR OUT_SRCS)
 
         file(GLOB TILE_SRCS "${DIR}/template-instances/fattn-tile-instance-${COMBINATION}-*.cu")
         list(APPEND SRCS ${TILE_SRCS})
+        list(APPEND ALL_TILE_SRCS ${TILE_SRCS})
 
         file(GLOB MMA_SRCS "${DIR}/template-instances/fattn-mma-f16-instance-${COMBINATION}-*.cu")
         list(APPEND SRCS ${MMA_SRCS})
     endforeach()
+
+    file(GLOB QSA_HIP_SRCS "${DIR}/fattn-qsa-hip*.cu")
+    set_property(SOURCE "${DIR}/fattn.cu" "${DIR}/fattn-tile.cu" ${QSA_HIP_SRCS} ${ALL_TILE_SRCS}
+        APPEND PROPERTY COMPILE_DEFINITIONS ${FA_COMBINATION_DEFS})
 
     set(${OUT_SRCS} ${SRCS} PARENT_SCOPE)
 endfunction()

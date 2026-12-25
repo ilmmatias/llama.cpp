@@ -745,6 +745,8 @@ static __host__ __device__ auto ggml_cuda_fattn_kv_dtype() {
         return block_q4_0{};
     } else if constexpr (type == GGML_TYPE_Q8_0) {
         return block_q8_0{};
+    } else if constexpr (type == GGML_TYPE_ZNQ7_S) {
+        return block_znq7_s{};
     } else {
         static_assert(type == -1, "bad type");
     }
