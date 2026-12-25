@@ -1411,8 +1411,12 @@ static __global__ void admit_written_pages(
 static __global__ void copy_pages(cache_state state_k, cache_state state_v, cache_state meta_k, cache_state meta_v) {
     const cache_state & data = blockIdx.y == 0 ? state_k : state_v;
     const cache_state & meta = blockIdx.y == 0 ? meta_k  : meta_v;
+    const int n_misses = meta.control[1];
+    if (n_misses <= 0) {
+        return;
+    }
 
-    for (int i = blockIdx.x; i < meta.control[1]; i += gridDim.x) {
+    for (int i = blockIdx.x; i < n_misses; i += gridDim.x) {
         const int     page   = meta.misses[i];
         const int     slot   = meta.pages[page];
         const size_t  offset = size_t(page) * data.page_bytes;
@@ -1420,15 +1424,28 @@ static __global__ void copy_pages(cache_state state_k, cache_state state_v, cach
         const uint4 * src    = reinterpret_cast<const uint4 *>(data.device_host + offset);
         uint4 *       dst    = reinterpret_cast<uint4 *>(data.cache + size_t(slot) * data.page_bytes);
 
-        const size_t  n16 = bytes / sizeof(uint4);
-        for (size_t j = threadIdx.x; j < n16; j += blockDim.x) {
+        const size_t  n16     = bytes / sizeof(uint4);
+        const size_t  stride4 = size_t(blockDim.x) * 4;
+        size_t j = threadIdx.x;
+        // Unroll 4x load-then-store to keep multiple PCIe reads in flight per wave.
+        for (; j + size_t(blockDim.x) * 3 < n16; j += stride4) {
+            const uint4 v0 = src[j];
+            const uint4 v1 = src[j + blockDim.x];
+            const uint4 v2 = src[j + size_t(blockDim.x) * 2];
+            const uint4 v3 = src[j + size_t(blockDim.x) * 3];
+            dst[j]                         = v0;
+            dst[j + blockDim.x]            = v1;
+            dst[j + size_t(blockDim.x) * 2] = v2;
+            dst[j + size_t(blockDim.x) * 3] = v3;
+        }
+        for (; j < n16; j += blockDim.x) {
             dst[j] = src[j];
         }
         if (bytes % sizeof(uint4) != 0) {
             const char * s = data.device_host + offset;
             char *       d = data.cache + size_t(slot) * data.page_bytes;
-            for (size_t j = n16 * sizeof(uint4) + threadIdx.x; j < bytes; j += blockDim.x) {
-                d[j] = s[j];
+            for (size_t k = n16 * sizeof(uint4) + threadIdx.x; k < bytes; k += blockDim.x) {
+                d[k] = s[k];
             }
         }
     }
@@ -1474,7 +1491,8 @@ static __global__ void sync_rows(
 
         const char * src = state.device_host + byte;
         char *       dst = state.cache + size_t(slot) * state.page_bytes + in_page;
-        if (((reinterpret_cast<uintptr_t>(src) | reinterpret_cast<uintptr_t>(dst)) & 15u) == 0) {
+        const uintptr_t align_mask = reinterpret_cast<uintptr_t>(src) | reinterpret_cast<uintptr_t>(dst);
+        if ((align_mask & 15u) == 0) {
             const size_t  n16 = nbytes / sizeof(uint4);
             const uint4 * s16 = reinterpret_cast<const uint4 *>(src);
             uint4 *       d16 = reinterpret_cast<uint4 *>(dst);
@@ -1482,6 +1500,26 @@ static __global__ void sync_rows(
                 d16[j] = s16[j];
             }
             for (size_t j = n16 * sizeof(uint4) + threadIdx.x; j < nbytes; j += blockDim.x) {
+                dst[j] = src[j];
+            }
+        } else if ((align_mask & 7u) == 0) {
+            const size_t  n8 = nbytes / sizeof(uint2);
+            const uint2 * s8 = reinterpret_cast<const uint2 *>(src);
+            uint2 *       d8 = reinterpret_cast<uint2 *>(dst);
+            for (size_t j = threadIdx.x; j < n8; j += blockDim.x) {
+                d8[j] = s8[j];
+            }
+            for (size_t j = n8 * sizeof(uint2) + threadIdx.x; j < nbytes; j += blockDim.x) {
+                dst[j] = src[j];
+            }
+        } else if ((align_mask & 3u) == 0) {
+            const size_t     n4 = nbytes / sizeof(uint32_t);
+            const uint32_t * s4 = reinterpret_cast<const uint32_t *>(src);
+            uint32_t *       d4 = reinterpret_cast<uint32_t *>(dst);
+            for (size_t j = threadIdx.x; j < n4; j += blockDim.x) {
+                d4[j] = s4[j];
+            }
+            for (size_t j = n4 * sizeof(uint32_t) + threadIdx.x; j < nbytes; j += blockDim.x) {
                 dst[j] = src[j];
             }
         } else {

@@ -116,20 +116,23 @@ static __device__ __forceinline__ void qsa_resolve_kv_row_ptrs(
     V_row_out = ggml_cuda_sparse_kv_address(v_addr, V_cache);
 }
 
+constexpr float QSA_LOG2E = 1.44269504088896340736f;
+constexpr float QSA_LN2   = 0.69314718055994530942f;
+
 static __device__ __forceinline__ float qsa_eval_mask_logit(
-        float score, int row, int q_idx,
+        float score_log2, int row, int q_idx,
         const char * mask_b, int64_t nb31,
         const ggml_cuda_fattn_visibility & vis) {
     const int src_row = vis.row_map ? vis.row_map[row] : row;
     if (vis.positions) {
-        return ggml_qsa_is_visible(vis.positions, vis.n_kv, src_row + vis.row_offset, q_idx) ? score : -INFINITY;
+        return ggml_qsa_is_visible(vis.positions, vis.n_kv, src_row + vis.row_offset, q_idx) ? score_log2 : -INFINITY;
     }
     if (mask_b) {
         const half mh = *reinterpret_cast<const half *>(mask_b + int64_t(q_idx) * nb31 + size_t(src_row) * sizeof(half));
         const float mv = __half2float(mh);
-        return isfinite(mv) ? (score + mv) : -INFINITY;
+        return isfinite(mv) ? (score_log2 + mv * QSA_LOG2E) : -INFINITY;
     }
-    return score;
+    return score_log2;
 }
 
 static __device__ __forceinline__ void qsa_load_q8_0_block(
@@ -341,7 +344,7 @@ static __global__ void flash_attn_qsa_hip_prefill(
         const fattn_bias_indexed bias,
         ggml_cuda_sparse_kv_view K_cache, ggml_cuda_sparse_kv_view V_cache,
         ggml_cuda_fattn_visibility visibility) {
-    GGML_UNUSED_VARS(KV_rows_ptr, max_bias, m0, m1, n_head_log2, logit_softcap, ne00, ne03, ne10, ne13, ne31, bias);
+    GGML_UNUSED_VARS(KV_rows_ptr, max_bias, m0, m1, n_head_log2, logit_softcap, ne00, ne03, ne10, ne31, bias);
     const char * Q_ptr     = (const char *) Q_ptr_f2;
     const char * mask_ptr  = (const char *) mask_ptr_h;
     const char * sinks_ptr = (const char *) sinks_ptr_f;
@@ -378,8 +381,8 @@ static __global__ void flash_attn_qsa_hip_prefill(
     const int gqa_ratio = ne02 / ne12;
 
     const char * Q_base = Q_ptr + int64_t(sequence) * nb03 + int64_t(head0) * nb02;
-    const char * K_data = K_ptr + int64_t(sequence) * nb13 + int64_t(head0 / gqa_ratio) * nb12;
-    const char * V_data = V_ptr + int64_t(sequence) * nb23 + int64_t(head0 / gqa_ratio) * nb22;
+    const char * K_data = K_ptr + int64_t(sequence % ne13) * nb13 + int64_t(head0 / gqa_ratio) * nb12;
+    const char * V_data = V_ptr + int64_t(sequence % ne13) * nb23 + int64_t(head0 / gqa_ratio) * nb22;
     const char * mask_b = mask_ptr ? (mask_ptr + int64_t(sequence % ne33) * nb33 + int64_t(head0 % ne32) * nb32) : nullptr;
 
     __shared__ uint4 Q_s4[M][D8];
@@ -428,7 +431,8 @@ static __global__ void flash_attn_qsa_hip_prefill(
         }
     }
 
-    // Load and prescale Q[0..M-1][0..D-1] into Q_s4 as packed uint4 (4 half2s each).
+    // Load and prescale Q[0..M-1][0..D-1] by scale * log2(e) into Q_s4 as packed uint4 (4 half2s each).
+    const float scale_log2 = scale * QSA_LOG2E;
     for (int r = warp; r < M; r += NW) {
         const int j = r / ncols2;
         const int c = r % ncols2;
@@ -440,10 +444,10 @@ static __global__ void flash_attn_qsa_hip_prefill(
                 ggml_cuda_memcpy_1<16>(&b, q_row + d8 * 8 + 4);
                 uint4 q4;
                 half2 * qh = reinterpret_cast<half2 *>(&q4);
-                qh[0] = __float22half2_rn(make_float2(a.x * scale, a.y * scale));
-                qh[1] = __float22half2_rn(make_float2(a.z * scale, a.w * scale));
-                qh[2] = __float22half2_rn(make_float2(b.x * scale, b.y * scale));
-                qh[3] = __float22half2_rn(make_float2(b.z * scale, b.w * scale));
+                qh[0] = __float22half2_rn(make_float2(a.x * scale_log2, a.y * scale_log2));
+                qh[1] = __float22half2_rn(make_float2(a.z * scale_log2, a.w * scale_log2));
+                qh[2] = __float22half2_rn(make_float2(b.x * scale_log2, b.y * scale_log2));
+                qh[3] = __float22half2_rn(make_float2(b.z * scale_log2, b.w * scale_log2));
                 Q_s4[r][d8] = q4;
             }
         } else {
@@ -603,7 +607,7 @@ static __global__ void flash_attn_qsa_hip_prefill(
                     const half mh = *reinterpret_cast<const half *>(mask_b + int64_t(g_q) * nb31 + size_t(src_row) * sizeof(half));
                     const float mv = __half2float(mh);
                     if (isfinite(mv)) {
-                        logit = s_acc[u] + mv;
+                        logit = s_acc[u] + mv * QSA_LOG2E;
                     }
                 } else {
                     logit = s_acc[u];
@@ -613,8 +617,8 @@ static __global__ void flash_attn_qsa_hip_prefill(
             const float tile_max   = qsa_warp_max_32(logit);
             warp_has_finite       |= int(isfinite(tile_max));
             const float m_new      = fmaxf(KQ_max[u], tile_max);
-            const float scale_prev = (KQ_sum[u] > 0.0f) ? expf(KQ_max[u] - m_new) : 0.0f;
-            const float p_f        = isfinite(logit) ? expf(logit - m_new) : 0.0f;
+            const float scale_prev = (KQ_sum[u] > 0.0f) ? exp2f(KQ_max[u] - m_new) : 0.0f;
+            const float p_f        = isfinite(logit) ? exp2f(logit - m_new) : 0.0f;
             const float tile_sum   = qsa_warp_sum_32(p_f);
 
             KQ_max[u] = m_new;
@@ -688,16 +692,16 @@ static __global__ void flash_attn_qsa_hip_prefill(
             float scale_prev = 1.0f;
             if (sinks_ptr && blockIdx.y == 0) {
                 const int   c          = r % ncols2;
-                const float sink       = reinterpret_cast<const float *>(sinks_ptr)[head0 + c];
+                const float sink       = reinterpret_cast<const float *>(sinks_ptr)[head0 + c] * QSA_LOG2E;
                 const float m_new      = fmaxf(KQ_max[u], sink);
-                const float prev_scale = (KQ_sum[u] > 0.0f) ? expf(KQ_max[u] - m_new) : 0.0f;
+                const float prev_scale = (KQ_sum[u] > 0.0f) ? exp2f(KQ_max[u] - m_new) : 0.0f;
                 KQ_max[u]              = m_new;
-                KQ_sum[u]              = KQ_sum[u] * prev_scale + (isfinite(sink) ? expf(sink - m_new) : 0.0f);
+                KQ_sum[u]              = KQ_sum[u] * prev_scale + (isfinite(sink) ? exp2f(sink - m_new) : 0.0f);
                 scale_prev             = prev_scale;
             }
             if (lane == 0) {
                 sh_aux.meta.O_scale[r] = scale_prev;
-                sh_aux.meta.KQ_max[r]  = KQ_max[u];
+                sh_aux.meta.KQ_max[r]  = KQ_max[u] * QSA_LN2;
                 sh_aux.meta.KQ_sum[r]  = KQ_sum[u];
             }
         }
@@ -844,7 +848,7 @@ static __global__ void flash_attn_qsa_hip_decode(
         const fattn_bias_indexed bias,
         ggml_cuda_sparse_kv_view K_cache, ggml_cuda_sparse_kv_view V_cache,
         ggml_cuda_fattn_visibility visibility) {
-    GGML_UNUSED_VARS(KV_rows_ptr, max_bias, m0, m1, n_head_log2, logit_softcap, ne00, ne03, ne10, ne13, ne31, bias);
+    GGML_UNUSED_VARS(KV_rows_ptr, max_bias, m0, m1, n_head_log2, logit_softcap, ne00, ne03, ne10, ne31, bias);
     const char * Q_ptr     = (const char *) Q_ptr_f2;
     const char * mask_ptr  = (const char *) mask_ptr_h;
     const char * sinks_ptr = (const char *) sinks_ptr_f;
@@ -868,8 +872,8 @@ static __global__ void flash_attn_qsa_hip_decode(
     const int gqa_ratio = ne02 / ne12;
 
     const char * Q_base = Q_ptr + int64_t(sequence) * nb03 + int64_t(head0) * nb02 + int64_t(col_Q) * nb01;
-    const char * K_data = K_ptr + int64_t(sequence) * nb13 + int64_t(head0 / gqa_ratio) * nb12;
-    const char * V_data = V_ptr + int64_t(sequence) * nb23 + int64_t(head0 / gqa_ratio) * nb22;
+    const char * K_data = K_ptr + int64_t(sequence % ne13) * nb13 + int64_t(head0 / gqa_ratio) * nb12;
+    const char * V_data = V_ptr + int64_t(sequence % ne13) * nb23 + int64_t(head0 / gqa_ratio) * nb22;
     const char * mask_b = mask_ptr ? (mask_ptr + int64_t(sequence % ne33) * nb33 + int64_t(head0 % ne32) * nb32) : nullptr;
 
     const int32_t * indices = nullptr;
@@ -895,6 +899,8 @@ static __global__ void flash_attn_qsa_hip_decode(
         __syncthreads();
     }
 
+    const float scale_log2 = scale * QSA_LOG2E;
+
     if constexpr (ncols2 >= 4) {
         constexpr int HPW = ncols2 / NW; // 3 (GQA=12), 2 (GQA=8), 1 (GQA=4)
 
@@ -906,15 +912,15 @@ static __global__ void flash_attn_qsa_hip_decode(
                 float4 a, b;
                 ggml_cuda_memcpy_1<16>(&a, q_row + lane * 8 + 0);
                 ggml_cuda_memcpy_1<16>(&b, q_row + lane * 8 + 4);
-                q_h2[h][0] = __float22half2_rn(make_float2(a.x * scale, a.y * scale));
-                q_h2[h][1] = __float22half2_rn(make_float2(a.z * scale, a.w * scale));
-                q_h2[h][2] = __float22half2_rn(make_float2(b.x * scale, b.y * scale));
-                q_h2[h][3] = __float22half2_rn(make_float2(b.z * scale, b.w * scale));
+                q_h2[h][0] = __float22half2_rn(make_float2(a.x * scale_log2, a.y * scale_log2));
+                q_h2[h][1] = __float22half2_rn(make_float2(a.z * scale_log2, a.w * scale_log2));
+                q_h2[h][2] = __float22half2_rn(make_float2(b.x * scale_log2, b.y * scale_log2));
+                q_h2[h][3] = __float22half2_rn(make_float2(b.z * scale_log2, b.w * scale_log2));
             } else {
                 float4 a;
                 ggml_cuda_memcpy_1<16>(&a, q_row + lane * 4);
-                q_h2[h][0] = __float22half2_rn(make_float2(a.x * scale, a.y * scale));
-                q_h2[h][1] = __float22half2_rn(make_float2(a.z * scale, a.w * scale));
+                q_h2[h][0] = __float22half2_rn(make_float2(a.x * scale_log2, a.y * scale_log2));
+                q_h2[h][1] = __float22half2_rn(make_float2(a.z * scale_log2, a.w * scale_log2));
             }
         }
 
@@ -987,16 +993,16 @@ static __global__ void flash_attn_qsa_hip_decode(
 
                         const float logit = qsa_eval_mask_logit(dot, row, col_Q, mask_b, nb31, visibility);
                         const float m_new = fmaxf(KQ_max[h], logit);
-                        const float scale_prev = (KQ_sum[h] > 0.0f) ? expf(KQ_max[h] - m_new) : 0.0f;
-                        const float p_f = isfinite(logit) ? expf(logit - m_new) : 0.0f;
+                        const float scale_prev = (KQ_sum[h] > 0.0f) ? exp2f(KQ_max[h] - m_new) : 0.0f;
+                        const float p_f = isfinite(logit) ? exp2f(logit - m_new) : 0.0f;
                         KQ_max[h] = m_new;
                         KQ_sum[h] = KQ_sum[h] * scale_prev + p_f;
 
 #pragma unroll
                         for (int p = 0; p < E2; ++p) {
                             const float2 vf = __half22float2(vv_reg[p]);
-                            O_acc[h][2 * p + 0] = O_acc[h][2 * p + 0] * scale_prev + p_f * vf.x;
-                            O_acc[h][2 * p + 1] = O_acc[h][2 * p + 1] * scale_prev + p_f * vf.y;
+                            O_acc[h][2 * p + 0] = fmaf(p_f, vf.x, O_acc[h][2 * p + 0] * scale_prev);
+                            O_acc[h][2 * p + 1] = fmaf(p_f, vf.y, O_acc[h][2 * p + 1] * scale_prev);
                         }
                     }
                 }
@@ -1009,11 +1015,11 @@ static __global__ void flash_attn_qsa_hip_decode(
         for (int h = 0; h < HPW; ++h) {
             const int c = warp * HPW + h;
             if (sinks_ptr && blockIdx.y == 0) {
-                const float sink = reinterpret_cast<const float *>(sinks_ptr)[head0 + c];
+                const float sink = reinterpret_cast<const float *>(sinks_ptr)[head0 + c] * QSA_LOG2E;
                 const float m_new = fmaxf(KQ_max[h], sink);
-                const float prev_scale = (KQ_sum[h] > 0.0f) ? expf(KQ_max[h] - m_new) : 0.0f;
+                const float prev_scale = (KQ_sum[h] > 0.0f) ? exp2f(KQ_max[h] - m_new) : 0.0f;
                 KQ_max[h] = m_new;
-                KQ_sum[h] = KQ_sum[h] * prev_scale + (isfinite(sink) ? expf(sink - m_new) : 0.0f);
+                KQ_sum[h] = KQ_sum[h] * prev_scale + (isfinite(sink) ? exp2f(sink - m_new) : 0.0f);
 #pragma unroll
                 for (int e = 0; e < E; ++e) {
                     O_acc[h][e] *= prev_scale;
@@ -1039,7 +1045,7 @@ static __global__ void flash_attn_qsa_hip_decode(
                 ggml_cuda_memcpy_1<16>(out_row, &o0);
             }
             if (emit_meta && lane == 0) {
-                dst_meta_ptr[j_dst_unrolled] = make_float2(KQ_max[h], KQ_sum[h]);
+                dst_meta_ptr[j_dst_unrolled] = make_float2(KQ_max[h] * QSA_LN2, KQ_sum[h]);
             }
         }
     } else {
@@ -1053,15 +1059,15 @@ static __global__ void flash_attn_qsa_hip_decode(
                 float4 a, b;
                 ggml_cuda_memcpy_1<16>(&a, q_row + lane * 8 + 0);
                 ggml_cuda_memcpy_1<16>(&b, q_row + lane * 8 + 4);
-                q_h2[c][0] = __float22half2_rn(make_float2(a.x * scale, a.y * scale));
-                q_h2[c][1] = __float22half2_rn(make_float2(a.z * scale, a.w * scale));
-                q_h2[c][2] = __float22half2_rn(make_float2(b.x * scale, b.y * scale));
-                q_h2[c][3] = __float22half2_rn(make_float2(b.z * scale, b.w * scale));
+                q_h2[c][0] = __float22half2_rn(make_float2(a.x * scale_log2, a.y * scale_log2));
+                q_h2[c][1] = __float22half2_rn(make_float2(a.z * scale_log2, a.w * scale_log2));
+                q_h2[c][2] = __float22half2_rn(make_float2(b.x * scale_log2, b.y * scale_log2));
+                q_h2[c][3] = __float22half2_rn(make_float2(b.z * scale_log2, b.w * scale_log2));
             } else {
                 float4 a;
                 ggml_cuda_memcpy_1<16>(&a, q_row + lane * 4);
-                q_h2[c][0] = __float22half2_rn(make_float2(a.x * scale, a.y * scale));
-                q_h2[c][1] = __float22half2_rn(make_float2(a.z * scale, a.w * scale));
+                q_h2[c][0] = __float22half2_rn(make_float2(a.x * scale_log2, a.y * scale_log2));
+                q_h2[c][1] = __float22half2_rn(make_float2(a.z * scale_log2, a.w * scale_log2));
             }
         }
 
@@ -1107,8 +1113,8 @@ static __global__ void flash_attn_qsa_hip_decode(
 
                     const float logit = qsa_eval_mask_logit(dot, row, col_Q, mask_b, nb31, visibility);
                     const float m_new = fmaxf(KQ_max[c], logit);
-                    const float scale_prev = (KQ_sum[c] > 0.0f) ? expf(KQ_max[c] - m_new) : 0.0f;
-                    const float p_f = isfinite(logit) ? expf(logit - m_new) : 0.0f;
+                    const float scale_prev = (KQ_sum[c] > 0.0f) ? exp2f(KQ_max[c] - m_new) : 0.0f;
+                    const float p_f = isfinite(logit) ? exp2f(logit - m_new) : 0.0f;
                     KQ_max[c] = m_new;
                     KQ_sum[c] = KQ_sum[c] * scale_prev + p_f;
 
@@ -1146,7 +1152,7 @@ static __global__ void flash_attn_qsa_hip_decode(
                     m_all = fmaxf(m_all, warp_meta[w][c].x);
                 }
                 if (sinks_ptr && blockIdx.y == 0) {
-                    m_all = fmaxf(m_all, reinterpret_cast<const float *>(sinks_ptr)[head0 + c]);
+                    m_all = fmaxf(m_all, reinterpret_cast<const float *>(sinks_ptr)[head0 + c] * QSA_LOG2E);
                 }
 
                 float sum_all = 0.0f;
@@ -1154,13 +1160,13 @@ static __global__ void flash_attn_qsa_hip_decode(
 #pragma unroll
                 for (int w = 0; w < NW; ++w) {
                     const float2 wm = warp_meta[w][c];
-                    const float sc = (wm.y > 0.0f) ? expf(wm.x - m_all) : 0.0f;
+                    const float sc = (wm.y > 0.0f) ? exp2f(wm.x - m_all) : 0.0f;
                     w_scales[w] = sc;
                     sum_all += wm.y * sc;
                 }
                 if (sinks_ptr && blockIdx.y == 0) {
-                    const float sink = reinterpret_cast<const float *>(sinks_ptr)[head0 + c];
-                    sum_all += isfinite(sink) ? expf(sink - m_all) : 0.0f;
+                    const float sink = reinterpret_cast<const float *>(sinks_ptr)[head0 + c] * QSA_LOG2E;
+                    sum_all += isfinite(sink) ? exp2f(sink - m_all) : 0.0f;
                 }
 
                 const int j_dst_unrolled = ((sequence * int(ne01.z) + col_Q) * ne02 + head0 + c) * gridDim.y + blockIdx.y;
@@ -1189,7 +1195,7 @@ static __global__ void flash_attn_qsa_hip_decode(
                     ggml_cuda_memcpy_1<16>(out_row, &o0);
                 }
                 if (emit_meta && lane == 0) {
-                    dst_meta_ptr[j_dst_unrolled] = make_float2(m_all, sum_all);
+                    dst_meta_ptr[j_dst_unrolled] = make_float2(m_all * QSA_LN2, sum_all);
                 }
             }
         }
