@@ -1005,6 +1005,14 @@ void ggml_backend_cuda_context::evict_cuda_graphs(int64_t time_now, const void *
 
     // Sweep every 5s during active use, evicting graphs unused for at least 10s.
     if (time_now >= next_graph_eviction_time) {
+        // Never synchronize or destroy graphs while the stream is capturing.
+        if (streams[device][0]) {
+            cudaStreamCaptureStatus capture_status = cudaStreamCaptureStatusNone;
+            if (cudaStreamIsCapturing(streams[device][0], &capture_status) == cudaSuccess &&
+                    capture_status != cudaStreamCaptureStatusNone) {
+                return;
+            }
+        }
         next_graph_eviction_time = time_now + 5'000'000;
         bool synchronized = false;
 
