@@ -443,9 +443,13 @@ bool ggml_fusion_build(const ggml_cgraph * graph, int start, ggml_fusion_region 
         const int sources = fusion_sources(node);
         if (node->op == GGML_OP_RESHAPE) {
             if (count == 0 || !fusion_reshape(node) || !(node->flags & GGML_TENSOR_FLAG_COMPUTE) ||
+                fusion_member(graph, start, count, node->src[0]) < 0 ||
                 ggml_nelements(node) != ggml_nelements(shape) ||
                 (n_reductions > 0 && node->ne[0] != shape->ne[0])) {
                 break;
+            }
+            if (n_reductions == 0) {
+                row_shape = node;
             }
             shape = node;
             ops[count++] = node->op;
@@ -810,7 +814,8 @@ bool ggml_fusion_build(const ggml_cgraph * graph, int start, ggml_fusion_region 
                         const auto & acc = program.accesses[k];
                         const bool flat = !acc.repeat && acc.ne[0] == domain_shape->ne[0] &&
                                           ggml_is_contiguous(region.inputs[k]);
-                        const bool col_only = acc.ne[1] == 1 && acc.ne[2] == 1 && acc.ne[3] == 1;
+                        const bool col_only = (acc.ne[0] == 1 || acc.ne[0] == domain_shape->ne[0]) &&
+                                              acc.ne[1] == 1 && acc.ne[2] == 1 && acc.ne[3] == 1;
                         if (!flat && !col_only) {
                             valid = false;
                             break;

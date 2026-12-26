@@ -640,7 +640,7 @@ static void dsv4_hc_pre_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
     const bool  gated = ggml_get_op_params_i32(dst, 1) != 0;
 
     if constexpr (std::is_same_v<T, float>) {
-        if (hc == DSV4_HC) {
+        if (hc == DSV4_HC && !affine) {
             const int64_t sx0 = nbx0 / sizeof(float);
             const int64_t sx1 = nbx1 / sizeof(float);
             const int64_t sx2 = nbx2 / sizeof(float);
