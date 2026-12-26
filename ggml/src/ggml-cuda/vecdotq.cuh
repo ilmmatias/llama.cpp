@@ -1588,7 +1588,7 @@ template <int bits, int vdr, int group = 16, int selector_bits = group == 4 ? 3 
 static __device__ __forceinline__ float vec_dot_znq_q8_1_lds(
         const void * __restrict__ vx, const block_q8_1 * __restrict__ y, const int & kbx, const int & iqs,
         const int8_t * table_lds) {
-    const uint8_t * block = (const uint8_t *) vx + kbx*(znq_header_cuda<bits, group, selector_bits>() + 4*bits);
+    const uint8_t * block = (const uint8_t *) vx + int64_t(kbx)*(znq_header_cuda<bits, group, selector_bits>() + 4*bits);
     int sum0 = 0;
     int sum1 = 0;
     if constexpr (bits == 6 && (vdr == 4 || vdr == 8)) {
@@ -1631,7 +1631,7 @@ static __device__ __forceinline__ void vec_dot_znq_q8_1_multi(
     constexpr int group = znq_group_cuda(type);
     constexpr int selector_bits = znq_selector_bits_cuda(type);
     static_assert(bits != 0, "ZNQ decoder requires a ZNQ type");
-    const uint8_t * block = (const uint8_t *) vx + kbx*(znq_header_cuda<bits, group, selector_bits>() + 4*bits);
+    const uint8_t * block = (const uint8_t *) vx + int64_t(kbx)*(znq_header_cuda<bits, group, selector_bits>() + 4*bits);
     // Wide output tiles need the registers for activations and accumulators.
     constexpr int book_bytes_per_quad = (1 << bits)*4/group;
     constexpr bool reuse_book = vdr > 1 && !(ncols >= 8 && book_bytes_per_quad >= 16);

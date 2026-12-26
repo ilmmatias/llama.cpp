@@ -591,7 +591,7 @@ template <ggml_type type, int J, bool fallback, int bits, bool has_fusion = fals
 
     constexpr int group = znq_group_cuda(type);
     constexpr int selector_bits = znq_selector_bits_cuda(type);
-    constexpr int block_size = znq_header_cuda<bits, group, selector_bits>() + 4 * bits;
+    constexpr int64_t block_size = znq_header_cuda<bits, group, selector_bits>() + 4 * bits;
     constexpr int warp_size   = ggml_cuda_get_physical_warp_size();
     constexpr int nwarps      = ggml_cuda_mmq_get_nthreads(type, J, fallback, GGML_PREC_Q8) / warp_size;
     constexpr int I           = ggml_cuda_mmq_get_I(type, J, fallback, GGML_PREC_Q8);
@@ -636,9 +636,9 @@ template <ggml_type type, int J, bool fallback, int bits, bool has_fusion = fals
             constexpr int R = GGML_CUDA_MMQ_FUSION_ROWS;
             const char * x_src = (i / R) % 2 == 0 ? x : x_gate;
             const int src_row  = (i / (2 * R)) * R + (i % R);
-            bxi = (const uint8_t *) x_src + (kbx0 + src_row*stride + kbx) * block_size;
+            bxi = (const uint8_t *) x_src + (int64_t(kbx0) + int64_t(src_row)*stride + kbx) * block_size;
         } else {
-            bxi = (const uint8_t *) x + (kbx0 + i*stride + kbx) * block_size;
+            bxi = (const uint8_t *) x + (int64_t(kbx0) + int64_t(i)*stride + kbx) * block_size;
         }
 
 #if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
@@ -689,9 +689,9 @@ template <ggml_type type, int J, bool fallback, int bits, bool has_fusion = fals
                 constexpr int R = GGML_CUDA_MMQ_FUSION_ROWS;
                 const char * x_src = (i / R) % 2 == 0 ? x : x_gate;
                 const int src_row  = (i / (2 * R)) * R + (i % R);
-                bxi = (const uint8_t *) x_src + (kbx0 + src_row*stride + kbxd) * block_size;
+                bxi = (const uint8_t *) x_src + (int64_t(kbx0) + int64_t(src_row)*stride + kbxd) * block_size;
             } else {
-                bxi = (const uint8_t *) x + (kbx0 + i*stride + kbxd) * block_size;
+                bxi = (const uint8_t *) x + (int64_t(kbx0) + int64_t(i)*stride + kbxd) * block_size;
             }
 
 #if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
