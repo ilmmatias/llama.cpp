@@ -57,6 +57,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <cstdio>
 #include <cstdlib>
 #include <vector>
@@ -499,24 +500,30 @@ __global__ void k_imatrix_pack_W_moe_fold(
 
 // Parallel round-robin Jacobi eigendecomp of G [n2 x n2] -> writes shrunk projection C [r x n2] (row-major).
 // Only 33 KB LDS -> high occupancy, 6 sweeps w/ 1e-4f tol -> converges in ~3-4 sweeps (~0.15ms for 512 experts!).
+// Templated Jacobi eigensolver for symmetric n2 x n2 Gram matrices (n2 = 2*r <= 64).
+// mode 0 (FD_C):    C_out [r, n2]  (col-major [n2, r]):  sqrt(max(lam - delta, 0) / lam) * V[a][eig]
+// mode 1 (ORTHO_T): T_out [n2, n2] (col-major [n2, n2]): rsqrt(lam) * V[a][eig]  (orthonormalizes Y -> Y*T)
+// mode 2 (RR_C):    C_out [r, n2]  (col-major [n2, r]):  sqrt(max(lam - delta, 0)) * V[a][eig]
+template <int N2_FIXED>
 __global__ __launch_bounds__(FD_THREADS, 2)
-void k_imatrix_jacobi_c(
+void k_imatrix_jacobi_c_tpl(
         const float * __restrict__ G_all,
         const int32_t * __restrict__ active_rows,
         const int32_t * __restrict__ active_ids,
         float * __restrict__ C_all,
         uint8_t * __restrict__ cov_orth_all,
-        int32_t r, int64_t n_batch) {
+        int32_t r, int64_t n_batch, int32_t mode) {
     const int64_t ex = blockIdx.x;
     if (ex >= n_batch) { return; }
     const int64_t real_ex = active_ids ? (int64_t) active_ids[ex] : ex;
 
-    const int n2 = 2 * r;
+    const int n2  = (N2_FIXED > 0) ? N2_FIXED : (2 * r);
     const int tid = threadIdx.x;
-    float * C_out = C_all + (size_t) ex * (size_t) r * (size_t) n2;
+    const int out_cols = (mode == 1) ? n2 : r;
+    float * C_out = C_all + (size_t) ex * (size_t) out_cols * (size_t) n2;
 
-    // Fast path: no incoming rows in this round -> C = [I_r, 0] preserves B untouched!
-    if (active_rows[ex] <= 0) {
+    // Fast path for mode 0: no incoming rows in this round -> C = [I_r, 0] preserves B untouched!
+    if (mode == 0 && active_rows && active_rows[ex] <= 0) {
         for (int idx = tid; idx < r * n2; idx += FD_THREADS) {
             const int k = idx / n2;
             const int a = idx - k * n2;
@@ -546,7 +553,7 @@ void k_imatrix_jacobi_c(
     }
     __syncthreads();
 
-    const int n_pairs = n2 >> 1; // n2 = 2*r is always even
+    const int n_pairs = n2 >> 1; // n2 = 2*r is always even (<= 32 -> fits in 1 warp!)
     float diag_scale = 0.0f;
     if (tid == 0) {
         for (int i = 0; i < n2; ++i) {
@@ -559,16 +566,16 @@ void k_imatrix_jacobi_c(
 
     // If zero matrix, write C = 0
     if (diag_scale <= 1e-24f) {
-        for (int idx = tid; idx < r * n2; idx += FD_THREADS) { C_out[idx] = 0.0f; }
+        for (int idx = tid; idx < out_cols * n2; idx += FD_THREADS) { C_out[idx] = 0.0f; }
         if (tid == 0 && cov_orth_all) { cov_orth_all[real_ex] = 1; }
         return;
     }
 
-    // Quadratic convergence: 1e-4f off-diagonal tol gives ~1e-8 eigenvalue precision in 3-4 sweeps
-    const float eps_tol = 1e-4f * diag_scale;
+    // Quadratic convergence: 3e-4f off-diagonal tol gives ~1e-7 eigenvalue precision in 3-4 sweeps
+    const float eps_tol = 3e-4f * diag_scale;
     const int   ring    = n2 - 1;
 
-    for (int sweep = 0; sweep < 6; ++sweep) {
+    for (int sweep = 0; sweep < 5; ++sweep) {
         if (tid == 0) { s_converged = 1; }
         __syncthreads();
 
@@ -668,17 +675,85 @@ void k_imatrix_jacobi_c(
     const float max_eval = (s_evals[s_order[0]] > 0.0f) ? s_evals[s_order[0]] : 0.0f;
     const float delta    = (s_evals[s_order[r]] > 0.0f) ? s_evals[s_order[r]] : 0.0f;
 
-    // Write C_out [r, n2] in parallel across all 256 threads
-    for (int idx = tid; idx < r * n2; idx += FD_THREADS) {
-        const int k   = idx / n2;
-        const int a   = idx - k * n2;
-        const int eig = s_order[k];
-        const float lam        = s_evals[eig];
-        const float lam_shrunk = lam - delta;
-        if (lam > 1e-24f && lam_shrunk > 1e-12f * max_eval) {
-            C_out[idx] = sqrtf(lam_shrunk / lam) * s_V[a][eig];
+    if (mode == 1) {
+        // ORTHO_T: T_out [n2, n2] = V * diag(rsqrt(lam))
+        for (int idx = tid; idx < n2 * n2; idx += FD_THREADS) {
+            const int k   = idx / n2;
+            const int a   = idx - k * n2;
+            const int eig = s_order[k];
+            const float lam = s_evals[eig];
+            if (lam > 1e-12f * max_eval && lam > 1e-24f) {
+                C_out[idx] = rsqrtf(lam) * s_V[a][eig];
+            } else {
+                C_out[idx] = 0.0f;
+            }
+        }
+    } else if (mode == 2) {
+        // RR_C: C_out [r, n2] = V[:, 0..r-1] * diag(sqrt(max(lam - delta, 0)))
+        for (int idx = tid; idx < r * n2; idx += FD_THREADS) {
+            const int k   = idx / n2;
+            const int a   = idx - k * n2;
+            const int eig = s_order[k];
+            const float lam_shrunk = s_evals[eig] - delta;
+            if (lam_shrunk > 1e-12f * max_eval && lam_shrunk > 1e-24f) {
+                C_out[idx] = sqrtf(lam_shrunk) * s_V[a][eig];
+            } else {
+                C_out[idx] = 0.0f;
+            }
+        }
+    } else {
+        // FD_C: C_out [r, n2] = V[:, 0..r-1] * diag(sqrt(max(lam - delta, 0) / lam))
+        for (int idx = tid; idx < r * n2; idx += FD_THREADS) {
+            const int k   = idx / n2;
+            const int a   = idx - k * n2;
+            const int eig = s_order[k];
+            const float lam        = s_evals[eig];
+            const float lam_shrunk = lam - delta;
+            if (lam > 1e-24f && lam_shrunk > 1e-12f * max_eval) {
+                C_out[idx] = sqrtf(lam_shrunk / lam) * s_V[a][eig];
+            } else {
+                C_out[idx] = 0.0f;
+            }
+        }
+    }
+}
+
+static inline void launch_jacobi_c(
+        hipStream_t stream,
+        const float * G_all, const int32_t * active_rows, const int32_t * active_ids,
+        float * C_all, uint8_t * cov_orth_all,
+        int32_t r, int64_t n_batch, int32_t mode = 0) {
+    const dim3 grid((unsigned) n_batch, 1, 1);
+    const dim3 block(FD_THREADS, 1, 1);
+    hipLaunchKernelGGL(k_imatrix_jacobi_c_tpl<0>, grid, block, 0, stream,
+            G_all, active_rows, active_ids, C_all, cov_orth_all, r, n_batch, mode);
+}
+
+// Initialize subspace basis Q_cm [n_mat, k, d] (k = 2*r):
+// cols 0..r-1 warm-started from B_cm [n_mat, r, d] (or deterministic Rademacher if zero),
+// cols r..k-1 filled with deterministic Rademacher ±1/sqrt(d).
+__global__ void k_imatrix_init_Q(
+        const float * __restrict__ B_all,
+        float * __restrict__ Q_all,
+        int32_t r, int64_t ne0, int64_t n_mat) {
+    const int64_t j = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t b = blockIdx.y;
+    if (b >= n_mat || j >= ne0) { return; }
+
+    const int32_t k = 2 * r;
+    const float inv_sqrt_d = rsqrtf((float) ne0);
+    const float * B = B_all + (size_t) b * (size_t) r * (size_t) ne0;
+    float * Q       = Q_all + (size_t) b * (size_t) k * (size_t) ne0;
+
+    for (int32_t c = 0; c < k; ++c) {
+        uint32_t h = (uint32_t) (b * 2654435761u ^ (uint32_t) c * 2246822519u ^ (uint32_t) j * 3266489917u + 0x9e3779b9u);
+        h ^= h >> 16; h *= 0x85ebca6bu; h ^= h >> 13; h *= 0xc2b2ae35u; h ^= h >> 16;
+        const float rad = (h & 1u) ? inv_sqrt_d : -inv_sqrt_d;
+        if (c < r) {
+            const float bv = B[(size_t) c * (size_t) ne0 + (size_t) j];
+            Q[(size_t) c * (size_t) ne0 + (size_t) j] = (bv != 0.0f) ? bv : rad;
         } else {
-            C_out[idx] = 0.0f;
+            Q[(size_t) c * (size_t) ne0 + (size_t) j] = rad;
         }
     }
 }
@@ -694,26 +769,47 @@ struct PinnedBuf {
 
     bool reserve(size_t n) {
         if (n <= cap) { return true; }
-        free_buf();
-        const size_t new_cap = std::max(n, cap * 2);
+        T *    old_ptr    = ptr;
+        size_t old_len    = len;
+        bool   old_pinned = pinned;
+        const size_t new_cap = std::max(n, std::max<size_t>(cap * 2, 4096));
         const size_t bytes   = new_cap * sizeof(T);
+        T *    new_ptr    = nullptr;
+        bool   new_pinned = false;
 #ifdef IMATRIX_USE_CUDA
-        if (cudaMallocHost((void **) &ptr, bytes) == cudaSuccess) {
-            pinned = true;
+        if (cudaMallocHost((void **) &new_ptr, bytes) == cudaSuccess) {
+            new_pinned = true;
         } else {
-            ptr    = (T *) std::malloc(bytes);
-            pinned = false;
+            new_ptr    = (T *) std::malloc(bytes);
+            new_pinned = false;
         }
 #else
-        if (hipHostMalloc((void **) &ptr, bytes, hipHostMallocDefault) == hipSuccess) {
-            pinned = true;
+        if (hipHostMalloc((void **) &new_ptr, bytes, hipHostMallocDefault) == hipSuccess) {
+            new_pinned = true;
         } else {
-            ptr    = (T *) std::malloc(bytes);
-            pinned = false;
+            new_ptr    = (T *) std::malloc(bytes);
+            new_pinned = false;
         }
 #endif
-        if (!ptr) { cap = 0; len = 0; return false; }
-        cap = new_cap;
+        if (!new_ptr) { return false; }
+        if (old_ptr) {
+            if (old_len > 0) {
+                std::memcpy(new_ptr, old_ptr, old_len * sizeof(T));
+            }
+            if (old_pinned) {
+#ifdef IMATRIX_USE_CUDA
+                (void) cudaFreeHost(old_ptr);
+#else
+                (void) hipHostFree(old_ptr);
+#endif
+            } else {
+                std::free(old_ptr);
+            }
+        }
+        ptr    = new_ptr;
+        cap    = new_cap;
+        len    = old_len;
+        pinned = new_pinned;
         return true;
     }
 
@@ -827,6 +923,10 @@ struct IMatrixGpuDev {
             destroy();
             return false;
         }
+#ifdef IMATRIX_USE_CUDA
+        // TF32 Tensor Cores accelerate large dense subspace GEMMs on Blackwell/Ampere+
+        (void) cublasSetMathMode(blas, CUBLAS_TF32_TENSOR_OP_MATH);
+#endif
         initialized = true;
         return true;
     }
@@ -903,7 +1003,7 @@ struct IMatrixGpuDev {
         const int64_t n2 = 2 * r;
         const size_t need_W = (size_t) n_batch * (size_t) n2 * (size_t) ne0;
         const size_t need_G = (size_t) n_batch * (size_t) n2 * (size_t) n2;
-        const size_t need_C = (size_t) n_batch * (size_t) r  * (size_t) n2;
+        const size_t need_C = (size_t) n_batch * (size_t) n2 * (size_t) n2;
         const size_t need_A = (size_t) n_batch;
 
         const bool need_sync =
@@ -997,9 +1097,7 @@ struct IMatrixGpuDev {
             return false;
         }
 
-        hipLaunchKernelGGL(
-                k_imatrix_jacobi_c, dim3((unsigned) n_batch, 1, 1), dim3(FD_THREADS, 1, 1), 0, stream,
-                d_G_scratch, d_active_rows, active_ids, d_C_scratch, orth_all, r, n_batch);
+        launch_jacobi_c(stream, d_G_scratch, d_active_rows, active_ids, d_C_scratch, orth_all, r, n_batch, 0);
 
         if (!blas_ok(rocblas_sgemm_strided_batched(
                 blas,
@@ -1011,6 +1109,138 @@ struct IMatrixGpuDev {
                 &beta,
                 B_out,       (rocblas_int) ne0, (rocblas_stride) r  * (rocblas_stride) ne0,
                 (rocblas_int) n_batch), "Project sgemm")) {
+            return false;
+        }
+        return true;
+    }
+
+    // 1-step Batched Subspace-Iteration FD for dense tensors (handles both n_mat==1 and n_mat>1 like MLA wk_b/wv_b!).
+    // Computes top-r FD sketch of S_b = B_b^T B_b + X_b^T X_b in 2 power iterations + 1 Rayleigh-Ritz (3 tiny Jacobi calls total).
+    bool run_dense_subspace_fd(
+            const float * X_cm, int64_t m, int64_t ldx, int64_t stride_X,
+            float * B_cm, uint8_t * orth_all,
+            int32_t r, int64_t d, int64_t n_mat) {
+        const int32_t k = 2 * r;
+        const size_t q_floats  = (size_t) n_mat * (size_t) k * (size_t) d;
+        const size_t z_floats  = (size_t) n_mat * (size_t) m * (size_t) k;
+        const size_t zb_floats = (size_t) n_mat * (size_t) r * (size_t) k;
+
+        if (!ensure_fd_scratch(n_mat, r, d) ||
+            !ensure_tree_scratch(q_floats, z_floats + zb_floats)) {
+            return false;
+        }
+
+        float * Q_cm  = d_W_scratch;               // [n_mat, d, k] col-major
+        float * Y_cm  = d_tree_B1;                 // [n_mat, d, k] col-major
+        float * Z_cm  = d_tree_B2;                 // [n_mat, m, k] col-major
+        float * Zb_cm = d_tree_B2 + z_floats;      // [n_mat, r, k] col-major
+
+        const float one  = 1.0f;
+        const float zero = 0.0f;
+        const rocblas_stride sB  = (rocblas_stride) r * (rocblas_stride) d;
+        const rocblas_stride sQ  = (rocblas_stride) k * (rocblas_stride) d;
+        const rocblas_stride sZ  = (rocblas_stride) m * (rocblas_stride) k;
+        const rocblas_stride sZb = (rocblas_stride) r * (rocblas_stride) k;
+        const rocblas_stride sG  = (rocblas_stride) k * (rocblas_stride) k;
+
+        hipLaunchKernelGGL(
+                k_imatrix_init_Q,
+                dim3((unsigned) ((d + 255) / 256), (unsigned) n_mat, 1), dim3(256, 1, 1), 0, stream,
+                B_cm, Q_cm, r, d, n_mat);
+
+        // 2 power iterations: Y = (X^T X + B^T B) Q, then orthonormalize Y -> Q
+        for (int iter = 0; iter < 2; ++iter) {
+            if (!blas_ok(rocblas_sgemm_strided_batched(
+                    blas, rocblas_operation_transpose, rocblas_operation_none,
+                    (rocblas_int) m, k, (rocblas_int) d,
+                    &one,  X_cm, (rocblas_int) ldx, (rocblas_stride) stride_X,
+                           Q_cm, (rocblas_int) d,   sQ,
+                    &zero, Z_cm, (rocblas_int) m,   sZ, (rocblas_int) n_mat), "subspace X^T Q")) {
+                return false;
+            }
+            if (!blas_ok(rocblas_sgemm_strided_batched(
+                    blas, rocblas_operation_transpose, rocblas_operation_none,
+                    r, k, (rocblas_int) d,
+                    &one,  B_cm,  (rocblas_int) d, sB,
+                           Q_cm,  (rocblas_int) d, sQ,
+                    &zero, Zb_cm, r,               sZb, (rocblas_int) n_mat), "subspace B^T Q")) {
+                return false;
+            }
+            if (!blas_ok(rocblas_sgemm_strided_batched(
+                    blas, rocblas_operation_none, rocblas_operation_none,
+                    (rocblas_int) d, k, (rocblas_int) m,
+                    &one,  X_cm, (rocblas_int) ldx, (rocblas_stride) stride_X,
+                           Z_cm, (rocblas_int) m,   sZ,
+                    &zero, Y_cm, (rocblas_int) d,   sQ, (rocblas_int) n_mat), "subspace X Z")) {
+                return false;
+            }
+            if (!blas_ok(rocblas_sgemm_strided_batched(
+                    blas, rocblas_operation_none, rocblas_operation_none,
+                    (rocblas_int) d, k, r,
+                    &one, B_cm,  (rocblas_int) d, sB,
+                          Zb_cm, r,               sZb,
+                    &one, Y_cm,  (rocblas_int) d, sQ, (rocblas_int) n_mat), "subspace B Zb")) {
+                return false;
+            }
+            if (!blas_ok(rocblas_sgemm_strided_batched(
+                    blas, rocblas_operation_transpose, rocblas_operation_none,
+                    k, k, (rocblas_int) d,
+                    &one,  Y_cm,        (rocblas_int) d, sQ,
+                           Y_cm,        (rocblas_int) d, sQ,
+                    &zero, d_G_scratch, k,               sG, (rocblas_int) n_mat), "subspace Y^T Y")) {
+                return false;
+            }
+            launch_jacobi_c(stream, d_G_scratch, nullptr, nullptr, d_C_scratch, nullptr, r, n_mat, /*mode=ORTHO_T*/ 1);
+            if (!blas_ok(rocblas_sgemm_strided_batched(
+                    blas, rocblas_operation_none, rocblas_operation_none,
+                    (rocblas_int) d, k, k,
+                    &one,  Y_cm,        (rocblas_int) d, sQ,
+                           d_C_scratch, k,               sG,
+                    &zero, Q_cm,        (rocblas_int) d, sQ, (rocblas_int) n_mat), "subspace Y T")) {
+                return false;
+            }
+        }
+
+        // Final Rayleigh-Ritz: H = Q^T (X^T X + B^T B) Q = Z^T Z + Zb^T Zb
+        if (!blas_ok(rocblas_sgemm_strided_batched(
+                blas, rocblas_operation_transpose, rocblas_operation_none,
+                (rocblas_int) m, k, (rocblas_int) d,
+                &one,  X_cm, (rocblas_int) ldx, (rocblas_stride) stride_X,
+                       Q_cm, (rocblas_int) d,   sQ,
+                &zero, Z_cm, (rocblas_int) m,   sZ, (rocblas_int) n_mat), "RR X^T Q")) {
+            return false;
+        }
+        if (!blas_ok(rocblas_sgemm_strided_batched(
+                blas, rocblas_operation_transpose, rocblas_operation_none,
+                r, k, (rocblas_int) d,
+                &one,  B_cm,  (rocblas_int) d, sB,
+                       Q_cm,  (rocblas_int) d, sQ,
+                &zero, Zb_cm, r,               sZb, (rocblas_int) n_mat), "RR B^T Q")) {
+            return false;
+        }
+        if (!blas_ok(rocblas_sgemm_strided_batched(
+                blas, rocblas_operation_transpose, rocblas_operation_none,
+                k, k, (rocblas_int) m,
+                &one,  Z_cm,        (rocblas_int) m, sZ,
+                       Z_cm,        (rocblas_int) m, sZ,
+                &zero, d_G_scratch, k,               sG, (rocblas_int) n_mat), "RR Z^T Z")) {
+            return false;
+        }
+        if (!blas_ok(rocblas_sgemm_strided_batched(
+                blas, rocblas_operation_transpose, rocblas_operation_none,
+                k, k, r,
+                &one, Zb_cm,       r, sZb,
+                      Zb_cm,       r, sZb,
+                &one, d_G_scratch, k, sG, (rocblas_int) n_mat), "RR Zb^T Zb")) {
+            return false;
+        }
+        launch_jacobi_c(stream, d_G_scratch, nullptr, nullptr, d_C_scratch, orth_all, r, n_mat, /*mode=RR_C*/ 2);
+        if (!blas_ok(rocblas_sgemm_strided_batched(
+                blas, rocblas_operation_none, rocblas_operation_none,
+                (rocblas_int) d, r, k,
+                &one,  Q_cm,        (rocblas_int) d, sQ,
+                       d_C_scratch, k,               (rocblas_stride) r * (rocblas_stride) k,
+                &zero, B_cm,        (rocblas_int) d, sB, (rocblas_int) n_mat), "RR Q C")) {
             return false;
         }
         return true;
@@ -1059,9 +1289,7 @@ struct IMatrixGpuDev {
         }
 
         // 3. Batched LDS Jacobi eigendecomp -> C [n_batch, r, n2] (row-major)
-        hipLaunchKernelGGL(
-                k_imatrix_jacobi_c, dim3((unsigned) n_batch, 1, 1), dim3(FD_THREADS, 1, 1), 0, stream,
-                d_G_scratch, d_active_rows, active_ids, d_C_scratch, orth_all, r, n_batch);
+        launch_jacobi_c(stream, d_G_scratch, d_active_rows, active_ids, d_C_scratch, orth_all, r, n_batch, 0);
 
         // 4. B_out [n_batch, r, ne0] = C [n_batch, r, n2] * W [n_batch, n2, ne0]
         // Row-major B = C * W  <=>  col-major B_c [ne0, r] = W_c [ne0, n2] * C_c [n2, r]
@@ -1254,8 +1482,22 @@ bool imatrix_hip_collect_dense(
         const int32_t r  = gt.cov_rank;
         const int32_t n2 = 2 * r;
         const int64_t m_total = ne[1] * ne[2] * ne[3];
+        const int64_t m_per_mat = m_total / n_mat;
 
-        if (n_mat == 1 && m_total > n2) {
+        // Fast path: 1-step Batched Subspace-Iteration FD for both n_mat==1 and n_mat>1 (e.g. MLA wk_b/wv_b).
+        const bool strided_ok = (src0_ne3 == 1 && ne[3] == 1 && ne[2] == src0_ne2 &&
+                                 (nb[1] % sizeof(float)) == 0 && (nb[2] % sizeof(float)) == 0 &&
+                                 gt.ne0 >= n2 && m_per_mat > n2);
+        if (strided_ok) {
+            const int64_t ldx = (int64_t) (nb[1] / sizeof(float));
+            const int64_t stride_X = (n_mat > 1) ? (int64_t) (nb[2] / sizeof(float)) : 0;
+            if (!dev->run_dense_subspace_fd(
+                    (const float *) d_src1, m_per_mat, ldx, stride_X,
+                    gt.d_cov, gt.d_cov_orth, r, gt.ne0, n_mat)) {
+                (void) hipStreamSynchronize(dev->stream);
+                return false;
+            }
+        } else if (n_mat == 1 && m_total > n2) {
             // Parallel FD reduction tree: each level compresses 2*r rows -> r rows in 1 batched GEMM + Jacobi!
             const int64_t p1 = (m_total + n2 - 1) / n2;
             const int64_t m1 = p1 * r;
@@ -1363,9 +1605,13 @@ bool imatrix_hip_collect_dense(
 
     // Only wait until d_src1 has been read; the entire FD Gram + Jacobi + Project + tree fold
     // continues asynchronously on dev->stream while ggml runs the next forward-pass ops!
+#ifdef IMATRIX_USE_CUDA
+    const bool ok = hip_ok(hipStreamSynchronize(dev->stream), "dense sync");
+#else
     const bool ok = st->profile
         ? hip_ok(hipStreamSynchronize(dev->stream), "dense sync")
         : hip_ok(hipEventSynchronize(dev->src_done_event), "dense src_done sync");
+#endif
     if (st->profile) {
         st->t_dense_fd_ms += IMatrixGpuState::now_ms() - t1;
         if ((++st->n_dense_calls % 50) == 0) {
@@ -1760,9 +2006,13 @@ bool imatrix_hip_collect_moe(
         }
     }
 
+#ifdef IMATRIX_USE_CUDA
+    const bool ok = hip_ok(hipStreamSynchronize(dev->stream), "moe sync");
+#else
     const bool ok = st->profile
         ? hip_ok(hipStreamSynchronize(dev->stream), "moe sync")
         : hip_ok(hipEventSynchronize(dev->src_done_event), "moe src_done sync");
+#endif
     if (st->profile) {
         st->t_moe_fd_ms += IMatrixGpuState::now_ms() - t1;
         if ((++st->n_moe_calls % 20) == 0) {
