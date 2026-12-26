@@ -1,0 +1,282 @@
+name: ZNQ Linux Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: 'Release tag name (leave blank for znq-<short-sha>)'
+        required: false
+        default: ''
+      prerelease:
+        description: 'Mark GitHub Release as pre-release'
+        required: false
+        type: boolean
+        default: false
+  push:
+    tags:
+      - 'znq-*'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: znq-release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CMAKE_COMMON_ARGS: >-
+    -GNinja
+    -DCMAKE_BUILD_TYPE=Release
+    -DCMAKE_INSTALL_RPATH=$ORIGIN
+    -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON
+    -DLLAMA_BUILD_EXAMPLES=OFF
+    -DLLAMA_BUILD_TESTS=OFF
+    -DLLAMA_BUILD_TOOLS=ON
+    -DLLAMA_BUILD_SERVER=ON
+    -DGGML_RPC=ON
+    -DGGML_BACKEND_DL=ON
+    -DGGML_NATIVE=OFF
+    -DGGML_CPU_ALL_VARIANTS=ON
+    -DGGML_CPU_FUSION_LLVM=ON
+    -DLLVM_DIR=/usr/lib/llvm-18/lib/cmake/llvm
+    -DGGML_CCACHE=ON
+  FA_QUANTS: "f16-f16;q8_0-q8_0;znq7_l-znq7_l"
+
+jobs:
+  ubuntu-cpu:
+    name: Linux x64 (CPU + ORC)
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build ccache \
+            libssl-dev liburing-dev llvm-18-dev
+
+      - name: Setup ccache
+        uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          key: znq-ubuntu-cpu-x64
+          max-size: 1G
+
+      - name: Configure & Build
+        run: |
+          cmake -B build ${{ env.CMAKE_COMMON_ARGS }}
+          cmake --build build --parallel "$(nproc)"
+
+      - name: Package
+        run: |
+          mkdir -p dist/llama-znq-linux-x64-cpu
+          cp -a build/bin/* dist/llama-znq-linux-x64-cpu/
+          # Bundle libLLVM-18 and liburing so the tarball runs across distros
+          for lib in /usr/lib/llvm-18/lib/libLLVM-18.so* /usr/lib/x86_64-linux-gnu/libLLVM-18.so* /usr/lib/x86_64-linux-gnu/liburing.so*; do
+            [ -e "$lib" ] && cp -a "$lib" dist/llama-znq-linux-x64-cpu/ || true
+          done
+          tar -C dist -czf llama-znq-linux-x64-cpu.tar.gz llama-znq-linux-x64-cpu
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: llama-znq-linux-x64-cpu
+          path: llama-znq-linux-x64-cpu.tar.gz
+
+  ubuntu-cuda:
+    name: Linux x64 (CUDA 12.8 + NVRTC + ORC)
+    runs-on: ubuntu-24.04
+    container: nvidia/cuda:12.8.2-devel-ubuntu24.04
+
+    steps:
+      - name: Free disk space & install git
+        shell: bash
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends git
+
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Mark workspace safe for git
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      - name: Install dependencies
+        shell: bash
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build ccache \
+            libssl-dev liburing-dev llvm-18-dev
+
+      - name: Setup ccache
+        uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          key: znq-ubuntu-cuda-12.8-x64
+          max-size: 2G
+
+      - name: Configure & Build
+        shell: bash
+        run: |
+          cmake -B build \
+            ${{ env.CMAKE_COMMON_ARGS }} \
+            -DGGML_CUDA=ON \
+            -DGGML_CUDA_RTC=ON \
+            -DGGML_CUDA_GRAPHS=ON \
+            -DGGML_CUDA_NCCL=OFF \
+            -DGGML_CUDA_FA_ALL_QUANTS=OFF \
+            -DGGML_CUDA_FA_QUANTS="${{ env.FA_QUANTS }}" \
+            -DCMAKE_CUDA_ARCHITECTURES="80;86;89;90;120"
+          cmake --build build --parallel "$(nproc)"
+
+      - name: Package
+        shell: bash
+        run: |
+          mkdir -p dist/llama-znq-linux-x64-cuda-12.8
+          cp -a build/bin/* dist/llama-znq-linux-x64-cuda-12.8/
+          for lib in /usr/lib/llvm-18/lib/libLLVM-18.so* /usr/lib/x86_64-linux-gnu/libLLVM-18.so* /usr/lib/x86_64-linux-gnu/liburing.so*; do
+            [ -e "$lib" ] && cp -a "$lib" dist/llama-znq-linux-x64-cuda-12.8/ || true
+          done
+          tar -C dist -czf llama-znq-linux-x64-cuda-12.8.tar.gz llama-znq-linux-x64-cuda-12.8
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: llama-znq-linux-x64-cuda-12.8
+          path: llama-znq-linux-x64-cuda-12.8.tar.gz
+
+  ubuntu-rocm:
+    name: Linux x64 (ROCm ${{ matrix.label }} + HIPRTC + ORC)
+    runs-on: ubuntu-24.04
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: 'rdna'
+            targets: 'gfx1030;gfx1031;gfx1032;gfx1100;gfx1101;gfx1102;gfx1151;gfx1200;gfx1201'
+          - label: 'cdna'
+            targets: 'gfx90a;gfx942;gfx950'
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Free up disk space
+        uses: ggml-org/free-disk-space@v1.3.1
+        with:
+          tool-cache: true
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build ccache \
+            libssl-dev liburing-dev llvm-18-dev python3-venv
+
+      - name: Setup ccache
+        uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          key: znq-ubuntu-rocm-${{ matrix.label }}-x64
+          max-size: 2G
+
+      - name: Tune ccache for ROCm toolchain
+        run: |
+          ccache --set-config=compiler_check=content
+          ccache --set-config=sloppiness=time_macros,include_file_mtime,include_file_ctime
+          ccache --set-config=depend_mode=true
+
+      - name: Setup ROCm SDK (TheRock wheels)
+        run: |
+          python3 -m venv .venv
+          source .venv/bin/activate
+          python -m pip install --upgrade pip
+          python -m pip install --index-url https://stable.repo.amd.com/rocm/whl-next/ "rocm[libraries,devel]==10.0.0"
+          ROCM_PATH=$(rocm-sdk path --root)
+          CMAKE_PATH=$(rocm-sdk path --cmake)
+          BIN_PATH=$(rocm-sdk path --bin)
+          echo "ROCM_PATH=$ROCM_PATH" >> "$GITHUB_ENV"
+          echo "HIP_PATH=$ROCM_PATH" >> "$GITHUB_ENV"
+          echo "CMAKE_PREFIX_PATH=$CMAKE_PATH" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=$ROCM_PATH/lib:${LD_LIBRARY_PATH:-}" >> "$GITHUB_ENV"
+          echo "$BIN_PATH" >> "$GITHUB_PATH"
+          echo "$(pwd)/.venv/bin" >> "$GITHUB_PATH"
+
+      - name: Configure & Build
+        run: |
+          cmake -B build \
+            ${{ env.CMAKE_COMMON_ARGS }} \
+            -DCMAKE_HIP_COMPILER="$(hipconfig -l)/clang" \
+            -DHIP_PLATFORM=amd \
+            -DGGML_HIP=ON \
+            -DGGML_HIP_RTC=ON \
+            -DGGML_HIP_GRAPHS=ON \
+            -DGGML_HIP_NO_VMM=ON \
+            -DGGML_HIP_RCCL=OFF \
+            -DGGML_CUDA_FA_ALL_QUANTS=OFF \
+            -DGGML_CUDA_FA_QUANTS="${{ env.FA_QUANTS }}" \
+            -DGPU_TARGETS="${{ matrix.targets }}"
+          cmake --build build --parallel "$(nproc)"
+
+      - name: Package
+        run: |
+          PKG="llama-znq-linux-x64-rocm-${{ matrix.label }}"
+          mkdir -p "dist/${PKG}"
+          cp -a build/bin/* "dist/${PKG}/"
+          for lib in /usr/lib/llvm-18/lib/libLLVM-18.so* /usr/lib/x86_64-linux-gnu/libLLVM-18.so* /usr/lib/x86_64-linux-gnu/liburing.so*; do
+            [ -e "$lib" ] && cp -a "$lib" "dist/${PKG}/" || true
+          done
+          tar -C dist -czf "${PKG}.tar.gz" "${PKG}"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: llama-znq-linux-x64-rocm-${{ matrix.label }}
+          path: llama-znq-linux-x64-rocm-${{ matrix.label }}.tar.gz
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [ubuntu-cpu, ubuntu-cuda, ubuntu-rocm]
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-files
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        working-directory: release-files
+        run: sha256sum *.tar.gz > SHA256SUMS.txt
+
+      - name: Determine release tag
+        id: tag
+        run: |
+          if [[ "${{ github.event_name }}" == "push" ]]; then
+            echo "name=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          elif [[ -n "${{ inputs.tag_name }}" ]]; then
+            echo "name=${{ inputs.tag_name }}" >> "$GITHUB_OUTPUT"
+          else
+            SHORT_SHA="${GITHUB_SHA::9}"
+            echo "name=znq-${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.tag.outputs.name }}
+          name: "llama.cpp ZNQ (${{ steps.tag.outputs.name }})"
+          prerelease: ${{ inputs.prerelease || false }}
+          generate_release_notes: true
+          files: |
+            release-files/*.tar.gz
+            release-files/SHA256SUMS.txt
