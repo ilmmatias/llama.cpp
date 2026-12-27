@@ -856,6 +856,36 @@ void k_znq_hessian_quantize(
         }
         if (!changed) { break; }
     }
+
+    // =========================================================================
+    // Stage 3b: Signal-preserving scale restoration for low-bit ZNQ (bits <= 2)
+    // =========================================================================
+    if (bits <= 2) {
+        for (int64_t ib = 0; ib < nb; ++ib) {
+            uint8_t * blk = y_row + (size_t) ib * (size_t) block_size;
+            uint8_t sc;
+            int     sel_j;
+            uint8_t code_j;
+            znq_unpack_block_32(lane, blk, group, bits, sbits, header, sc, sel_j, code_j);
+            if (sc == 0) { continue; }
+
+            const int64_t k  = ib * ZNQ_QK + lane;
+            const float   wj = h_diag[k];
+            const float   xj = x_row[k];
+            const float   qj = (float) s_values[sel_j * nlevels + code_j];
+            const float   ww = warp32_sum(wj * xj * xj);
+            const float   qq = warp32_sum(wj * qj * qj);
+            const float   wq = warp32_sum(wj * xj * qj);
+            if (lane == 0 && wq > 0.0f && qq > 0.0f && ww > 0.0f) {
+                const float   d_ls  = wq / qq;
+                const float   d_sp  = ww / wq;
+                const uint8_t sp_sc = znq_fp32_to_ufp8_dev(d_sp < 1.20f * d_ls ? d_sp : 1.20f * d_ls);
+                if (sp_sc > sc) {
+                    blk[0] = sp_sc;
+                }
+            }
+        }
+    }
 }
 
 static inline void launch_znq_hessian_quantize(

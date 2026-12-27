@@ -5569,6 +5569,25 @@ static void quantize_row_znq_ref_impl(const float * GGML_RESTRICT x, void * GGML
         uint8_t books;
         uint8_t codes[QK_ZNQ];
         znq_encode_block(xb, bits, scale, q, &books, codes, weight, bounds);
+        if (bits <= 2 && sc != 0) {
+            double ww = 0.0, qq = 0.0, wq = 0.0;
+            for (int j = 0; j < QK_ZNQ; ++j) {
+                const double wj = (double) weight[j];
+                const double xj = (double) xb[j];
+                const double qj = (double) q[j];
+                ww += wj * xj * xj;
+                qq += wj * qj * qj;
+                wq += wj * xj * qj;
+            }
+            if (wq > 0.0 && qq > 0.0 && ww > 0.0) {
+                const double d_ls = wq / qq;
+                const double d_sp = ww / wq;
+                const uint8_t sp_sc = znq_fp32_to_ufp8(d_sp < 1.20 * d_ls ? d_sp : 1.20 * d_ls);
+                if (sp_sc > sc) {
+                    sc = sp_sc;
+                }
+            }
+        }
         out[0] = sc;
         out[1] = books;
         znq_pack_codes(bits, codes, out + 2);
@@ -5911,7 +5930,27 @@ static void quantize_row_znq_local_impl(const float * x, void * vy, int64_t k, i
             }
         }
 
-        out[0] = sc;
+        uint8_t final_sc = sc;
+        if (bits <= 2 && final_sc != 0) {
+            double ww = 0.0, qq = 0.0, wq = 0.0;
+            for (int j = 0; j < QK_ZNQ; ++j) {
+                const double wj = (double) weight[j];
+                const double xj = (double) xb[j];
+                const double qj = (double) result->q[j];
+                ww += wj * xj * xj;
+                qq += wj * qj * qj;
+                wq += wj * xj * qj;
+            }
+            if (wq > 0.0 && qq > 0.0 && ww > 0.0) {
+                const double d_ls = wq / qq;
+                const double d_sp = ww / wq;
+                const uint8_t sp_sc = znq_fp32_to_ufp8(d_sp < 1.20 * d_ls ? d_sp : 1.20 * d_ls);
+                if (sp_sc > final_sc) {
+                    final_sc = sp_sc;
+                }
+            }
+        }
+        out[0] = final_sc;
         const uint8_t * selectors = result->selectors;
         uint8_t codes[QK_ZNQ];
         // Each book is strictly increasing, so the selected level identifies its original code.
@@ -6969,6 +7008,38 @@ static bool znq_hessian_quantize_impl(
             }
             if (!changed) {
                 break;
+            }
+        }
+
+        // Stage 3b: Signal-preserving scale restoration for low-bit ZNQ (bits <= 2).
+        // Least-squares d_LS = <w,q>_H / <q,q>_H attenuates signal gain by cos^2(theta) = 1 - NMSE,
+        // which compounds across deep SwiGLU MoE layers; d_SP = <w,w>_H / <w,q>_H restores exact unbiased signal gain.
+        if (bits <= 2) {
+            for (int64_t ib = 0; ib < nb; ++ib) {
+                uint8_t sc = sc_arr[ib];
+                if (sc == 0) {
+                    continue;
+                }
+                const uint8_t * sel_row = selectors + ib * 8;
+                double ww = 0.0, qq = 0.0, wq = 0.0;
+                for (int j = 0; j < QK_ZNQ; ++j) {
+                    const int64_t k = ib * QK_ZNQ + j;
+                    const double wj = (double) h_diag[k];
+                    const double xj = (double) x[k];
+                    const double qj = (double) values[sel_row[j / group] * nlevels + codes[k]];
+                    ww += wj * xj * xj;
+                    qq += wj * qj * qj;
+                    wq += wj * xj * qj;
+                }
+                if (wq > 0.0 && qq > 0.0 && ww > 0.0) {
+                    const double d_ls = wq / qq;
+                    const double d_sp = ww / wq;
+                    const uint8_t sp_sc = znq_fp32_to_ufp8(d_sp < 1.20 * d_ls ? d_sp : 1.20 * d_ls);
+                    if (sp_sc > sc) {
+                        sc_arr[ib] = sp_sc;
+                        dirty[ib] = 1;
+                    }
+                }
             }
         }
 
