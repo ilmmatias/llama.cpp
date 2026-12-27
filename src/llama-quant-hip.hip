@@ -956,7 +956,7 @@ struct QuantPinnedBuf {
                 pinned = false;
             }
 #else
-            if (hipHostMalloc((void **) &ptr, bytes, hipHostMallocDefault) == hipSuccess) {
+            if (hipHostMalloc((void **) &ptr, bytes, hipHostMallocPortable) == hipSuccess) {
                 pinned = true;
             } else {
                 ptr    = (T *) std::malloc(bytes);
