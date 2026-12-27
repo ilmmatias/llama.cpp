@@ -388,7 +388,7 @@ inline static void ggml_vec_dot_f16_f32_fa(const int n, float * GGML_RESTRICT s,
 
 // Is there a vectorized mixed F16xF32 dot on this build?
 // If 0 the helper is scalar, so callers must not route the K.Q product through it.
-#if defined(__AVX512F__) || (defined(__AVX2__) && defined(__F16C__) && defined(__FMA__))
+#if !defined(__AVX512FP16__) && (defined(__AVX512F__) || (defined(__AVX2__) && defined(__F16C__) && defined(__FMA__)))
 #define GGML_HAS_VEC_DOT_F16_F32 1
 #else
 #define GGML_HAS_VEC_DOT_F16_F32 0
@@ -396,7 +396,7 @@ inline static void ggml_vec_dot_f16_f32_fa(const int n, float * GGML_RESTRICT s,
 
 // Is there a vectorized mixed F16xF32 multiply add on this build?
 // If 0 callers must not use it: for an F16 V keep ggml_vec_mad_f16, otherwise use to_float and ggml_vec_mad_f32.
-#if defined(__AVX512F__) || (defined(__AVX2__) && defined(__F16C__) && defined(__FMA__))
+#if !defined(__AVX512FP16__) && (defined(__AVX512F__) || (defined(__AVX2__) && defined(__F16C__) && defined(__FMA__)))
 #define GGML_HAS_VEC_MAD_F16_F32 1
 #else
 #define GGML_HAS_VEC_MAD_F16_F32 0
