@@ -1262,10 +1262,30 @@ struct IMatrixGpuDev {
                     &one, Y_cm,  (rocblas_int) d, sQ, (rocblas_int) n_mat), "subspace B Zb")) {
                 return false;
             }
-            hipLaunchKernelGGL(
-                    k_imatrix_mgs2,
-                    dim3((unsigned) n_mat, 1, 1), dim3(256, 1, 1), 0, stream,
-                    Y_cm, Q_cm, k, d, n_mat);
+            // CholeskyQR2 orthonormalization: 2 passes of G = A^T A -> T = V diag(rsqrt(lam)) -> B = A T
+            // With lam > 1e-5f * max_eval, cond(kept) <= 316 so pass 2 guarantees ||Q^T Q - I|| <= 1e-6 and ||Q||_2 <= 1.
+            for (int qr_pass = 0; qr_pass < 2; ++qr_pass) {
+                const float * in_cm = (qr_pass == 0) ? Y_cm : Q_cm;
+                float * out_cm      = (qr_pass == 0) ? Q_cm : Y_cm;
+                if (!blas_ok(rocblas_sgemm_strided_batched(
+                        blas, rocblas_operation_transpose, rocblas_operation_none,
+                        k, k, (rocblas_int) d,
+                        &one,  in_cm,       (rocblas_int) d, sQ,
+                               in_cm,       (rocblas_int) d, sQ,
+                        &zero, d_G_scratch, k,               sG, (rocblas_int) n_mat), "subspace QR G")) {
+                    return false;
+                }
+                launch_jacobi_c(stream, d_G_scratch, nullptr, nullptr, d_C_scratch, nullptr, r, n_mat, /*mode=ORTHO_T*/ 1);
+                if (!blas_ok(rocblas_sgemm_strided_batched(
+                        blas, rocblas_operation_none, rocblas_operation_none,
+                        (rocblas_int) d, k, k,
+                        &one,  in_cm,       (rocblas_int) d, sQ,
+                               d_C_scratch, k,               sG,
+                        &zero, out_cm,      (rocblas_int) d, sQ, (rocblas_int) n_mat), "subspace QR T")) {
+                    return false;
+                }
+            }
+            std::swap(Q_cm, Y_cm);
         }
 
         // Final Rayleigh-Ritz: H = Q^T (X^T X + B^T B) Q = Z^T Z + Zb^T Zb
