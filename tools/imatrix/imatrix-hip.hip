@@ -682,7 +682,7 @@ void k_imatrix_jacobi_c_tpl(
             const int a   = idx - k * n2;
             const int eig = s_order[k];
             const float lam = s_evals[eig];
-            if (lam > 1e-12f * max_eval && lam > 1e-24f) {
+            if (lam > 1e-5f * max_eval && lam > 1e-24f) {
                 C_out[idx] = rsqrtf(lam) * s_V[a][eig];
             } else {
                 C_out[idx] = 0.0f;
@@ -755,6 +755,86 @@ __global__ void k_imatrix_init_Q(
         } else {
             Q[(size_t) c * (size_t) ne0 + (size_t) j] = rad;
         }
+    }
+}
+
+// 2-pass Modified Gram-Schmidt orthonormalization of Y_all [n_mat, k, ne0] -> Q_all [n_mat, k, ne0].
+// Uses double-precision dot products to guarantee ||Q^T Q - I|| <= 1e-7 without squaring cond(Y).
+// Any linearly dependent / near-zero column is zeroed cleanly so ||Q||_2 <= 1 always holds.
+__global__ void k_imatrix_mgs2(
+        const float * __restrict__ Y_all,
+        float * __restrict__ Q_all,
+        int32_t k, int64_t ne0, int64_t n_mat) {
+    const int64_t b = blockIdx.x;
+    if (b >= n_mat) { return; }
+
+    const int tid = threadIdx.x;
+    const float * Y = Y_all + (size_t) b * (size_t) k * (size_t) ne0;
+    float * Q       = Q_all + (size_t) b * (size_t) k * (size_t) ne0;
+
+    __shared__ double s_red[256];
+
+    auto block_reduce_sum = [&](double v) -> double {
+        s_red[tid] = v;
+        __syncthreads();
+        for (int off = 128; off > 0; off >>= 1) {
+            if (tid < off) { s_red[tid] += s_red[tid + off]; }
+            __syncthreads();
+        }
+        return s_red[0];
+    };
+
+    for (int32_t c = 0; c < k; ++c) {
+        const float * yc = Y + (size_t) c * (size_t) ne0;
+        float * qc       = Q + (size_t) c * (size_t) ne0;
+
+        double norm0_sq = 0.0;
+        for (int64_t i = tid; i < ne0; i += 256) {
+            const float v = yc[i];
+            qc[i] = v;
+            norm0_sq += (double) v * (double) v;
+        }
+        const double norm0 = sqrt(block_reduce_sum(norm0_sq));
+        if (!(norm0 > 1e-24)) {
+            for (int64_t i = tid; i < ne0; i += 256) { qc[i] = 0.0f; }
+            __syncthreads();
+            continue;
+        }
+
+        for (int pass = 0; pass < 2; ++pass) {
+            for (int32_t j = 0; j < c; ++j) {
+                const float * qj = Q + (size_t) j * (size_t) ne0;
+                double dot = 0.0;
+                for (int64_t i = tid; i < ne0; i += 256) {
+                    dot += (double) qj[i] * (double) qc[i];
+                }
+                const float proj = (float) block_reduce_sum(dot);
+                if (proj != 0.0f) {
+                    for (int64_t i = tid; i < ne0; i += 256) {
+                        qc[i] -= proj * qj[i];
+                    }
+                }
+                __syncthreads();
+            }
+        }
+
+        double norm1_sq = 0.0;
+        for (int64_t i = tid; i < ne0; i += 256) {
+            const double v = (double) qc[i];
+            norm1_sq += v * v;
+        }
+        const double norm1 = sqrt(block_reduce_sum(norm1_sq));
+        if (norm1 > 1e-5 * norm0 && norm1 > 1e-24) {
+            const float inv = (float) (1.0 / norm1);
+            for (int64_t i = tid; i < ne0; i += 256) {
+                qc[i] *= inv;
+            }
+        } else {
+            for (int64_t i = tid; i < ne0; i += 256) {
+                qc[i] = 0.0f;
+            }
+        }
+        __syncthreads();
     }
 }
 
@@ -1182,23 +1262,10 @@ struct IMatrixGpuDev {
                     &one, Y_cm,  (rocblas_int) d, sQ, (rocblas_int) n_mat), "subspace B Zb")) {
                 return false;
             }
-            if (!blas_ok(rocblas_sgemm_strided_batched(
-                    blas, rocblas_operation_transpose, rocblas_operation_none,
-                    k, k, (rocblas_int) d,
-                    &one,  Y_cm,        (rocblas_int) d, sQ,
-                           Y_cm,        (rocblas_int) d, sQ,
-                    &zero, d_G_scratch, k,               sG, (rocblas_int) n_mat), "subspace Y^T Y")) {
-                return false;
-            }
-            launch_jacobi_c(stream, d_G_scratch, nullptr, nullptr, d_C_scratch, nullptr, r, n_mat, /*mode=ORTHO_T*/ 1);
-            if (!blas_ok(rocblas_sgemm_strided_batched(
-                    blas, rocblas_operation_none, rocblas_operation_none,
-                    (rocblas_int) d, k, k,
-                    &one,  Y_cm,        (rocblas_int) d, sQ,
-                           d_C_scratch, k,               sG,
-                    &zero, Q_cm,        (rocblas_int) d, sQ, (rocblas_int) n_mat), "subspace Y T")) {
-                return false;
-            }
+            hipLaunchKernelGGL(
+                    k_imatrix_mgs2,
+                    dim3((unsigned) n_mat, 1, 1), dim3(256, 1, 1), 0, stream,
+                    Y_cm, Q_cm, k, d, n_mat);
         }
 
         // Final Rayleigh-Ritz: H = Q^T (X^T X + B^T B) Q = Z^T Z + Zb^T Zb

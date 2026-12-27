@@ -2208,6 +2208,36 @@ void IMatrixCollector::save_imatrix(int32_t n_chunk) const {
             if (stat.cov_rank > 0 && !stat.cov.empty()) {
                 const int64_t ne0 = nval / nmat;
                 if (stat.cov.size() == (size_t) nmat * (size_t) stat.cov_rank * (size_t) ne0) {
+                    // Sanity check: for any valid Frequent Directions sketch B of X,
+                    // B^T B <= X^T X => tr(B^T B) <= tr(in_sum2). Abort loudly if violated.
+                    double worst_ratio = 0.0;
+                    int64_t worst_mat = -1;
+                    for (int64_t m_id = 0; m_id < nmat; ++m_id) {
+                        double tr_s2 = 0.0;
+                        const size_t s2_off = (size_t) m_id * (size_t) ne0;
+                        for (int64_t j = 0; j < ne0; ++j) {
+                            tr_s2 += (double) stat.values[s2_off + (size_t) j];
+                        }
+                        if (!(tr_s2 > 0.0)) { continue; }
+                        double tr_cov = 0.0;
+                        const size_t c_off = (size_t) m_id * (size_t) stat.cov_rank * (size_t) ne0;
+                        const size_t c_len = (size_t) stat.cov_rank * (size_t) ne0;
+                        for (size_t j = 0; j < c_len; ++j) {
+                            const double v = (double) stat.cov[c_off + j];
+                            tr_cov += v * v;
+                        }
+                        const double ratio = tr_cov / tr_s2;
+                        if (ratio > worst_ratio) {
+                            worst_ratio = ratio;
+                            worst_mat = m_id;
+                        }
+                    }
+                    if (worst_ratio > 1.05) {
+                        LOG_ERR("%s: FATAL: corrupted .in_cov for '%s' (mat %lld): tr(B^T B)/tr(in_sum2) = %.4f > 1.05\n",
+                                __func__, name.c_str(), (long long) worst_mat, worst_ratio);
+                        GGML_ABORT("imatrix .in_cov PSD invariant violated");
+                    }
+
                     struct ggml_tensor * in_cov = ggml_new_tensor_3d(ctx, GGML_TYPE_BF16, ne0, stat.cov_rank, nmat);
                     ggml_format_name(in_cov, "%s.in_cov", name.c_str());
                     ggml_fp32_to_bf16_row(stat.cov.data(), (ggml_bf16_t *) in_cov->data, (int64_t) stat.cov.size());
