@@ -14,6 +14,7 @@
 
 #include <cctype>
 #include <cstring>
+#include <map>
 
 static __global__ void k_compute_batched_ptrs(
         const void * src0_as_f16, const void * src1_as_f16, char * dst,
@@ -670,120 +671,198 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
     const int64_t n_expert_used = ids->ne[0];
     const int64_t ne_get_rows = ne12 * n_expert_used;
 
-    std::vector<int32_t> ids_to_sorted_host;
-    ids_to_sorted_host.reserve(2*ne_get_rows);
-    std::vector<int32_t> ids_from_sorted_host(ne_get_rows, -1);
-
-    ggml_cuda_pool_alloc<int32_t> ids_buf_dev(ctx.pool(), 2*ne_get_rows);
-
-    std::vector<int32_t> tokens_per_expert(ne02);
-
-    ggml_cuda_pool_alloc<char> src1_sorted(ctx.pool(), ne12*n_expert_used*ne10*ts_src1_sorted);
-    // one more row than slots, the zero row of the skipped slots (id -1)
-    ggml_cuda_pool_alloc<char>  dst_sorted(ctx.pool(), (ne2*n_expert_used + 1)*ne0*ts_dst_sorted);
+    std::vector<int32_t> tokens_per_expert(ne02, 0);
 
     std::vector<char> ids_host(ggml_nbytes(ids));
     CUDA_CHECK(cudaMemcpyAsync(ids_host.data(), ids->data, ggml_nbytes(ids), cudaMemcpyDeviceToHost, stream));
     CUDA_CHECK(cudaStreamSynchronize(stream));
 
-    for (int64_t i02 = 0; i02 < ne02; ++i02) { // expert matrices
-        for (int64_t i12 = 0; i12 < ne12; ++i12) { // tokens
-            for (int64_t iex = 0; iex < n_expert_used; ++iex) {
-                const int32_t expert_to_use = *(const int32_t *)(ids_host.data() + i12*ids->nb[1] + iex*ids->nb[0]);
-                assert(expert_to_use >= -1 && expert_to_use < ne02);
-                if (expert_to_use == i02) {
-                    ids_from_sorted_host[i12*n_expert_used + iex] = ids_to_sorted_host.size();
-                    ids_to_sorted_host.push_back(i12*ne11 + iex % ne11);
-                    tokens_per_expert[i02]++;
-                    // TODO: removing the break here was done to make duplicate IDs work but this caused a ~10% performance regression, better solution needed.
-                    // break;
+    // Pass 1: O(ne12 * n_expert_used) counting sort (replaces O(ne02 * ne12 * n_expert_used) triple loop)
+    int64_t n_active = 0;
+    for (int64_t i12 = 0; i12 < ne12; ++i12) {
+        const char * row_ptr = ids_host.data() + i12 * ids->nb[1];
+        for (int64_t iex = 0; iex < n_expert_used; ++iex) {
+            const int32_t expert_to_use = *(const int32_t *)(row_ptr + iex * ids->nb[0]);
+            assert(expert_to_use >= -1 && expert_to_use < ne02);
+            if (expert_to_use >= 0) {
+                if (tokens_per_expert[expert_to_use] == 0) {
+                    n_active++;
                 }
+                tokens_per_expert[expert_to_use]++;
             }
         }
     }
-    // the skipped slots have no sorted row, they take the zero row after the sorted rows
-    const int64_t ne_sorted = ids_to_sorted_host.size();
-    GGML_ASSERT(ne_sorted <= ne_get_rows);
-    ids_to_sorted_host.resize(ne_get_rows);
-    for (int32_t & id : ids_from_sorted_host) {
-        if (id < 0) {
-            id = ne_sorted;
-        }
-    }
-    if (ne_sorted < ne_get_rows) {
-        CUDA_CHECK(cudaMemsetAsync(dst_sorted.ptr + ne_sorted*ne0*ts_dst_sorted, 0, ne0*ts_dst_sorted, stream));
-    }
 
-    ids_to_sorted_host.insert(ids_to_sorted_host.end(), ids_from_sorted_host.begin(), ids_from_sorted_host.end());
+    static const bool force_batched_mmid = getenv("GGML_CUDA_FORCE_BATCHED_MMID") != nullptr && atoi(getenv("GGML_CUDA_FORCE_BATCHED_MMID")) != 0;
+    const bool use_bucketed_batched =
+        (src0->type == GGML_TYPE_BF16 || src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_F32) &&
+        type_src1_sorted == src0->type &&
+        type_dst_sorted == GGML_TYPE_F32 &&
+        ggml_is_contiguous(src0) &&
+        n_active >= 16 &&
+        (force_batched_mmid || GGML_CUDA_CC_IS_CDNA(cc) || (GGML_CUDA_CC_IS_NVIDIA(cc) && ne02 >= 64));
 
-    CUDA_CHECK(cudaMemcpyAsync(ids_buf_dev.ptr, ids_to_sorted_host.data(), 2*ne_get_rows*sizeof(int32_t), cudaMemcpyHostToDevice, stream));
-    CUDA_CHECK(cudaStreamSynchronize(stream));
-
-    const int32_t * ids_to_sorted   = ids_buf_dev.ptr + 0*ne_get_rows;
-    const int32_t * ids_from_sorted = ids_buf_dev.ptr + 1*ne_get_rows;
-
-    // only the slots that are not skipped have a sorted row
-    if (ne_sorted > 0) {
-        get_rows_cuda(src1->data, src1->type, ids_to_sorted, src1_sorted.ptr, type_src1_sorted,
-            ne10, nb11, nb12, nb13,
-            ne_sorted, 1, 1, sizeof(int32_t), ne_get_rows*sizeof(int32_t), ne_get_rows*sizeof(int32_t),
-            ne10*ts_src1_sorted, ne_get_rows*ne10*ts_src1_sorted, ne_get_rows*ne10*ts_src1_sorted, stream);
-        CUDA_CHECK(cudaGetLastError());
-    }
-
-    char * src1_data_cur = (char *) src1_sorted.ptr;
-    char *  dst_data_cur = (char *)  dst_sorted.ptr;
+    std::vector<int32_t> expert_offsets(ne02, 0);
+    std::vector<int32_t> tokens_per_expert_pad(ne02, 0);
+    int64_t tot_sorted_rows = 0;
+    int64_t ne_sorted = 0;
     for (int64_t i02 = 0; i02 < ne02; ++i02) {
-        if (tokens_per_expert[i02] == 0) {
+        const int32_t t = tokens_per_expert[i02];
+        if (t == 0) {
             continue;
         }
+        expert_offsets[i02] = (int32_t) tot_sorted_rows;
+        int32_t t_pad = t;
+        if (use_bucketed_batched) {
+            const int32_t b = (t <= 256) ? 32 : (t <= 512 ? 64 : 128);
+            t_pad = ((t + b - 1) / b) * b;
+        }
+        tokens_per_expert_pad[i02] = t_pad;
+        tot_sorted_rows += t_pad;
+        ne_sorted += t;
+    }
 
-        ggml_tensor src0_slice = *src0;
-        src0_slice.ne[2]    = 1;
-        src0_slice.nb[3]    = src0_slice.nb[2];
-        src0_slice.op       = GGML_OP_VIEW;
-        src0_slice.view_src = dst->src[0]; // non-const pointer to src0
-        src0_slice.data     = (char *) src0->data + i02*nb02;
+    // ids_to_sorted has length tot_sorted_rows (padded slots point to row 0 to avoid NaNs);
+    // ids_from_sorted has length ne_get_rows (skipped id==-1 slots point to the zero row at tot_sorted_rows).
+    std::vector<int32_t> ids_buf_host(tot_sorted_rows + ne_get_rows, 0);
+    int32_t * ids_to_sorted_h   = ids_buf_host.data();
+    int32_t * ids_from_sorted_h = ids_buf_host.data() + tot_sorted_rows;
+    std::vector<int32_t> cursor = expert_offsets;
 
-        ggml_tensor src1_slice;
-        memset(&src1_slice, 0, sizeof(src1_slice));
-        src1_slice.buffer = src1->buffer;
-        src1_slice.type   = type_src1_sorted;
-        src1_slice.ne[0]  = ne10;
-        src1_slice.ne[1]  = tokens_per_expert[i02];
-        src1_slice.ne[2]  = 1;
-        src1_slice.ne[3]  = 1;
-        src1_slice.nb[0]  = ts_src1_sorted;
-        src1_slice.nb[1]  = src1_slice.ne[0] * src1_slice.nb[0];
-        src1_slice.nb[2]  = src1_slice.ne[1] * src1_slice.nb[1];
-        src1_slice.nb[3]  = src1_slice.ne[2] * src1_slice.nb[2];
-        src1_slice.data   = src1_data_cur;
+    for (int64_t i12 = 0; i12 < ne12; ++i12) {
+        const char * row_ptr = ids_host.data() + i12 * ids->nb[1];
+        for (int64_t iex = 0; iex < n_expert_used; ++iex) {
+            const int32_t expert_to_use = *(const int32_t *)(row_ptr + iex * ids->nb[0]);
+            if (expert_to_use >= 0) {
+                const int32_t pos = cursor[expert_to_use]++;
+                ids_from_sorted_h[i12 * n_expert_used + iex] = pos;
+                ids_to_sorted_h[pos] = (int32_t) (i12 * ne11 + iex % ne11);
+            } else {
+                ids_from_sorted_h[i12 * n_expert_used + iex] = (int32_t) tot_sorted_rows;
+            }
+        }
+    }
 
-        ggml_tensor dst_slice;
-        memset(&dst_slice, 0, sizeof(dst_slice));
-        memcpy(dst_slice.op_params, dst->op_params, sizeof(dst_slice.op_params));
-        dst_slice.op     = GGML_OP_MUL_MAT; // ggml_prec_get_acc/ggml_prec_get_src check the op
-        dst_slice.buffer = dst->buffer;
-        dst_slice.type   = type_dst_sorted;
-        dst_slice.ne[0]  = ne0;
-        dst_slice.ne[1]  = tokens_per_expert[i02];
-        dst_slice.ne[2]  = 1;
-        dst_slice.ne[3]  = 1;
-        dst_slice.nb[0]  = ts_dst_sorted;
-        dst_slice.nb[1]  = dst_slice.ne[0] * dst_slice.nb[0];
-        dst_slice.nb[2]  = dst_slice.ne[1] * dst_slice.nb[1];
-        dst_slice.nb[3]  = dst_slice.ne[2] * dst_slice.nb[2];
-        dst_slice.data   = dst_data_cur;
+    ggml_cuda_pool_alloc<int32_t> ids_buf_dev(ctx.pool(), tot_sorted_rows + ne_get_rows);
+    ggml_cuda_pool_alloc<char> src1_sorted(ctx.pool(), std::max<int64_t>(tot_sorted_rows, 1) * ne10 * ts_src1_sorted);
+    // one more row than tot_sorted_rows: the zero row for skipped slots (id -1)
+    ggml_cuda_pool_alloc<char>  dst_sorted(ctx.pool(), (tot_sorted_rows + 1) * ne0 * ts_dst_sorted);
 
-        ggml_cuda_mul_mat(ctx, &src0_slice, &src1_slice, &dst_slice);
+    if (ne_sorted < ne_get_rows) {
+        CUDA_CHECK(cudaMemsetAsync(dst_sorted.ptr + tot_sorted_rows * ne0 * ts_dst_sorted, 0, ne0 * ts_dst_sorted, stream));
+    }
+
+    CUDA_CHECK(cudaMemcpyAsync(ids_buf_dev.ptr, ids_buf_host.data(), ids_buf_host.size() * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+
+    const int32_t * ids_to_sorted   = ids_buf_dev.ptr;
+    const int32_t * ids_from_sorted = ids_buf_dev.ptr + tot_sorted_rows;
+
+    if (tot_sorted_rows > 0) {
+        get_rows_cuda(src1->data, src1->type, ids_to_sorted, src1_sorted.ptr, type_src1_sorted,
+            ne10, nb11, nb12, nb13,
+            tot_sorted_rows, 1, 1, sizeof(int32_t), tot_sorted_rows * sizeof(int32_t), tot_sorted_rows * sizeof(int32_t),
+            ne10 * ts_src1_sorted, tot_sorted_rows * ne10 * ts_src1_sorted, tot_sorted_rows * ne10 * ts_src1_sorted, stream);
         CUDA_CHECK(cudaGetLastError());
+    }
 
-        src1_data_cur += src1_slice.nb[2];
-        dst_data_cur  +=  dst_slice.nb[2];
+    if (use_bucketed_batched && n_active > 0) {
+        // Group active experts by padded token count and launch one cublasGemmBatchedEx per bucket
+        std::map<int32_t, std::vector<int64_t>> buckets;
+        for (int64_t i02 = 0; i02 < ne02; ++i02) {
+            if (tokens_per_expert[i02] > 0) {
+                buckets[tokens_per_expert_pad[i02]].push_back(i02);
+            }
+        }
+
+        std::vector<void *> ptrs_host(3 * n_active);
+        struct bucket_desc { int32_t n; int32_t off; int32_t cnt; };
+        std::vector<bucket_desc> bdescs;
+        bdescs.reserve(buckets.size());
+        int32_t pidx = 0;
+        for (const auto & kv : buckets) {
+            bdescs.push_back({kv.first, pidx, (int32_t) kv.second.size()});
+            for (int64_t i02 : kv.second) {
+                ptrs_host[0 * n_active + pidx] = (char *) src0->data + i02 * nb02;
+                ptrs_host[1 * n_active + pidx] = src1_sorted.ptr + (size_t) expert_offsets[i02] * ne10 * ts_src1_sorted;
+                ptrs_host[2 * n_active + pidx] = dst_sorted.ptr  + (size_t) expert_offsets[i02] * ne0  * ts_dst_sorted;
+                pidx++;
+            }
+        }
+
+        ggml_cuda_pool_alloc<void *> ptrs_dev(ctx.pool(), 3 * n_active);
+        CUDA_CHECK(cudaMemcpyAsync(ptrs_dev.ptr, ptrs_host.data(), 3 * n_active * sizeof(void *), cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+
+        const cudaDataType_t cu_ab = (src0->type == GGML_TYPE_BF16) ? CUDA_R_16BF
+                                   : (src0->type == GGML_TYPE_F16)  ? CUDA_R_16F
+                                                                    : CUDA_R_32F;
+        const float alpha = 1.0f;
+        const float beta  = 0.0f;
+        cublasHandle_t cublas_h = ctx.cublas_handle();
+        CUBLAS_CHECK(cublasSetStream(cublas_h, stream));
+
+        for (const auto & bd : bdescs) {
+            CUBLAS_CHECK(cublasGemmBatchedEx(
+                cublas_h, CUBLAS_OP_T, CUBLAS_OP_N,
+                (int) ne0, (int) bd.n, (int) ne10,
+                &alpha,
+                (const void **) (ptrs_dev.ptr + 0 * n_active + bd.off), cu_ab,       (int) ne10,
+                (const void **) (ptrs_dev.ptr + 1 * n_active + bd.off), cu_ab,       (int) ne10,
+                &beta,
+                (void **)       (ptrs_dev.ptr + 2 * n_active + bd.off), CUDA_R_32F,  (int) ne0,
+                (int) bd.cnt, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+        }
+    } else {
+        for (int64_t i02 = 0; i02 < ne02; ++i02) {
+            if (tokens_per_expert[i02] == 0) {
+                continue;
+            }
+
+            ggml_tensor src0_slice = *src0;
+            src0_slice.ne[2]    = 1;
+            src0_slice.nb[3]    = src0_slice.nb[2];
+            src0_slice.op       = GGML_OP_VIEW;
+            src0_slice.view_src = dst->src[0]; // non-const pointer to src0
+            src0_slice.data     = (char *) src0->data + i02*nb02;
+
+            ggml_tensor src1_slice;
+            memset(&src1_slice, 0, sizeof(src1_slice));
+            src1_slice.buffer = src1->buffer;
+            src1_slice.type   = type_src1_sorted;
+            src1_slice.ne[0]  = ne10;
+            src1_slice.ne[1]  = tokens_per_expert[i02];
+            src1_slice.ne[2]  = 1;
+            src1_slice.ne[3]  = 1;
+            src1_slice.nb[0]  = ts_src1_sorted;
+            src1_slice.nb[1]  = src1_slice.ne[0] * src1_slice.nb[0];
+            src1_slice.nb[2]  = src1_slice.ne[1] * src1_slice.nb[1];
+            src1_slice.nb[3]  = src1_slice.ne[2] * src1_slice.nb[2];
+            src1_slice.data   = src1_sorted.ptr + (size_t) expert_offsets[i02] * ne10 * ts_src1_sorted;
+
+            ggml_tensor dst_slice;
+            memset(&dst_slice, 0, sizeof(dst_slice));
+            memcpy(dst_slice.op_params, dst->op_params, sizeof(dst_slice.op_params));
+            dst_slice.op     = GGML_OP_MUL_MAT; // ggml_prec_get_acc/ggml_prec_get_src check the op
+            dst_slice.buffer = dst->buffer;
+            dst_slice.type   = type_dst_sorted;
+            dst_slice.ne[0]  = ne0;
+            dst_slice.ne[1]  = tokens_per_expert[i02];
+            dst_slice.ne[2]  = 1;
+            dst_slice.ne[3]  = 1;
+            dst_slice.nb[0]  = ts_dst_sorted;
+            dst_slice.nb[1]  = dst_slice.ne[0] * dst_slice.nb[0];
+            dst_slice.nb[2]  = dst_slice.ne[1] * dst_slice.nb[1];
+            dst_slice.nb[3]  = dst_slice.ne[2] * dst_slice.nb[2];
+            dst_slice.data   = dst_sorted.ptr + (size_t) expert_offsets[i02] * ne0 * ts_dst_sorted;
+
+            ggml_cuda_mul_mat(ctx, &src0_slice, &src1_slice, &dst_slice);
+            CUDA_CHECK(cudaGetLastError());
+        }
     }
 
     get_rows_cuda(dst_sorted.ptr, type_dst_sorted, ids_from_sorted, dst->data, dst->type,
-        ne0, ne0*ts_dst_sorted, ne_get_rows*ne0*ts_dst_sorted, ne_get_rows*ne0*ts_dst_sorted,
+        ne0, ne0*ts_dst_sorted, (tot_sorted_rows + 1)*ne0*ts_dst_sorted, (tot_sorted_rows + 1)*ne0*ts_dst_sorted,
         ne_get_rows, 1, 1, sizeof(int32_t), ne_get_rows*sizeof(int32_t), ne_get_rows*sizeof(int32_t),
         nb1, nb2, nb3, stream);
     return false;
