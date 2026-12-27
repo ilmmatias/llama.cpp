@@ -1228,8 +1228,8 @@ struct IMatrixGpuDev {
                 dim3((unsigned) ((d + 255) / 256), (unsigned) n_mat, 1), dim3(256, 1, 1), 0, stream,
                 B_cm, Q_cm, r, d, n_mat);
 
-        // 2 power iterations: Y = (X^T X + B^T B) Q, then orthonormalize Y -> Q
-        for (int iter = 0; iter < 2; ++iter) {
+        // 1 power iteration (B is warm-started from prior chunks): Y = (X^T X + B^T B) Q, then CholeskyQR2 Y -> Q
+        for (int iter = 0; iter < 1; ++iter) {
             if (!blas_ok(rocblas_sgemm_strided_batched(
                     blas, rocblas_operation_transpose, rocblas_operation_none,
                     (rocblas_int) m, k, (rocblas_int) d,
