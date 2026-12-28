@@ -5265,6 +5265,155 @@ static uint8_t znq_fp32_to_ufp8(double x) {
     return (uint8_t) lo;
 }
 
+enum znq_scale_mode {
+    ZNQ_SCALE_LS       = 0,
+    ZNQ_SCALE_NM       = 1,
+    ZNQ_SCALE_SP       = 2,
+    ZNQ_SCALE_SP_BLOCK = 3,
+};
+
+static int g_znq_scale_mode_override = -1;
+
+GGML_API void ggml_znq_set_scale_mode_override(int mode) {
+    g_znq_scale_mode_override = mode;
+}
+
+GGML_API int ggml_znq_get_scale_mode(void) {
+    if (g_znq_scale_mode_override >= 0) {
+        return g_znq_scale_mode_override;
+    }
+    const char * env = getenv("LLAMA_QUANTIZE_ZNQ_SCALE_MODE");
+    if (!env || !env[0] || strcmp(env, "nm") == 0) {
+        return ZNQ_SCALE_NM;
+    }
+    if (strcmp(env, "ls") == 0 || strcmp(env, "off") == 0 || strcmp(env, "0") == 0) {
+        return ZNQ_SCALE_LS;
+    }
+    if (strcmp(env, "sp") == 0 || strcmp(env, "sp_row") == 0) {
+        return ZNQ_SCALE_SP;
+    }
+    if (strcmp(env, "sp_block") == 0) {
+        return ZNQ_SCALE_SP_BLOCK;
+    }
+    return ZNQ_SCALE_NM;
+}
+
+static int znq_get_scale_mode(void) {
+    return ggml_znq_get_scale_mode();
+}
+
+struct znq_step_cand {
+    double  ratio;
+    double  dgain;
+    int64_t ib;
+};
+
+static int znq_step_cand_cmp(const void * a, const void * b) {
+    const struct znq_step_cand * ca = (const struct znq_step_cand *) a;
+    const struct znq_step_cand * cb = (const struct znq_step_cand *) b;
+    if (ca->ratio != cb->ratio) {
+        return ca->ratio < cb->ratio ? -1 : 1;
+    }
+    return ca->ib < cb->ib ? -1 : (ca->ib > cb->ib ? 1 : 0);
+}
+
+static void znq_apply_row_gain_cpu(
+        int64_t nb,
+        const double * ww_arr,
+        const double * qq_arr,
+        const double * wq_arr,
+        uint8_t * sc_arr,
+        uint8_t * dirty,
+        int scale_mode,
+        struct znq_step_cand * cands) {
+    if (scale_mode == ZNQ_SCALE_LS || nb <= 0) {
+        return;
+    }
+
+    if (scale_mode == ZNQ_SCALE_SP_BLOCK) {
+        for (int64_t ib = 0; ib < nb; ++ib) {
+            const uint8_t sc = sc_arr[ib];
+            if (sc == 0) { continue; }
+            const double ww = ww_arr[ib], qq = qq_arr[ib], wq = wq_arr[ib];
+            if (wq > 0.0 && qq > 0.0 && ww > 0.0) {
+                const double d_ls = wq / qq;
+                const double d_sp = ww / wq;
+                const uint8_t sp_sc = znq_fp32_to_ufp8(d_sp < 1.20 * d_ls ? d_sp : 1.20 * d_ls);
+                if (sp_sc > sc) {
+                    sc_arr[ib] = sp_sc;
+                    dirty[ib]  = 1;
+                }
+            }
+        }
+        return;
+    }
+
+    double row_ww = 0.0, row_ee = 0.0, row_we = 0.0;
+    for (int64_t ib = 0; ib < nb; ++ib) {
+        const uint8_t sc = sc_arr[ib];
+        if (sc == 0) { continue; }
+        const double d = (double) znq_ufp8_to_fp32(sc);
+        row_ww += ww_arr[ib];
+        row_ee += d * d * qq_arr[ib];
+        row_we += d * wq_arr[ib];
+    }
+    if (!(row_ww > 0.0 && row_ee > 0.0 && row_we > 0.0)) {
+        return;
+    }
+
+    const bool is_sp = (scale_mode == ZNQ_SCALE_SP);
+    const double goal = is_sp
+        ? fmin(row_ww, 1.20 * row_we)
+        : fmin(row_ww, 1.44 * row_ee);
+
+    double cur = is_sp ? row_we : row_ee;
+    if (cur >= goal) {
+        return;
+    }
+
+    for (int round = 0; round < 2 && cur < goal; ++round) {
+        int64_t nc = 0;
+        for (int64_t ib = 0; ib < nb; ++ib) {
+            const uint8_t sc = sc_arr[ib];
+            if (sc == 0 || sc == 255) { continue; }
+            const double qq = qq_arr[ib], wq = wq_arr[ib];
+            if (!(wq > 0.0 && qq > 0.0)) { continue; }
+            const double d      = (double) znq_ufp8_to_fp32(sc);
+            const double d_next = (double) znq_ufp8_to_fp32((uint8_t) (sc + 1));
+            const double d_ls   = wq / qq;
+            if (!(d_ls > 0.0) || d_next > 1.20 * d_ls) { continue; }
+            const double ratio = (d + d_next) / d_ls;
+            const double dgain = is_sp ? ((d_next - d) * wq) : ((d_next * d_next - d * d) * qq);
+            if (!isfinite(ratio) || !isfinite(dgain) || !(dgain > 0.0)) { continue; }
+            cands[nc].ratio = ratio;
+            cands[nc].dgain = dgain;
+            cands[nc].ib    = ib;
+            ++nc;
+        }
+        if (nc == 0) {
+            break;
+        }
+        qsort(cands, (size_t) nc, sizeof(struct znq_step_cand), znq_step_cand_cmp);
+
+        bool stepped_any   = false;
+        bool stopped_early = false;
+        for (int64_t i = 0; i < nc && cur < goal; ++i) {
+            if (cur + 0.5 * cands[i].dgain >= goal) {
+                stopped_early = true;
+                break;
+            }
+            const int64_t ib = cands[i].ib;
+            sc_arr[ib] = (uint8_t) (sc_arr[ib] + 1);
+            dirty[ib]  = 1;
+            cur += cands[i].dgain;
+            stepped_any = true;
+        }
+        if (!stepped_any || stopped_early) {
+            break;
+        }
+    }
+}
+
 static inline const int8_t * znq_values(int bits) {
     switch (bits) {
         case 2:  return kvalues_znq2_m;
@@ -5469,7 +5618,9 @@ static inline uint8_t znq_unpack_code(const uint8_t * qs, int bits, int j) {
 }
 
 static void quantize_row_znq_ref_impl(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, int64_t k, int bits,
-        const float * GGML_RESTRICT quant_weights, const int8_t * bounds) {
+        const float * GGML_RESTRICT quant_weights, const int8_t * bounds,
+        int scale_mode, double * ww_arr, double * qq_arr, double * wq_arr,
+        uint8_t * sc_arr, uint8_t * dirty, struct znq_step_cand * cands) {
     GGML_ASSERT(k % QK_ZNQ == 0);
     const int64_t nb = k / QK_ZNQ;
     const size_t block_size = 2 + (size_t) bits*QK_ZNQ/8;
@@ -5485,6 +5636,11 @@ static void quantize_row_znq_ref_impl(const float * GGML_RESTRICT x, void * GGML
         }
         if (amax == 0.0f) {
             memset(out, 0, block_size);
+            if (bits <= 2 && scale_mode != ZNQ_SCALE_LS) {
+                sc_arr[ib] = 0;
+                dirty[ib]  = 0;
+                ww_arr[ib] = qq_arr[ib] = wq_arr[ib] = 0.0;
+            }
             continue;
         }
 
@@ -5569,7 +5725,7 @@ static void quantize_row_znq_ref_impl(const float * GGML_RESTRICT x, void * GGML
         uint8_t books;
         uint8_t codes[QK_ZNQ];
         znq_encode_block(xb, bits, scale, q, &books, codes, weight, bounds);
-        if (bits <= 2 && sc != 0) {
+        if (bits <= 2 && scale_mode != ZNQ_SCALE_LS) {
             double ww = 0.0, qq = 0.0, wq = 0.0;
             for (int j = 0; j < QK_ZNQ; ++j) {
                 const double wj = (double) weight[j];
@@ -5579,18 +5735,23 @@ static void quantize_row_znq_ref_impl(const float * GGML_RESTRICT x, void * GGML
                 qq += wj * qj * qj;
                 wq += wj * xj * qj;
             }
-            if (wq > 0.0 && qq > 0.0 && ww > 0.0) {
-                const double d_ls = wq / qq;
-                const double d_sp = ww / wq;
-                const uint8_t sp_sc = znq_fp32_to_ufp8(d_sp < 1.20 * d_ls ? d_sp : 1.20 * d_ls);
-                if (sp_sc > sc) {
-                    sc = sp_sc;
-                }
-            }
+            ww_arr[ib] = ww;
+            qq_arr[ib] = qq;
+            wq_arr[ib] = wq;
+            sc_arr[ib] = sc;
+            dirty[ib]  = 0;
         }
         out[0] = sc;
         out[1] = books;
         znq_pack_codes(bits, codes, out + 2);
+    }
+    if (bits <= 2 && scale_mode != ZNQ_SCALE_LS) {
+        znq_apply_row_gain_cpu(nb, ww_arr, qq_arr, wq_arr, sc_arr, dirty, scale_mode, cands);
+        for (int64_t ib = 0; ib < nb; ++ib) {
+            if (dirty[ib]) {
+                y[ib * block_size] = sc_arr[ib];
+            }
+        }
     }
 }
 
@@ -5606,9 +5767,30 @@ static size_t quantize_znq_impl(const float * GGML_RESTRICT src, void * GGML_RES
         bounds_ptr = bounds;
     }
 #endif
-    for (int64_t row = 0; row < nrow; ++row) {
-        quantize_row_znq_ref_impl(src + row*n_per_row, (uint8_t *) dst + row*row_size, n_per_row, bits, quant_weights, bounds_ptr);
+    const int64_t nb     = n_per_row / QK_ZNQ;
+    const int scale_mode = (bits <= 2) ? znq_get_scale_mode() : ZNQ_SCALE_LS;
+    double * row_dbl = NULL;
+    uint8_t * row_u8 = NULL;
+    struct znq_step_cand * cands = NULL;
+    if (bits <= 2 && scale_mode != ZNQ_SCALE_LS) {
+        row_dbl = (double *) malloc((size_t) (3 * nb) * sizeof(double));
+        row_u8  = (uint8_t *) malloc((size_t) (2 * nb));
+        cands   = (struct znq_step_cand *) malloc((size_t) nb * sizeof(struct znq_step_cand));
+        GGML_ASSERT(row_dbl && row_u8 && cands);
     }
+    for (int64_t row = 0; row < nrow; ++row) {
+        quantize_row_znq_ref_impl(src + row*n_per_row, (uint8_t *) dst + row*row_size, n_per_row, bits, quant_weights, bounds_ptr,
+                scale_mode,
+                row_dbl ? row_dbl          : NULL,
+                row_dbl ? row_dbl + nb     : NULL,
+                row_dbl ? row_dbl + 2 * nb : NULL,
+                row_u8  ? row_u8           : NULL,
+                row_u8  ? row_u8 + nb      : NULL,
+                cands);
+    }
+    free(cands);
+    free(row_u8);
+    free(row_dbl);
     return nrow*row_size;
 }
 
@@ -5876,7 +6058,9 @@ static void znq_local_init(int nbooks, int nlevels, const int8_t * values, int8_
 }
 
 static void quantize_row_znq_local_impl(const float * x, void * vy, int64_t k, int group, int bits, int sbits,
-        const float * importance, const int8_t * values, const int8_t * nearest) {
+        const float * importance, const int8_t * values, const int8_t * nearest,
+        int scale_mode, double * ww_arr, double * qq_arr, double * wq_arr,
+        uint8_t * sc_arr, uint8_t * dirty, struct znq_step_cand * cands) {
     GGML_ASSERT(k % QK_ZNQ == 0);
 
     const int header = 1 + (QK_ZNQ / group) * sbits / 8;
@@ -5901,6 +6085,11 @@ static void quantize_row_znq_local_impl(const float * x, void * vy, int64_t k, i
 
         memset(out, 0, stride);
         if (amax == 0) {
+            if (bits <= 2 && scale_mode != ZNQ_SCALE_LS) {
+                sc_arr[ib] = 0;
+                dirty[ib]  = 0;
+                ww_arr[ib] = qq_arr[ib] = wq_arr[ib] = 0.0;
+            }
             continue;
         }
 
@@ -5930,8 +6119,7 @@ static void quantize_row_znq_local_impl(const float * x, void * vy, int64_t k, i
             }
         }
 
-        uint8_t final_sc = sc;
-        if (bits <= 2 && final_sc != 0) {
+        if (bits <= 2 && scale_mode != ZNQ_SCALE_LS) {
             double ww = 0.0, qq = 0.0, wq = 0.0;
             for (int j = 0; j < QK_ZNQ; ++j) {
                 const double wj = (double) weight[j];
@@ -5941,16 +6129,13 @@ static void quantize_row_znq_local_impl(const float * x, void * vy, int64_t k, i
                 qq += wj * qj * qj;
                 wq += wj * xj * qj;
             }
-            if (wq > 0.0 && qq > 0.0 && ww > 0.0) {
-                const double d_ls = wq / qq;
-                const double d_sp = ww / wq;
-                const uint8_t sp_sc = znq_fp32_to_ufp8(d_sp < 1.20 * d_ls ? d_sp : 1.20 * d_ls);
-                if (sp_sc > final_sc) {
-                    final_sc = sp_sc;
-                }
-            }
+            ww_arr[ib] = ww;
+            qq_arr[ib] = qq;
+            wq_arr[ib] = wq;
+            sc_arr[ib] = sc;
+            dirty[ib]  = 0;
         }
-        out[0] = final_sc;
+        out[0] = sc;
         const uint8_t * selectors = result->selectors;
         uint8_t codes[QK_ZNQ];
         // Each book is strictly increasing, so the selected level identifies its original code.
@@ -5978,13 +6163,43 @@ static void quantize_row_znq_local_impl(const float * x, void * vy, int64_t k, i
 
         znq_pack_codes(bits, codes, out + header);
     }
+    if (bits <= 2 && scale_mode != ZNQ_SCALE_LS) {
+        const int64_t nb = k / QK_ZNQ;
+        znq_apply_row_gain_cpu(nb, ww_arr, qq_arr, wq_arr, sc_arr, dirty, scale_mode, cands);
+        for (int64_t ib = 0; ib < nb; ++ib) {
+            if (dirty[ib]) {
+                y[stride * ib] = sc_arr[ib];
+            }
+        }
+    }
 }
 
 static void quantize_row_znq_local(const float * x, void * vy, int64_t k, int group, int bits, int sbits, const float * importance) {
     const int8_t * values = znq_local_values(group, bits, sbits);
     int8_t nearest[512 * 16];
     znq_local_init(1 << sbits, 1 << bits, values, nearest);
-    quantize_row_znq_local_impl(x, vy, k, group, bits, sbits, importance, values, nearest);
+    const int64_t nb     = k / QK_ZNQ;
+    const int scale_mode = (bits <= 2) ? znq_get_scale_mode() : ZNQ_SCALE_LS;
+    double * row_dbl = NULL;
+    uint8_t * row_u8 = NULL;
+    struct znq_step_cand * cands = NULL;
+    if (bits <= 2 && scale_mode != ZNQ_SCALE_LS) {
+        row_dbl = (double *) malloc((size_t) (3 * nb) * sizeof(double));
+        row_u8  = (uint8_t *) malloc((size_t) (2 * nb));
+        cands   = (struct znq_step_cand *) malloc((size_t) nb * sizeof(struct znq_step_cand));
+        GGML_ASSERT(row_dbl && row_u8 && cands);
+    }
+    quantize_row_znq_local_impl(x, vy, k, group, bits, sbits, importance, values, nearest,
+            scale_mode,
+            row_dbl ? row_dbl          : NULL,
+            row_dbl ? row_dbl + nb     : NULL,
+            row_dbl ? row_dbl + 2 * nb : NULL,
+            row_u8  ? row_u8           : NULL,
+            row_u8  ? row_u8 + nb      : NULL,
+            cands);
+    free(cands);
+    free(row_u8);
+    free(row_dbl);
 }
 
 static void dequantize_row_znq_local(const void * vx, float * y, int64_t k, int group, int bits, int sbits) {
@@ -6020,9 +6235,30 @@ static size_t quantize_znq_local(const float * GGML_RESTRICT src, void * GGML_RE
     int8_t nearest[512 * 16];
     znq_local_init(1 << sbits, 1 << bits, values, nearest);
 
-    for (int64_t row = 0; row < nrow; ++row) {
-        quantize_row_znq_local_impl(src + row * n_per_row, (uint8_t *) dst + row * row_size, n_per_row, group, bits, sbits, imatrix, values, nearest);
+    const int64_t nb     = n_per_row / QK_ZNQ;
+    const int scale_mode = (bits <= 2) ? znq_get_scale_mode() : ZNQ_SCALE_LS;
+    double * row_dbl = NULL;
+    uint8_t * row_u8 = NULL;
+    struct znq_step_cand * cands = NULL;
+    if (bits <= 2 && scale_mode != ZNQ_SCALE_LS) {
+        row_dbl = (double *) malloc((size_t) (3 * nb) * sizeof(double));
+        row_u8  = (uint8_t *) malloc((size_t) (2 * nb));
+        cands   = (struct znq_step_cand *) malloc((size_t) nb * sizeof(struct znq_step_cand));
+        GGML_ASSERT(row_dbl && row_u8 && cands);
     }
+    for (int64_t row = 0; row < nrow; ++row) {
+        quantize_row_znq_local_impl(src + row * n_per_row, (uint8_t *) dst + row * row_size, n_per_row, group, bits, sbits, imatrix, values, nearest,
+                scale_mode,
+                row_dbl ? row_dbl          : NULL,
+                row_dbl ? row_dbl + nb     : NULL,
+                row_dbl ? row_dbl + 2 * nb : NULL,
+                row_u8  ? row_u8           : NULL,
+                row_u8  ? row_u8 + nb      : NULL,
+                cands);
+    }
+    free(cands);
+    free(row_u8);
+    free(row_dbl);
 
     return nrow * row_size;
 }
@@ -6734,6 +6970,15 @@ static bool znq_hessian_quantize_impl(
         znq_spd_invert(r, tmp_mat, m_block + (size_t) ib * rr, chol_l);
     }
 
+    const int scale_mode = (bits <= 2) ? znq_get_scale_mode() : ZNQ_SCALE_LS;
+    double * gain_dbl = NULL;
+    struct znq_step_cand * gain_cands = NULL;
+    if (bits <= 2 && scale_mode != ZNQ_SCALE_LS) {
+        gain_dbl   = (double *) malloc((size_t) (3 * nb) * sizeof(double));
+        gain_cands = (struct znq_step_cand *) malloc((size_t) nb * sizeof(struct znq_step_cand));
+        GGML_ASSERT(gain_dbl && gain_cands);
+    }
+
     for (int64_t row = 0; row < nrows; ++row) {
         const float * x = src + row * n_per_row;
         uint8_t * y = (uint8_t *) dst + (size_t) row * row_size;
@@ -7011,13 +7256,15 @@ static bool znq_hessian_quantize_impl(
             }
         }
 
-        // Stage 3b: Signal-preserving scale restoration for low-bit ZNQ (bits <= 2).
-        // Least-squares d_LS = <w,q>_H / <q,q>_H attenuates signal gain by cos^2(theta) = 1 - NMSE,
-        // which compounds across deep SwiGLU MoE layers; d_SP = <w,w>_H / <w,q>_H restores exact unbiased signal gain.
-        if (bits <= 2) {
+        // Stage 3b: Signal/norm restoration for low-bit ZNQ (bits <= 2).
+        if (bits <= 2 && scale_mode != ZNQ_SCALE_LS) {
+            double * ww_arr = gain_dbl;
+            double * qq_arr = gain_dbl + nb;
+            double * wq_arr = gain_dbl + 2 * nb;
             for (int64_t ib = 0; ib < nb; ++ib) {
-                uint8_t sc = sc_arr[ib];
+                const uint8_t sc = sc_arr[ib];
                 if (sc == 0) {
+                    ww_arr[ib] = qq_arr[ib] = wq_arr[ib] = 0.0;
                     continue;
                 }
                 const uint8_t * sel_row = selectors + ib * 8;
@@ -7031,16 +7278,11 @@ static bool znq_hessian_quantize_impl(
                     qq += wj * qj * qj;
                     wq += wj * xj * qj;
                 }
-                if (wq > 0.0 && qq > 0.0 && ww > 0.0) {
-                    const double d_ls = wq / qq;
-                    const double d_sp = ww / wq;
-                    const uint8_t sp_sc = znq_fp32_to_ufp8(d_sp < 1.20 * d_ls ? d_sp : 1.20 * d_ls);
-                    if (sp_sc > sc) {
-                        sc_arr[ib] = sp_sc;
-                        dirty[ib] = 1;
-                    }
-                }
+                ww_arr[ib] = ww;
+                qq_arr[ib] = qq;
+                wq_arr[ib] = wq;
             }
+            znq_apply_row_gain_cpu(nb, ww_arr, qq_arr, wq_arr, sc_arr, dirty, scale_mode, gain_cands);
         }
 
         // Stage 4: Pack modified blocks back to dst.
@@ -7052,6 +7294,8 @@ static bool znq_hessian_quantize_impl(
         }
     }
 
+    free(gain_cands);
+    free(gain_dbl);
     free(u8_buf);
     free(flt_buf);
     free(dbl_buf);

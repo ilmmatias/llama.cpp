@@ -22,11 +22,12 @@ bool llama_quantize_znq_hip(
         const float * cov_factors,
         int32_t       cov_rank,
         int           nthread,
-        size_t      * out_size);
+        size_t      * out_size,
+        bool          allow_scale_restore = true);
 #else
 static inline bool llama_quantize_znq_hip(
         ggml_type, const float *, void *, int64_t, int64_t, int64_t, int64_t,
-        const float *, const float *, int32_t, int, size_t *) {
+        const float *, const float *, int32_t, int, size_t *, bool = true) {
     return false;
 }
 #endif

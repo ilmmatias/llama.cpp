@@ -5,6 +5,12 @@
 #include "llama-quant.h"
 #include "llama-quant-hip.h"
 
+extern "C" {
+bool ggml_znq_get_spec(enum ggml_type type, int * group, int * bits, int * sbits, const int8_t ** values);
+int  ggml_znq_get_scale_mode(void);
+void ggml_znq_set_scale_mode_override(int mode);
+}
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -150,6 +156,30 @@ static bool tensor_is_expert(const std::string & tensor_name) {
     return tensor_name.find("_exps.")   != std::string::npos ||
            tensor_name.find("_chexps.") != std::string::npos;
 }
+
+static int tensor_get_block_index(const std::string & tensor_name) {
+    if (tensor_name.compare(0, 4, "blk.") != 0) { return -1; }
+    const size_t dot = tensor_name.find(".", 4);
+    if (dot == std::string::npos || dot == 4 || dot - 4 > 8) { return -1; }
+    const size_t bad = tensor_name.find_first_not_of("0123456789", 4);
+    if (bad != std::string::npos && bad < dot) { return -1; }
+    return std::stoi(tensor_name.substr(4, dot - 4));
+}
+
+static bool tensor_is_ffn_down_expert(const std::string & tensor_name) {
+    return tensor_name.find(".ffn_down_exps.weight")   != std::string::npos ||
+           tensor_name.find(".ffn_down_chexps.weight") != std::string::npos;
+}
+
+struct znq_scale_mode_guard {
+    bool active = false;
+    explicit znq_scale_mode_guard(bool disable_gain) : active(disable_gain) {
+        if (active) { ggml_znq_set_scale_mode_override(0); }
+    }
+    ~znq_scale_mode_guard() {
+        if (active) { ggml_znq_set_scale_mode_override(-1); }
+    }
+};
 
 // check if category is for attention-v-like tensors (more sensitive to quantization)
 static bool category_is_attn_v(const tensor_category cat) {
@@ -854,7 +884,8 @@ static size_t llama_tensor_quantize_impl(ggml_type new_type,
     const float * cov_factors,
     int32_t cov_rank,
     std::vector<std::thread> & workers,
-    const int nthread
+    const int nthread,
+    const bool allow_scale_restore = true
 ) {
     const size_t row_size = ggml_row_size(new_type, n_per_row);
 
@@ -862,7 +893,7 @@ static size_t llama_tensor_quantize_impl(ggml_type new_type,
         size_t gpu_size = 0;
         if (llama_quantize_znq_hip(
                 new_type, f32_data, new_data, first_row, nrows, nrows_per_expert, n_per_row,
-                imatrix, cov_factors, cov_rank, nthread, &gpu_size)) {
+                imatrix, cov_factors, cov_rank, nthread, &gpu_size, allow_scale_restore)) {
             if (!ggml_validate_row_data(new_type, new_data, gpu_size)) {
                 throw std::runtime_error("quantized data validation failed");
             }
@@ -3650,7 +3681,20 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
 
     // compute tensor metadata once and cache it
     std::vector<tensor_metadata> metadata(tensors.size());
-    for (size_t i = 0; i < tensors.size(); ++i) { metadata[i].name = ggml_get_name(tensors[i]->tensor); }
+    std::unordered_set<int> routed_norm_blocks;
+    for (size_t i = 0; i < tensors.size(); ++i) {
+        metadata[i].name = ggml_get_name(tensors[i]->tensor);
+        if (metadata[i].name.find(".ffn_routed_norm.") != std::string::npos) {
+            const int blk = tensor_get_block_index(metadata[i].name);
+            if (blk >= 0) { routed_norm_blocks.insert(blk); }
+        }
+    }
+    const char * env_force_routed = std::getenv("LLAMA_QUANTIZE_ZNQ_FORCE_ROUTED_GAIN");
+    const bool force_routed_gain = env_force_routed && env_force_routed[0] != 0 && std::strcmp(env_force_routed, "0") != 0;
+    if (!routed_norm_blocks.empty()) {
+        LLAMA_LOG_INFO("%s: detected ffn_routed_norm in %zu blocks (auto-skipping ZNQ nm/sp gain restoration on their ffn_down_exps%s)\n",
+            __func__, routed_norm_blocks.size(), force_routed_gain ? " - OVERRIDDEN by LLAMA_QUANTIZE_ZNQ_FORCE_ROUTED_GAIN" : "");
+    }
 
     // initialize quantization state counters and metadata categories
     init_quantize_state_counters(qs, metadata);
@@ -4041,6 +4085,21 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
                 }
 
                 LLAMA_LOG_INFO("converting to %7s ", ggml_type_name(new_type));
+                const int blk_idx = tensor_get_block_index(tm.name);
+                const int cur_scale_mode = ggml_znq_get_scale_mode();
+                int z_grp = 0, z_bits = 0, z_sbits = 0;
+                const int8_t * z_vals = nullptr;
+                const bool is_znq_lowbit = ggml_znq_get_spec(new_type, &z_grp, &z_bits, &z_sbits, &z_vals) && z_bits <= 2;
+                const bool allow_scale_restore = !(
+                    !force_routed_gain &&
+                    is_znq_lowbit &&
+                    (cur_scale_mode == 1 || cur_scale_mode == 2) &&
+                    tensor_is_ffn_down_expert(tm.name) &&
+                    blk_idx >= 0 &&
+                    routed_norm_blocks.count(blk_idx) > 0);
+                if (!allow_scale_restore) {
+                    LLAMA_LOG_INFO("(routed_norm: scale=ls) ");
+                }
                 fflush(stdout);
 
                 const int64_t n_per_row = tensor->ne[0];
@@ -4058,6 +4117,7 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
                 const int64_t chunk_size = (n_per_row >= min_chunk_size ? n_per_row : n_per_row * ((min_chunk_size + n_per_row - 1)/n_per_row));
 
                 // process rows across all experts in one pass to keep all threads busy
+                znq_scale_mode_guard scale_guard(!allow_scale_restore);
                 new_size = 0;
                 for (int64_t ir = 0; ir < nrows_total; ir += nrows_slab) {
                     const int64_t nrows_cur = std::min(nrows_slab, nrows_total - ir);
@@ -4083,7 +4143,7 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
                     const int64_t nchunk = (nelements_cur + chunk_size - 1)/chunk_size;
                     const int64_t nthread_use = nthread > 1 ? std::max((int64_t)1, std::min((int64_t)nthread, nchunk)) : 1;
 
-                    const size_t size_cur = llama_tensor_quantize_impl(new_type, f32_data, work.data(), chunk_size, ir, nrows_cur, nrows_per_expert, n_per_row, imatrix, activations, cov_factors, cov_rank, workers, nthread_use);
+                    const size_t size_cur = llama_tensor_quantize_impl(new_type, f32_data, work.data(), chunk_size, ir, nrows_cur, nrows_per_expert, n_per_row, imatrix, activations, cov_factors, cov_rank, workers, nthread_use, allow_scale_restore);
 
                     fout.write((const char *) work.data(), size_cur);
                     new_size += size_cur;

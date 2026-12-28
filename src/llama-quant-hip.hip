@@ -29,6 +29,7 @@
 
 extern "C" bool ggml_znq_get_spec(
         enum ggml_type type, int * group, int * bits, int * sbits, const int8_t ** values);
+extern "C" int ggml_znq_get_scale_mode(void);
 
 #include <algorithm>
 #include <chrono>
@@ -463,6 +464,42 @@ __device__ __forceinline__ void znq_unpack_block_32(
     code_out = (uint8_t) (v & ((1u << bits) - 1u));
 }
 
+static int znq_get_scale_mode_host() {
+    return ggml_znq_get_scale_mode();
+}
+
+__device__ __forceinline__ void znq_block_moments_32(
+        int lane,
+        const uint8_t * blk,
+        const float   * x_row,
+        const float   * h_diag,
+        int64_t ib,
+        int group, int bits, int sbits, int header, int nlevels,
+        const int8_t * __restrict__ s_values,
+        uint8_t & sc_out,
+        float   & ww_out,
+        float   & qq_out,
+        float   & wq_out) {
+    const uint8_t sc = (uint8_t) shfl32_i(lane == 0 ? (int) (*(const volatile uint8_t *) blk) : 0, 0);
+    sc_out = sc;
+    if (sc == 0) {
+        ww_out = qq_out = wq_out = 0.0f;
+        return;
+    }
+    uint8_t unused_sc;
+    int     sel_j;
+    uint8_t code_j;
+    znq_unpack_block_32(lane, blk, group, bits, sbits, header, unused_sc, sel_j, code_j);
+
+    const int64_t k  = ib * ZNQ_QK + lane;
+    const float   wj = h_diag[k];
+    const float   xj = x_row[k];
+    const float   qj = (float) s_values[sel_j * nlevels + code_j];
+    ww_out = warp32_sum(wj * xj * xj);
+    qq_out = warp32_sum(wj * qj * qj);
+    wq_out = warp32_sum(wj * xj * qj);
+}
+
 // ---------------------------------------------------------------------------
 // Main GPU Kernel: 1 workgroup (256 threads) = 8 independent 32-lane rows.
 // Templated on HasHi (r > 32) and ExactR32 (r == 32) to eliminate dead registers
@@ -490,7 +527,7 @@ void k_znq_hessian_quantize(
         int64_t nb,
         int32_t r_arg,
         int group, int bits, int sbits,
-        int header, int block_size, size_t row_size) {
+        int header, int block_size, size_t row_size, int scale_mode) {
     // Load lookup tables into LDS once per workgroup (shared by all 8 rows)
     __shared__ alignas(16) int8_t s_nearest[512 * 16];
     __shared__ int8_t s_values[16 * 128];
@@ -858,32 +895,144 @@ void k_znq_hessian_quantize(
     }
 
     // =========================================================================
-    // Stage 3b: Signal-preserving scale restoration for low-bit ZNQ (bits <= 2)
+    // Stage 3b: Signal/norm restoration for low-bit ZNQ (bits <= 2)
+    //   scale_mode: 0 = ls (off), 1 = row nm, 2 = row sp, 3 = legacy per-block sp
     // =========================================================================
-    if (bits <= 2) {
+    if (bits <= 2 && scale_mode == 3) {
         for (int64_t ib = 0; ib < nb; ++ib) {
             uint8_t * blk = y_row + (size_t) ib * (size_t) block_size;
             uint8_t sc;
-            int     sel_j;
-            uint8_t code_j;
-            znq_unpack_block_32(lane, blk, group, bits, sbits, header, sc, sel_j, code_j);
+            float   ww, qq, wq;
+            znq_block_moments_32(lane, blk, x_row, h_diag, ib, group, bits, sbits, header, nlevels, s_values,
+                    sc, ww, qq, wq);
             if (sc == 0) { continue; }
-
-            const int64_t k  = ib * ZNQ_QK + lane;
-            const float   wj = h_diag[k];
-            const float   xj = x_row[k];
-            const float   qj = (float) s_values[sel_j * nlevels + code_j];
-            const float   ww = warp32_sum(wj * xj * xj);
-            const float   qq = warp32_sum(wj * qj * qj);
-            const float   wq = warp32_sum(wj * xj * qj);
             if (lane == 0 && wq > 0.0f && qq > 0.0f && ww > 0.0f) {
                 const float   d_ls  = wq / qq;
                 const float   d_sp  = ww / wq;
                 const uint8_t sp_sc = znq_fp32_to_ufp8_dev(d_sp < 1.20f * d_ls ? d_sp : 1.20f * d_ls);
                 if (sp_sc > sc) {
-                    blk[0] = sp_sc;
+                    *(volatile uint8_t *) blk = sp_sc;
                 }
             }
+        }
+    } else if (bits <= 2 && (scale_mode == 1 || scale_mode == 2)) {
+        const bool is_sp = (scale_mode == 2);
+        float goal = 0.0f;
+
+        for (int round = 0; round < 2; ++round) {
+            float row_ww   = 0.0f;
+            float cur_base = 0.0f;
+            float all_gain = 0.0f;
+            float row_ee0  = 0.0f;
+            float row_we0  = 0.0f;
+
+            for (int64_t ib = 0; ib < nb; ++ib) {
+                uint8_t sc;
+                float   ww, qq, wq;
+                znq_block_moments_32(lane, y_row + (size_t) ib * (size_t) block_size,
+                        x_row, h_diag, ib, group, bits, sbits, header, nlevels, s_values,
+                        sc, ww, qq, wq);
+                if (sc == 0) { continue; }
+                const float d  = znq_ufp8_to_fp32_dev(sc);
+                const float ee = d * d * qq;
+                const float we = d * wq;
+                row_ww   += ww;
+                row_ee0  += ee;
+                row_we0  += we;
+                cur_base += is_sp ? we : ee;
+
+                if (sc == 255 || !(wq > 0.0f && qq > 0.0f)) { continue; }
+                const float d_next = znq_ufp8_to_fp32_dev((uint8_t) (sc + 1));
+                const float d_ls   = wq / qq;
+                if (!(d_ls > 0.0f) || d_next > 1.20f * d_ls) { continue; }
+                const float dgain = is_sp ? ((d_next - d) * wq) : ((d_next * d_next - d * d) * qq);
+                if (isfinite(dgain) && dgain > 0.0f) {
+                    all_gain += dgain;
+                }
+            }
+
+            if (round == 0) {
+                if (!(row_ww > 0.0f && row_ee0 > 0.0f && row_we0 > 0.0f)) { break; }
+                goal = is_sp ? fminf(row_ww, 1.20f * row_we0) : fminf(row_ww, 1.44f * row_ee0);
+            }
+            if (cur_base >= goal || all_gain <= 0.0f) {
+                break;
+            }
+
+            if (cur_base + all_gain <= goal) {
+                for (int64_t ib = 0; ib < nb; ++ib) {
+                    uint8_t * blk = y_row + (size_t) ib * (size_t) block_size;
+                    uint8_t sc;
+                    float   ww, qq, wq;
+                    znq_block_moments_32(lane, blk, x_row, h_diag, ib, group, bits, sbits, header, nlevels, s_values,
+                            sc, ww, qq, wq);
+                    if (sc == 0 || sc == 255 || !(wq > 0.0f && qq > 0.0f)) { continue; }
+                    const float d_next = znq_ufp8_to_fp32_dev((uint8_t) (sc + 1));
+                    const float d_ls   = wq / qq;
+                    if (lane == 0 && d_ls > 0.0f && d_next <= 1.20f * d_ls) {
+                        *(volatile uint8_t *) blk = (uint8_t) (sc + 1);
+                    }
+                }
+                continue;
+            }
+
+            float lo     = 0.0f;
+            float hi     = 2.401f;
+            float cur_lo = cur_base;
+            for (int it = 0; it < 12; ++it) {
+                const float mid = 0.5f * (lo + hi);
+                float s = cur_base;
+                for (int64_t ib = 0; ib < nb; ++ib) {
+                    uint8_t sc;
+                    float   ww, qq, wq;
+                    znq_block_moments_32(lane, y_row + (size_t) ib * (size_t) block_size,
+                            x_row, h_diag, ib, group, bits, sbits, header, nlevels, s_values,
+                            sc, ww, qq, wq);
+                    if (sc == 0 || sc == 255 || !(wq > 0.0f && qq > 0.0f)) { continue; }
+                    const float d      = znq_ufp8_to_fp32_dev(sc);
+                    const float d_next = znq_ufp8_to_fp32_dev((uint8_t) (sc + 1));
+                    const float d_ls   = wq / qq;
+                    if (!(d_ls > 0.0f) || d_next > 1.20f * d_ls) { continue; }
+                    const float ratio = (d + d_next) / d_ls;
+                    if (isfinite(ratio) && ratio <= mid) {
+                        const float dgain = is_sp ? ((d_next - d) * wq) : ((d_next * d_next - d * d) * qq);
+                        if (isfinite(dgain) && dgain > 0.0f) {
+                            s += dgain;
+                        }
+                    }
+                }
+                if (s < goal) {
+                    lo     = mid;
+                    cur_lo = s;
+                } else {
+                    hi = mid;
+                }
+            }
+
+            float acc = cur_lo;
+            for (int64_t ib = 0; ib < nb; ++ib) {
+                uint8_t * blk = y_row + (size_t) ib * (size_t) block_size;
+                uint8_t sc;
+                float   ww, qq, wq;
+                znq_block_moments_32(lane, blk, x_row, h_diag, ib, group, bits, sbits, header, nlevels, s_values,
+                        sc, ww, qq, wq);
+                if (sc == 0 || sc == 255 || !(wq > 0.0f && qq > 0.0f)) { continue; }
+                const float d      = znq_ufp8_to_fp32_dev(sc);
+                const float d_next = znq_ufp8_to_fp32_dev((uint8_t) (sc + 1));
+                const float d_ls   = wq / qq;
+                if (!(d_ls > 0.0f) || d_next > 1.20f * d_ls) { continue; }
+                const float ratio = (d + d_next) / d_ls;
+                if (!isfinite(ratio)) { continue; }
+                const float dgain = is_sp ? ((d_next - d) * wq) : ((d_next * d_next - d * d) * qq);
+                if (!isfinite(dgain) || !(dgain > 0.0f)) { continue; }
+                if (ratio <= lo) {
+                    if (lane == 0) { *(volatile uint8_t *) blk = (uint8_t) (sc + 1); }
+                } else if (ratio <= hi && acc + 0.5f * dgain < goal) {
+                    if (lane == 0) { *(volatile uint8_t *) blk = (uint8_t) (sc + 1); }
+                    acc += dgain;
+                }
+            }
+            break;
         }
     }
 }
@@ -895,25 +1044,25 @@ static inline void launch_znq_hessian_quantize(
         const float * d_uu, const float * d_u, const float * d_ut, const float * d_m, const float * d_a,
         const int8_t * d_values, const int8_t * d_nearest,
         int64_t batch_rows, int64_t n_per_row, int64_t nb, int32_t r,
-        int group, int bits, int sbits, int header, int block_size, size_t row_size) {
+        int group, int bits, int sbits, int header, int block_size, size_t row_size, int scale_mode) {
     if (r == 32) {
         hipLaunchKernelGGL(
                 (k_znq_hessian_quantize<false, true>),
                 dim3(grid_x, 1, 1), dim3(ZNQ_BLOCK_THREADS, 1, 1), 0, stream,
                 d_src, d_dst, d_row_to_exp, d_ve, d_iv, d_hd, d_ih, d_uu, d_u, d_ut, d_m, d_a,
-                d_values, d_nearest, batch_rows, n_per_row, nb, r, group, bits, sbits, header, block_size, row_size);
+                d_values, d_nearest, batch_rows, n_per_row, nb, r, group, bits, sbits, header, block_size, row_size, scale_mode);
     } else if (r < 32) {
         hipLaunchKernelGGL(
                 (k_znq_hessian_quantize<false, false>),
                 dim3(grid_x, 1, 1), dim3(ZNQ_BLOCK_THREADS, 1, 1), 0, stream,
                 d_src, d_dst, d_row_to_exp, d_ve, d_iv, d_hd, d_ih, d_uu, d_u, d_ut, d_m, d_a,
-                d_values, d_nearest, batch_rows, n_per_row, nb, r, group, bits, sbits, header, block_size, row_size);
+                d_values, d_nearest, batch_rows, n_per_row, nb, r, group, bits, sbits, header, block_size, row_size, scale_mode);
     } else {
         hipLaunchKernelGGL(
                 (k_znq_hessian_quantize<true, false>),
                 dim3(grid_x, 1, 1), dim3(ZNQ_BLOCK_THREADS, 1, 1), 0, stream,
                 d_src, d_dst, d_row_to_exp, d_ve, d_iv, d_hd, d_ih, d_uu, d_u, d_ut, d_m, d_a,
-                d_values, d_nearest, batch_rows, n_per_row, nb, r, group, bits, sbits, header, block_size, row_size);
+                d_values, d_nearest, batch_rows, n_per_row, nb, r, group, bits, sbits, header, block_size, row_size, scale_mode);
     }
 }
 
@@ -1301,7 +1450,8 @@ bool llama_quantize_znq_hip(
         const float * cov_factors,
         int32_t       cov_rank,
         int           nthread,
-        size_t      * out_size) {
+        size_t      * out_size,
+        bool          allow_scale_restore) {
     if (!f32_data || !new_data || !imatrix || !cov_factors || cov_rank <= 0 || nrows <= 0 || n_per_row <= 0 || (n_per_row % ZNQ_QK) != 0) {
         return false;
     }
@@ -1327,6 +1477,7 @@ bool llama_quantize_znq_hip(
     const int     nbooks     = 1 << sbits;
     const int     nlevels    = 1 << bits;
     const size_t  rr         = (size_t) r * (size_t) r;
+    const int     scale_mode = (bits <= 2 && allow_scale_restore) ? znq_get_scale_mode_host() : 0;
 
     int8_t h_nearest[512 * 16];
     znq_local_init_host(nbooks, nlevels, values, h_nearest);
@@ -1421,7 +1572,7 @@ bool llama_quantize_znq_hip(
                     dv.d_exp_flt + off_ih, dv.d_exp_flt + off_uu, dv.d_exp_flt + off_u,
                     dv.d_exp_flt + off_ut, dv.d_exp_flt + off_m,  dv.d_exp_flt + off_a,
                     dv.d_values, dv.d_nearest,
-                    nr, n_per_row, nb, r, group, bits, sbits, header, block_size, row_size);
+                    nr, n_per_row, nb, r, group, bits, sbits, header, block_size, row_size, scale_mode);
             if (!hip_ok(hipMemcpyAsync((uint8_t *) new_data + (size_t) r0 * row_size, dv.d_dst, dst_bytes, hipMemcpyDeviceToHost, dv.stream), "D2H dst") ||
                 !hip_ok(hipStreamSynchronize(dv.stream), "sync dense multi-gpu")) {
                 return;
@@ -1580,7 +1731,7 @@ bool llama_quantize_znq_hip(
                         dv.d_exp_flt + off_ih, dv.d_exp_flt + off_uu, dv.d_exp_flt + off_u,
                         dv.d_exp_flt + off_ut, dv.d_exp_flt + off_m,  dv.d_exp_flt + off_a,
                         dv.d_values, dv.d_nearest,
-                        batch_rows, n_per_row, nb, r, group, bits, sbits, header, block_size, row_size);
+                        batch_rows, n_per_row, nb, r, group, bits, sbits, header, block_size, row_size, scale_mode);
                 if (prof) { (void) hipStreamSynchronize(dv.stream); prof_kern[g] += now_ms() - tk0; }
 
                 const double td0 = prof ? now_ms() : 0.0;
@@ -1632,7 +1783,7 @@ bool llama_quantize_znq_hip(
 
 bool llama_quantize_znq_hip(
         ggml_type, const float *, void *, int64_t, int64_t, int64_t, int64_t,
-        const float *, const float *, int32_t, int, size_t *) {
+        const float *, const float *, int32_t, int, size_t *, bool) {
     return false;
 }
 
