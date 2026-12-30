@@ -3365,6 +3365,20 @@ uint32_t llama_context::graph_max_nodes() const {
         res += 16u*model.hparams.n_layer_all;
     }
 
+    // NemoChonk's build_indexer_top_k chunks prefill queries down to tiles of 8 when n_kv > indexer_top_k
+    // (up to 6 tensors per chunk per indexer layer), which can exceed the static per-tensor estimate at long contexts.
+    if (model.arch == LLM_ARCH_NEMOCHONK && model.hparams.indexer_top_k > 0) {
+        uint32_t n_idx_layers = 0;
+        for (uint32_t il = 0; il < model.hparams.n_layer_all; ++il) {
+            if (!model.hparams.is_recr(il) && model.hparams.n_head_kv(il) > 0) {
+                ++n_idx_layers;
+            }
+        }
+        const uint32_t n_tokens_max = std::min(cparams.n_ctx, cparams.n_ubatch);
+        const uint32_t n_chunks_max = (n_tokens_max + 7u) / 8u;
+        res += n_idx_layers * n_chunks_max * 8u;
+    }
+
     // every sampler builds n_outputs_max_per_seq chains, see llm_graph_context::build_sampling
     for (const auto & [seq_id, sampler] : sampling.samplers) {
         res += llama_sampler_backend_n_nodes(sampler) * cparams.n_outputs_max_per_seq;
