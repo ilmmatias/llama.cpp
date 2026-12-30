@@ -1202,11 +1202,16 @@ void llama_context::sched_reserve() {
         switch (model.arch) {
             case LLM_ARCH_KIMI_LINEAR:
             case LLM_ARCH_MINIMAX_01:
-            case LLM_ARCH_NEMOCHONK:
                 // [TAG_RESERVE_DIAG_DECAY]
-                // single-sequence prefill can need a larger compute buffer than `n_seqs > 1`
-                // (e.g. `inp_diag_decay` scaling with `n_seq_tokens^2`, or NemoChonk GDP + indexer)
+                // the `inp_diag_decay` tensor size scales with `n_seq_tokens^2` which
+                // makes `n_seqs == 1` use more memory for the compute graph compared to `n_seqs > 1`
                 gf = graph_reserve(n_tokens, 1,      n_outputs_pp, mctx.get(), model.no_alloc(), sizes_alt);
+                break;
+            case LLM_ARCH_NEMOCHONK:
+                // single-sequence prefill can need a larger compute buffer (GDP + indexer),
+                // but with a non-unified multi-stream KV cache init_full() has keys->ne[3] == n_seqs
+                // so reserving with n_seqs == 1 would mismatch the compact mask and indexer shapes
+                gf = graph_reserve(n_tokens, cparams.kv_unified ? 1 : n_seqs, n_outputs_pp, mctx.get(), model.no_alloc(), sizes_alt);
                 break;
             default:
                 gf = graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get(), model.no_alloc(), sizes_alt);
