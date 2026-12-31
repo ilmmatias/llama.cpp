@@ -417,6 +417,17 @@ bool ggml_vec_dot_znq_q8_0_4_generic(enum ggml_type type, int n, float * GGML_RE
     return false;
 }
 
+bool ggml_vec_dot_znq_q8_0_ptrs_generic(enum ggml_type type, int n, float * GGML_RESTRICT s,
+        const void * GGML_RESTRICT vx, const void * const * vy_ptrs, int ncols) {
+    UNUSED(type);
+    UNUSED(n);
+    UNUSED(s);
+    UNUSED(vx);
+    UNUSED(vy_ptrs);
+    UNUSED(ncols);
+    return false;
+}
+
 static inline float znq_cpu_ufp8_to_fp32(uint8_t code) {
     const uint32_t e = code >> 3;
     const uint32_t m = code & 7u;

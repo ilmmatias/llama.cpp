@@ -506,9 +506,14 @@ bool ggml_cuda_should_use_mmvq(enum ggml_type type, int cc, int64_t ne11) {
         }
     }
     if (GGML_CUDA_CC_IS_RDNA2(cc)) {
-        switch (type) { // tuned on Radeon RX 6600M (gfx1032)
+        switch (type) { // tuned on Radeon RX 6600M (gfx1032) and RX 6750 XT (gfx1031)
             case GGML_TYPE_Q4_K:
+            case GGML_TYPE_Q8_0:
+                return ne11 <= 4;
+            case GGML_TYPE_Q6_K:
+                return ne11 <= 5;
             case GGML_TYPE_Q5_K:
+            case GGML_TYPE_MXFP4:
                 return ne11 <= 6;
             default:
                 return ne11 <= MMVQ_MAX_BATCH_SIZE;
@@ -911,7 +916,7 @@ static __global__ void mul_mat_vec_q(
     constexpr int nwarps = rows_per_warp > 1 ? 1 : calc_nwarps(type, ncols_dst, table_id, small_k, halve_iters);
     constexpr int rows_per_thread = rows_per_warp > 1 ? 1 : rows_override ? rows_override : calc_rows_per_block(type, ncols_dst, table_id, small_k, nwarps);
     constexpr int warp_size = ggml_cuda_get_physical_warp_size() / rows_per_warp;
-    static_assert(rows_per_warp == 1 || (nwarps == 1 && ncols_dst == 1), "subgroup rows require one physical wave and one column");
+    static_assert(rows_per_warp == 1 || nwarps == 1, "subgroup rows require one physical wave");
     static_assert(rows_per_warp == 1 || (znq_bits_cuda(type) != 0 && qi % vdr == 0 && warp_size >= qi/vdr), "subgroups must cover a complete ZNQ block");
 
     // a gate costs a second dot product and reduction buffer per column, so wider kernels fuse only the epilogue
@@ -1707,13 +1712,27 @@ void mul_mat_vec_q_switch_ncols_dst(
         // Short rows leave at least half a wave idle. Four subgroups share the wave across rows.
         constexpr int subgroups = 4;
         const int dense_blocks_per_iter = dense_vdr * warp_size / qi;
-        if (dense_rdna2 && nrows_x >= 1024 && blocks_per_row_x <= dense_blocks_per_iter / 2) {
-            const auto dims = calc_launch_params<type>(1, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id, false, false, subgroups, true);
+        const bool dense_short_rdna2 = table_id == MMVQ_PARAMETERS_RDNA2 && ncols_dst <= 8 && !has_ids && !fusion.shared_up;
+        if (dense_short_rdna2 && nrows_x >= 1024 && blocks_per_row_x <= dense_blocks_per_iter / 2) {
             constexpr int subgroup_vdr = type == GGML_TYPE_ZNQ6_M ? dense_vdr : 0;
-            mul_mat_vec_q_switch_fusion<type, 1, false, false, 0, subgroups, subgroup_vdr>(
-                vx, vy, ids, fusion, dst, type_dst, ncols_x, nrows_dst, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
-                channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst, sample_ratio_fd,
-                stride_sample_x, stride_sample_y, stride_sample_dst, dims.first, dims.second, 0, ids_stride, stream, nrows_x);
+            const auto launch_subgroup = [&](auto cols_tag) {
+                constexpr int c_cols = decltype(cols_tag)::value;
+                const auto dims = calc_launch_params<type>(c_cols, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id, false, false, subgroups, true);
+                mul_mat_vec_q_switch_fusion<type, c_cols, false, false, 0, subgroups, subgroup_vdr>(
+                    vx, vy, ids, fusion, dst, type_dst, ncols_x, nrows_dst, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
+                    channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst, sample_ratio_fd,
+                    stride_sample_x, stride_sample_y, stride_sample_dst, dims.first, dims.second, 0, ids_stride, stream, nrows_x);
+            };
+            switch (ncols_dst) {
+                case 1: launch_subgroup(std::integral_constant<int, 1>{}); break;
+                case 2: launch_subgroup(std::integral_constant<int, 2>{}); break;
+                case 3: launch_subgroup(std::integral_constant<int, 3>{}); break;
+                case 4: launch_subgroup(std::integral_constant<int, 4>{}); break;
+                case 5: launch_subgroup(std::integral_constant<int, 5>{}); break;
+                case 6: launch_subgroup(std::integral_constant<int, 6>{}); break;
+                case 7: launch_subgroup(std::integral_constant<int, 7>{}); break;
+                case 8: launch_subgroup(std::integral_constant<int, 8>{}); break;
+            }
             return;
         }
 
@@ -1862,6 +1881,17 @@ static __global__ void mul_mat_vec_q_glu_q8_1(
     const int id = route - token*routes_per_token;
     const int row_base = blockIdx.x * QK8_1;
     const int expert = ids[token*ids_stride + id];
+    if (expert < 0) {
+        if (warp == 0) {
+            const int64_t blocks_per_route = gridDim.x;
+            block_q8_1 & out = dst[(int64_t) route * blocks_per_route + blockIdx.x];
+            out.qs[lane] = 0;
+            if (lane == 0) {
+                out.ds = make_half2(0.0f, 0.0f);
+            }
+        }
+        return;
+    }
     const int blocks_per_row_x = ncols_x / qk;
     constexpr int blocks_per_iter = vdr * warp_size / qi;
 

@@ -82,14 +82,7 @@ static __host__ __device__ constexpr int znq_header_cuda() {
 }
 
 static __host__ __device__ constexpr int znq_lds_table_nbytes_cuda(ggml_type type) {
-#if defined(GGML_USE_HIP)
-    const int bits = znq_bits_cuda(type);
-    if (bits == 5 || bits == 6) {
-        return (1 << znq_selector_bits_cuda(type)) << bits;
-    }
-#else
     GGML_UNUSED(type);
-#endif
     return 0;
 }
 

@@ -613,7 +613,7 @@ template <ggml_type type, int J, bool fallback, int bits, bool has_fusion = fals
 
 #if defined(GGML_USE_HIP) && defined(RDNA2)
     // Decode a full block per lane to reuse codebooks/headers across quads without coalescing regressions.
-    constexpr bool decode_block = (bits == 4 && group >= 8) || (bits == 6 && group == 4);
+    constexpr bool decode_block = (bits == 4 && group >= 8) || (bits == 6);
 #else
     constexpr bool decode_block = false;
 #endif

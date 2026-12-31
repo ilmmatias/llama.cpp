@@ -2859,66 +2859,80 @@ private:
             layer.active_slots.clear();
             layer.active_route_positions.clear();
             size_t input_offset = 0;
-            for (int h = 1; h <= n_ids; ++h) {
-                const size_t bucket_end = (size_t) bucket_starts[(size_t) h] + (size_t) bucket_counts[(size_t) h];
-                for (size_t first = (size_t) bucket_starts[(size_t) h]; first < bucket_end;) {
-                    int batch_size = 1;
-                    while (batch_size < max_batch && first + 2 * (size_t) batch_size <= bucket_end) {
-                        batch_size *= 2;
-                    }
 
-                    const int padded_hits = h;
-                    expert_cache_template * t = nullptr;
-                    while (true) {
-                        t = get_template(padded_hits, batch_size);
-                        if (t != nullptr || batch_size == 1) {
-                            break;
-                        }
-                        batch_size /= 2;
-                    }
-                    if (t == nullptr) {
-                        return;
-                    }
-
-                    const size_t route_offset = layer.active_slots.size();
-                    for (int i = 0; i < batch_size; ++i) {
-                        const int64_t token = tokens[first + i];
-                        const auto * input_data = (const uint8_t *) op->src[1]->data + token * op->src[1]->nb[2];
-                        auto * packed = (uint8_t *) input_ptr + input_offset + i * t->input->nb[2];
-                        if (!projection) {
-                            if (t->input_q8) {
-                                pack_input_q8_1(input_data, op->src[1]->type, packed, input_dim);
-                            } else {
-                                pack_input_f32(input_data, op->src[1]->type, packed, input_dim);
-                            }
-                        }
-
-                        int hits = 0;
-                        int32_t pad_slot = -1;
-                        for (int id = 0; id < n_ids; ++id) {
-                            if (layer.active_ready_masks[(size_t) token] & (UINT64_C(1) << id)) {
-                                const size_t route = (size_t) token * ids->ne[0] + id;
-                                const int32_t slot = layer.active_route_slots[route];
-                                layer.active_slots.push_back(slot);
-                                layer.active_route_positions.push_back((int32_t) route);
-                                if (pad_slot < 0) {
-                                    pad_slot = slot;
-                                }
-                                if (projection) {
-                                    const auto * row = input_data + (id % op->src[1]->ne[1]) * op->src[1]->nb[1];
-                                    pack_input_f32(row, op->src[1]->type, packed + hits * t->input->nb[1], input_dim);
-                                }
-                                ++hits;
-                            }
-                        }
-
-                        GGML_ASSERT(hits == padded_hits && pad_slot >= 0);
-                    }
-
-                    layer.active_batches.push_back({ t, route_offset, input_offset });
-                    input_offset += GGML_PAD(ggml_nbytes(t->input), 64);
-                    first += batch_size;
+            // Pack tokens descending by hit count into power-of-2 batches padded with sentinel -1
+            // so a single decode step avoids launching one full graph per distinct hit count.
+            std::vector<int64_t> packed_tokens;
+            packed_tokens.reserve((size_t) total_hit_tokens);
+            for (int h = n_ids; h >= 1; --h) {
+                const size_t start = (size_t) bucket_starts[(size_t) h];
+                const size_t end   = start + (size_t) bucket_counts[(size_t) h];
+                for (size_t k = start; k < end; ++k) {
+                    packed_tokens.push_back(tokens[k]);
                 }
+            }
+
+            const size_t n_packed = packed_tokens.size();
+            for (size_t first = 0; first < n_packed;) {
+                int batch_size = 1;
+                while (batch_size < max_batch && first + 2 * (size_t) batch_size <= n_packed) {
+                    batch_size *= 2;
+                }
+
+                // packed_tokens is sorted descending by hit count, so first has the max hit count in the batch.
+                const int padded_hits = token_hits[(size_t) packed_tokens[first]];
+                expert_cache_template * t = nullptr;
+                while (true) {
+                    t = get_template(padded_hits, batch_size);
+                    if (t != nullptr || batch_size == 1) {
+                        break;
+                    }
+                    batch_size /= 2;
+                }
+                if (t == nullptr) {
+                    return;
+                }
+
+                const size_t route_offset = layer.active_slots.size();
+                for (int i = 0; i < batch_size; ++i) {
+                    const int64_t token = packed_tokens[first + i];
+                    const auto * input_data = (const uint8_t *) op->src[1]->data + token * op->src[1]->nb[2];
+                    auto * packed = (uint8_t *) input_ptr + input_offset + i * t->input->nb[2];
+                    if (!projection) {
+                        if (t->input_q8) {
+                            pack_input_q8_1(input_data, op->src[1]->type, packed, input_dim);
+                        } else {
+                            pack_input_f32(input_data, op->src[1]->type, packed, input_dim);
+                        }
+                    }
+
+                    int hits = 0;
+                    for (int id = 0; id < n_ids; ++id) {
+                        if (layer.active_ready_masks[(size_t) token] & (UINT64_C(1) << id)) {
+                            const size_t route = (size_t) token * ids->ne[0] + id;
+                            const int32_t slot = layer.active_route_slots[route];
+                            layer.active_slots.push_back(slot);
+                            layer.active_route_positions.push_back((int32_t) route);
+                            if (projection) {
+                                const auto * row = input_data + (id % op->src[1]->ne[1]) * op->src[1]->nb[1];
+                                pack_input_f32(row, op->src[1]->type, packed + hits * t->input->nb[1], input_dim);
+                            }
+                            ++hits;
+                        }
+                    }
+
+                    while (hits < padded_hits) {
+                        layer.active_slots.push_back(-1);
+                        layer.active_route_positions.push_back(-1);
+                        ++hits;
+                    }
+
+                    GGML_ASSERT(hits == padded_hits);
+                }
+
+                layer.active_batches.push_back({ t, route_offset, input_offset });
+                input_offset += GGML_PAD(ggml_nbytes(t->input), 64);
+                first += batch_size;
             }
         }
 
