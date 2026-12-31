@@ -1591,6 +1591,19 @@ static __device__ __forceinline__ float vec_dot_znq_q8_1_lds(
     const uint8_t * block = (const uint8_t *) vx + int64_t(kbx)*(znq_header_cuda<bits, group, selector_bits>() + 4*bits);
     int sum0 = 0;
     int sum1 = 0;
+#if defined(GGML_USE_HIP)
+    if constexpr (bits == 5 && group == 16 && (vdr == 4 || vdr == 8)) {
+#pragma unroll
+        for (int h = 0; h < vdr; h += 4) {
+            int qs[4];
+            znq5_decode_4quads_g16_cuda<group, selector_bits>(block, iqs + h, qs);
+            sum0 = ggml_cuda_dp4a(qs[0], get_int_b2(y->qs, iqs + h + 0), sum0);
+            sum1 = ggml_cuda_dp4a(qs[1], get_int_b2(y->qs, iqs + h + 1), sum1);
+            sum0 = ggml_cuda_dp4a(qs[2], get_int_b2(y->qs, iqs + h + 2), sum0);
+            sum1 = ggml_cuda_dp4a(qs[3], get_int_b2(y->qs, iqs + h + 3), sum1);
+        }
+    } else
+#endif
     if constexpr (bits == 6 && (vdr == 4 || vdr == 8)) {
         const uint32_t books = znq6_load_books_cuda<group, selector_bits>(block);
 #pragma unroll
@@ -1637,6 +1650,22 @@ static __device__ __forceinline__ void vec_dot_znq_q8_1_multi(
     constexpr bool reuse_book = vdr > 1 && !(ncols >= 8 && book_bytes_per_quad >= 16);
     int sum0[ncols] = {0};
     int sum1[ncols] = {0};
+#if defined(GGML_USE_HIP)
+    if constexpr (bits == 5 && group == 16 && (vdr == 4 || vdr == 8)) {
+#pragma unroll
+        for (int h = 0; h < vdr; h += 4) {
+            int qs[4];
+            znq5_decode_4quads_g16_cuda<group, selector_bits>(block, iqs + h, qs);
+#pragma unroll
+            for (int j = 0; j < ncols; ++j) {
+                sum0[j] = ggml_cuda_dp4a(qs[0], get_int_b2(y[j*stride_col_y].qs, iqs + h + 0), sum0[j]);
+                sum1[j] = ggml_cuda_dp4a(qs[1], get_int_b2(y[j*stride_col_y].qs, iqs + h + 1), sum1[j]);
+                sum0[j] = ggml_cuda_dp4a(qs[2], get_int_b2(y[j*stride_col_y].qs, iqs + h + 2), sum0[j]);
+                sum1[j] = ggml_cuda_dp4a(qs[3], get_int_b2(y[j*stride_col_y].qs, iqs + h + 3), sum1[j]);
+            }
+        }
+    } else
+#endif
     if constexpr (bits == 6 && (vdr == 4 || vdr == 8)) {
         const uint32_t books = znq6_load_books_cuda<group, selector_bits>(block);
 #pragma unroll

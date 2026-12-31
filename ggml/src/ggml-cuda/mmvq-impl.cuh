@@ -1274,7 +1274,11 @@ static __global__ void mul_mat_vec_q(
 // No shared memory reduction needed since each warp works alone.
 // This kernel has few compiled configurations, so the type of dst is a template parameter.
 template <ggml_type type, int c_rows_per_block, bool has_fusion, ggml_type type_dst>
+#if defined(GGML_USE_HIP) && defined(RDNA2)
+__launch_bounds__(ggml_cuda_get_physical_warp_size(), 1)
+#else
 __launch_bounds__(get_mmvq_mmid_max_batch_for_device<type>()*ggml_cuda_get_physical_warp_size(), 1)
+#endif
 static __global__ void mul_mat_vec_q_moe(
         const void * vx_ptr, const void * vy_ptr, const int32_t * ids_ptr, const ggml_cuda_mm_fusion_args_device fusion,
         ggml_cuda_float_type_t<type_dst> * dst_ptr,
@@ -1330,7 +1334,11 @@ static __global__ void mul_mat_vec_q_moe(
         }
     }
 
+#if defined(GGML_USE_HIP) && defined(RDNA2)
+    const uint32_t token_idx   = blockIdx.z;
+#else
     const uint32_t token_idx   = threadIdx.y;
+#endif
     const int      row0        = c_rows_per_block*blockIdx.x;
     const int      blocks_per_row_x = ncols_x / qk;
     constexpr int  blocks_per_iter  = vdr * warp_size / qi;
@@ -1500,8 +1508,12 @@ static void mul_mat_vec_q_moe_launch(
 
     constexpr int rows_per_block = 2; // 2 gives best perf based on tuning
     const int64_t nblocks_rows = (nrows_x + rows_per_block - 1) / rows_per_block;
-    const dim3 block_nums(nblocks_rows, nchannels_dst + (fusion.shared_up != nullptr));
-    const dim3 block_dims(warp_size, ncols_dst);
+    const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+    // On RDNA2, map tokens to gridDim.z so each 32-thread wave retires immediately on padded id==-1
+    // routes and unrelated expert rows do not share a 256-thread workgroup.
+    const bool split_tokens_z = GGML_CUDA_CC_IS_RDNA2(cc);
+    const dim3 block_nums(nblocks_rows, nchannels_dst + (fusion.shared_up != nullptr), split_tokens_z ? ncols_dst : 1);
+    const dim3 block_dims(warp_size, split_tokens_z ? 1 : ncols_dst);
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, 0, stream);
 
     const bool has_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr ||

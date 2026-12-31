@@ -375,6 +375,45 @@ static __device__ __forceinline__ void znq6_decode_4quads_cuda(
     out[3] = znq6_pack4_codes_cuda<group, selector_bits>(c3, znq6_select_book_cuda<group, selector_bits>(books, q0 + 3), table_lds);
 }
 
+#if defined(GGML_USE_HIP)
+// Decode four consecutive 5-bit quads (one 16-weight group) sharing a single 32-byte codebook.
+template <int group, int selector_bits>
+static __device__ __forceinline__ void znq5_decode_4quads_g16_cuda(
+        const uint8_t * block, int q0, int (&out)[4]) {
+    static_assert(group == 16, "znq5_decode_4quads_g16_cuda requires group == 16");
+    const uint8_t * src = block + znq_header_cuda<5, group, selector_bits>() + (5 * q0) / 2;
+    uint32_t w0, w1;
+    uint16_t w2;
+    memcpy(&w0, src + 0, sizeof(w0));
+    memcpy(&w1, src + 4, sizeof(w1));
+    memcpy(&w2, src + 8, sizeof(w2));
+    const uint32_t codes[4] = {
+        w0 & 0x000fffffu,
+        ((w0 >> 20) | (w1 << 12)) & 0x000fffffu,
+        (w1 >> 8) & 0x000fffffu,
+        (w1 >> 28) | (uint32_t(w2) << 4),
+    };
+    const int book = znq_book_cuda<group, selector_bits>(block, 4 * q0);
+    const uint32_t * table = (const uint32_t *) (znq_values_cuda<5, group, selector_bits>() + 32 * book);
+    const uint32_t t0 = table[0], t1 = table[1], t2 = table[2], t3 = table[3];
+    const uint32_t t4 = table[4], t5 = table[5], t6 = table[6], t7 = table[7];
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        uint32_t indices = (codes[k] & 0x000003ffu) | ((codes[k] & 0x000ffc00u) << 6);
+        indices = (indices & 0x001f001fu) | ((indices & 0x03e003e0u) << 3);
+        const uint32_t lo_idx = indices & 0x07070707u;
+        const uint32_t select = 0x03020100u | ((indices & 0x08080808u) >> 1);
+        const uint32_t lo0 = ggml_hip_perm(t1, t0, lo_idx);
+        const uint32_t lo1 = ggml_hip_perm(t3, t2, lo_idx);
+        const uint32_t hi0 = ggml_hip_perm(t5, t4, lo_idx);
+        const uint32_t hi1 = ggml_hip_perm(t7, t6, lo_idx);
+        const uint32_t lo = ggml_hip_perm(lo1, lo0, select);
+        const uint32_t hi = ggml_hip_perm(hi1, hi0, select);
+        out[k] = int(ggml_hip_perm(hi, lo, 0x03020100u | ((indices & 0x10101010u) >> 2)));
+    }
+}
+#endif // defined(GGML_USE_HIP)
+
 template <int mask>
 static __device__ __forceinline__ uint32_t znq_shfl_xor_u32(uint32_t val) {
 #if defined(GGML_USE_HIP) && defined(RDNA)
