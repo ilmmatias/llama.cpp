@@ -409,7 +409,7 @@ static bool tensor_allows_quantization(const llama_model_quantize_params * param
     }
 
     // kimi-k31: the indexer picks the top-k cells, so keep its projections accurate
-    if (arch == LLM_ARCH_KIMI_K31) {
+    if (arch == LLM_ARCH_KIMI_K31 || arch == LLM_ARCH_NEMOCHONK) {
         quantize &= name.find("indexer.attn_q_b") == std::string::npos;
         quantize &= name.find("indexer.attn_k")   == std::string::npos;
         quantize &= name.find("indexer.proj")     == std::string::npos;
