@@ -1797,9 +1797,9 @@ static void ggml_compute_forward_mul_mat_id_one_chunk(
             for (int64_t ir1 = iir1; ir1 < iir1 + blck_1 && ir1 < ir1_end;) {
                 const int64_t rem = MIN(iir1 + blck_1, ir1_end) - ir1;
                 if (try_znq_batch && rem >= 2) {
-                    const int ncols = (int) MIN(rem, 4);
-                    const void * vy_ptrs[4];
-                    float * dst_ptrs[4];
+                    const int ncols = (int) MIN(rem, 8);
+                    const void * vy_ptrs[8];
+                    float * dst_ptrs[8];
                     for (int c = 0; c < ncols; ++c) {
                         const int64_t _i12 = ir1 + c;
                         struct mmid_row_mapping rm = direct_rows ? direct_rows[_i12 - ir1_start] : MMID_MATRIX_ROW(cur_a, _i12);
@@ -1812,7 +1812,7 @@ static void ggml_compute_forward_mul_mat_id_one_chunk(
                             : (i11*nb11 + i12*nb12));
                         dst_ptrs[c] = (float *) ((char *) dst->data + (id*nb1 + i12*nb2));
                     }
-                    float res[4];
+                    float res[8];
                     if (ggml_vec_dot_znq_q8_0_ptrs(type, ne00, res, src0_cur + iir0*nb01, vy_ptrs, ncols)) {
                         for (int c = 0; c < ncols; ++c) {
                             dst_ptrs[c][iir0] = res[c];

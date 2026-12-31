@@ -64,11 +64,48 @@ static __global__ void pad_f32(const float * src, size_t s00, size_t s01, size_t
 }
 
 
+static __global__ void pad_f32_vec4(const float4 * __restrict__ src, size_t s01_4, size_t s02_4, size_t s03_4,
+                                   float4 * __restrict__ dst,
+                                   const int rp0_4, const int lp1, const int rp1, const int lp2, const int rp2, const int lp3, const int rp3,
+                                   const int ne0_4, const int ne1, const int ne2, const int ne3) {
+    const int i0 = threadIdx.x + blockIdx.x * blockDim.x;
+    if (i0 >= ne0_4) {
+        return;
+    }
+    const bool in0 = (i0 < ne0_4 - rp0_4);
+    const float4 z = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    for (int i1 = blockIdx.y; i1 < ne1; i1 += gridDim.y) {
+        const bool in1 = in0 && (i1 >= lp1 && i1 < ne1 - rp1);
+        for (int i23 = blockIdx.z; i23 < ne2 * ne3; i23 += gridDim.z) {
+            const int i2 = i23 % ne2;
+            const int i3 = i23 / ne2;
+            const int64_t dst_idx = (int64_t(i3) * ne2 + i2) * ne1 * ne0_4 + int64_t(i1) * ne0_4 + i0;
+            if (in1 && (i2 >= lp2 && i2 < ne2 - rp2) && (i3 >= lp3 && i3 < ne3 - rp3)) {
+                const int64_t src_idx = int64_t(i3 - lp3) * s03_4 + int64_t(i2 - lp2) * s02_4 + int64_t(i1 - lp1) * s01_4 + i0;
+                dst[dst_idx] = src[src_idx];
+            } else {
+                dst[dst_idx] = z;
+            }
+        }
+    }
+}
+
 static void pad_f32_cuda(const float * src, size_t s00, size_t s01, size_t s02, size_t s03, float * dst,
     const int lp0, const int rp0, const int lp1, const int rp1,
     const int lp2, const int rp2, const int lp3, const int rp3,
     const int ne0, const int ne1, const int ne2, const int ne3,
     const bool circular, cudaStream_t stream) {
+    if (!circular && s00 == 1 && lp0 == 0 && (rp0 & 3) == 0 &&
+        (ne0 & 3) == 0 && (s01 & 3) == 0 && (s02 & 3) == 0 && (s03 & 3) == 0 &&
+        (((uintptr_t) src | (uintptr_t) dst) & 15) == 0) {
+        const int ne0_4 = ne0 / 4;
+        const int num_blocks = (ne0_4 + CUDA_PAD_BLOCK_SIZE - 1) / CUDA_PAD_BLOCK_SIZE;
+        dim3 gridDim(num_blocks, std::min(ne1, 65535), std::min(ne2 * ne3, 65535));
+        pad_f32_vec4<<<gridDim, CUDA_PAD_BLOCK_SIZE, 0, stream>>>(
+            (const float4 *) src, s01 / 4, s02 / 4, s03 / 4, (float4 *) dst,
+            rp0 / 4, lp1, rp1, lp2, rp2, lp3, rp3, ne0_4, ne1, ne2, ne3);
+        return;
+    }
     int  num_blocks = (ne0 + CUDA_PAD_BLOCK_SIZE - 1) / CUDA_PAD_BLOCK_SIZE;
     dim3 gridDim(num_blocks, std::min(ne1, 65535), std::min(ne2 * ne3, 65535));
     pad_f32<<<gridDim, CUDA_PAD_BLOCK_SIZE, 0, stream>>>(src, s00, s01, s02, s03, dst,

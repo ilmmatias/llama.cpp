@@ -411,8 +411,9 @@ static void concat_cuda(const ggml_tensor * src0, const ggml_tensor * src1, ggml
         const bool src1_vec4 = src1->nb[0] == sizeof(T) && ((uintptr_t) src1->data & 15) == 0 &&
                                (src1->nb[1] & 15) == 0 && (src1->nb[2] & 15) == 0 && (src1->nb[3] & 15) == 0;
         const int64_t n_vec4 = (dst->ne[0] + V - 1) / V;
-        const dim3 grid_dim((n_vec4 + CUDA_CONCAT_BLOCK_SIZE - 1) / CUDA_CONCAT_BLOCK_SIZE, dst->ne[1], dst->ne[2] * dst->ne[3]);
-        concat_dim1_fast<T><<<grid_dim, CUDA_CONCAT_BLOCK_SIZE, 0, stream>>>(
+        const int block_size = n_vec4 <= 64 ? 64 : (n_vec4 <= 128 ? 128 : CUDA_CONCAT_BLOCK_SIZE);
+        const dim3 grid_dim((n_vec4 + block_size - 1) / block_size, dst->ne[1], dst->ne[2] * dst->ne[3]);
+        concat_dim1_fast<T><<<grid_dim, block_size, 0, stream>>>(
             (const char *) src0->data, (const char *) src1->data, (char *) dst->data,
             src0->ne[0], src0->ne[1], src0->ne[2], src0->ne[3],
             src0->nb[0], src0->nb[1], src0->nb[2], src0->nb[3],

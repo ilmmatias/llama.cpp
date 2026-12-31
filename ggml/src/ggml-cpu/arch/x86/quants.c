@@ -4164,7 +4164,7 @@ ZNQ_X86_INLINE void ggml_vec_dot_znq_q8_0_avx512_core(int n, float * GGML_RESTRI
     const __m512i table1 = !group_tables && table_size > 64 ? _mm512_loadu_si512(values + 64) : _mm512_setzero_si512();
     const __m512i table2 = !group_tables && table_size > 128 ? _mm512_loadu_si512(values + 128) : _mm512_setzero_si512();
     const __m512i table3 = !group_tables && table_size > 128 ? _mm512_loadu_si512(values + 192) : _mm512_setzero_si512();
-    __m512 accum[4];
+    __m512 accum[8];
     for (int col = 0; col < ncols; ++col) {
         accum[col] = _mm512_setzero_ps();
     }
@@ -4176,7 +4176,7 @@ ZNQ_X86_INLINE void ggml_vec_dot_znq_q8_0_avx512_core(int n, float * GGML_RESTRI
                 (book_bytes > 3 ? (uint32_t) xb[4] << 24 : 0);
         // Only the packed payload is readable, including in the last block.
         const __m512i packed = _mm512_maskz_loadu_epi8((UINT64_C(1) << (4 * bits)) - 1, xb + 1 + book_bytes);
-        __m512i products[4];
+        __m512i products[8];
         for (int col = 0; col < ncols; ++col) {
             products[col] = _mm512_setzero_si512();
         }
@@ -4249,7 +4249,7 @@ ZNQ_X86_INLINE void ggml_vec_dot_znq7_s_q8_0_avx512_core(int n, float * GGML_RES
     const __m512i table5 = _mm512_loadu_si512(kvalues_znq7_s + 320);
     const __m512i table6 = _mm512_loadu_si512(kvalues_znq7_s + 384);
     const __m512i table7 = _mm512_loadu_si512(kvalues_znq7_s + 448);
-    __m512 accum[4];
+    __m512 accum[8];
     for (int col = 0; col < ncols; ++col) {
         accum[col] = _mm512_setzero_ps();
     }
@@ -4257,7 +4257,7 @@ ZNQ_X86_INLINE void ggml_vec_dot_znq7_s_q8_0_avx512_core(int n, float * GGML_RES
     for (int ib = 0; ib < n / QK_ZNQ; ++ib) {
         const uint32_t books = x[ib].books[0] | (uint32_t) x[ib].books[1] << 8 | (uint32_t) x[ib].books[2] << 16;
         const __m512i packed = _mm512_maskz_loadu_epi8(0xffffff, x[ib].qs);
-        __m512i products[4];
+        __m512i products[8];
         for (int col = 0; col < ncols; ++col) {
             products[col] = _mm512_setzero_si512();
         }
@@ -4476,10 +4476,10 @@ bool ggml_vec_dot_znq_q8_0_4(enum ggml_type type, int n, float * GGML_RESTRICT s
 bool ggml_vec_dot_znq_q8_0_ptrs(enum ggml_type type, int n, float * GGML_RESTRICT s,
         const void * GGML_RESTRICT vx, const void * const * vy_ptrs, int ncols) {
 #if defined(__AVX512VBMI__) && defined(__AVX512BW__)
-    if (ncols < 2 || ncols > 4) {
+    if (ncols < 2 || ncols > 8) {
         return false;
     }
-    const block_q8_0 * y[4];
+    const block_q8_0 * y[8];
     for (int c = 0; c < ncols; ++c) {
         y[c] = (const block_q8_0 *) vy_ptrs[c];
     }
@@ -4488,7 +4488,11 @@ bool ggml_vec_dot_znq_q8_0_ptrs(enum ggml_type type, int n, float * GGML_RESTRIC
             switch (ncols) { \
                 case 2: ggml_vec_dot_znq_q8_0_avx512_core(n, s, sizeof(float), vx, y, 2, bits, group, selector_bits, kvalues_##name); break; \
                 case 3: ggml_vec_dot_znq_q8_0_avx512_core(n, s, sizeof(float), vx, y, 3, bits, group, selector_bits, kvalues_##name); break; \
-                default: ggml_vec_dot_znq_q8_0_avx512_core(n, s, sizeof(float), vx, y, 4, bits, group, selector_bits, kvalues_##name); break; \
+                case 4: ggml_vec_dot_znq_q8_0_avx512_core(n, s, sizeof(float), vx, y, 4, bits, group, selector_bits, kvalues_##name); break; \
+                case 5: ggml_vec_dot_znq_q8_0_avx512_core(n, s, sizeof(float), vx, y, 5, bits, group, selector_bits, kvalues_##name); break; \
+                case 6: ggml_vec_dot_znq_q8_0_avx512_core(n, s, sizeof(float), vx, y, 6, bits, group, selector_bits, kvalues_##name); break; \
+                case 7: ggml_vec_dot_znq_q8_0_avx512_core(n, s, sizeof(float), vx, y, 7, bits, group, selector_bits, kvalues_##name); break; \
+                default: ggml_vec_dot_znq_q8_0_avx512_core(n, s, sizeof(float), vx, y, 8, bits, group, selector_bits, kvalues_##name); break; \
             } \
             return true;
     switch (type) {
@@ -4517,7 +4521,11 @@ bool ggml_vec_dot_znq_q8_0_ptrs(enum ggml_type type, int n, float * GGML_RESTRIC
             switch (ncols) {
                 case 2: ggml_vec_dot_znq7_s_q8_0_avx512_core(n, s, sizeof(float), vx, y, 2); break;
                 case 3: ggml_vec_dot_znq7_s_q8_0_avx512_core(n, s, sizeof(float), vx, y, 3); break;
-                default: ggml_vec_dot_znq7_s_q8_0_avx512_core(n, s, sizeof(float), vx, y, 4); break;
+                case 4: ggml_vec_dot_znq7_s_q8_0_avx512_core(n, s, sizeof(float), vx, y, 4); break;
+                case 5: ggml_vec_dot_znq7_s_q8_0_avx512_core(n, s, sizeof(float), vx, y, 5); break;
+                case 6: ggml_vec_dot_znq7_s_q8_0_avx512_core(n, s, sizeof(float), vx, y, 6); break;
+                case 7: ggml_vec_dot_znq7_s_q8_0_avx512_core(n, s, sizeof(float), vx, y, 7); break;
+                default: ggml_vec_dot_znq7_s_q8_0_avx512_core(n, s, sizeof(float), vx, y, 8); break;
             }
             return true;
         GGML_ZNQ_PTRS_DOT_CASE(ZNQ7_M,  znq7_m,  7, 16, 4)

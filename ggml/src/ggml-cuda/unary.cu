@@ -341,8 +341,40 @@ static __global__ void unary_gated_op_kernel(const T * x, const T * g, T * dst, 
     dst[i] = ggml_cuda_cast<T>(op(ggml_cuda_cast<float>(x[j0])) * ggml_cuda_cast<float>(g[j1]));
 }
 
+template <float (*op)(float)>
+static __global__ void unary_gated_op_f32_vec4(
+        const float4 * __restrict__ x, const float4 * __restrict__ g, float4 * __restrict__ dst,
+        const int64_t n4, const int64_t o0_4, const int64_t o1_4, const int64_t nrows) {
+    const int64_t i0 = int64_t(blockDim.x) * blockIdx.x + threadIdx.x;
+    if (i0 >= n4) {
+        return;
+    }
+    for (int64_t row = blockIdx.y; row < nrows; row += gridDim.y) {
+        const float4 xv = x[row * o0_4 + i0];
+        const float4 gv = g[row * o1_4 + i0];
+        dst[row * n4 + i0] = make_float4(
+            op(xv.x) * gv.x,
+            op(xv.y) * gv.y,
+            op(xv.z) * gv.z,
+            op(xv.w) * gv.w);
+    }
+}
+
 template <float (*op)(float), typename T>
 static void unary_gated_cuda(const T * x, const T * g, T * dst, const int64_t k, const int64_t n, const int64_t o0, const int64_t o1, cudaStream_t stream) {
+    if constexpr (std::is_same_v<T, float>) {
+        if (n > 0 && (n & 3) == 0 && (o0 & 3) == 0 && (o1 & 3) == 0 &&
+            (((uintptr_t) x | (uintptr_t) g | (uintptr_t) dst) & 15) == 0) {
+            const int64_t n4 = n / 4;
+            const int64_t nrows = k / n;
+            const dim3 grid_dim((unsigned) ((n4 + CUDA_GLU_BLOCK_SIZE - 1) / CUDA_GLU_BLOCK_SIZE),
+                                (unsigned) std::min<int64_t>(nrows, 65535));
+            const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid_dim, CUDA_GLU_BLOCK_SIZE, 0, stream);
+            ggml_cuda_kernel_launch(unary_gated_op_f32_vec4<op>, launch_params,
+                (const float4 *) x, (const float4 *) g, (float4 *) dst, n4, o0 / 4, o1 / 4, nrows);
+            return;
+        }
+    }
     const int64_t num_blocks = (k + CUDA_GLU_BLOCK_SIZE - 1) / CUDA_GLU_BLOCK_SIZE;
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params((dim3)num_blocks, CUDA_GLU_BLOCK_SIZE, 0, stream);
     ggml_cuda_kernel_launch(unary_gated_op_kernel<op, T>, launch_params, x, g, dst, k, n, o0, o1);

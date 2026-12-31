@@ -915,6 +915,69 @@ bool ggml_cuda_mul_mat_vec_q_glu_q8_1(
     }
 }
 
+#if defined(GGML_USE_HIP)
+thread_local const uint4 * g_mmvq_moe_groups = nullptr;
+
+static __global__ void mmvq_moe_build_groups(
+        const int32_t * __restrict__ ids,
+        uint4 * __restrict__ groups,
+        const int nchannels_dst,
+        const int ncols_dst,
+        const int ids_stride) {
+    constexpr int MAX_R = 256;
+    __shared__ int32_t s_ids[MAX_R];
+    __shared__ uint16_t s_route[MAX_R];
+    __shared__ uint32_t s_group_count;
+
+    const int tid = threadIdx.x;
+    const int total_r = nchannels_dst * ncols_dst;
+    if (tid == 0) {
+        s_group_count = 0;
+    }
+    if (tid < total_r) {
+        const int tok = tid / nchannels_dst;
+        const int ch = tid - tok * nchannels_dst;
+        s_ids[tid] = ids[ch + tok * ids_stride];
+        s_route[tid] = uint16_t(ch | (tok << 8));
+    }
+    __syncthreads();
+
+    if (tid < total_r) {
+        const int32_t id = s_ids[tid];
+        if (id < 0) {
+            const uint32_t slot = atomicAdd(&s_group_count, 1u);
+            groups[slot] = make_uint4(uint32_t(-1), 1u, uint32_t(s_route[tid]), 0u);
+        } else {
+            int rank = 0;
+            for (int j = 0; j < tid; ++j) {
+                rank += (s_ids[j] == id);
+            }
+            if ((rank & 3) == 0) {
+                uint16_t r[4] = { s_route[tid], 0, 0, 0 };
+                int cnt = 1;
+                for (int j = tid + 1; j < total_r && cnt < 4; ++j) {
+                    if (s_ids[j] == id) {
+                        r[cnt++] = s_route[j];
+                    }
+                }
+                const uint32_t slot = atomicAdd(&s_group_count, 1u);
+                groups[slot] = make_uint4(
+                    uint32_t(id),
+                    uint32_t(cnt),
+                    uint32_t(r[0]) | (uint32_t(r[1]) << 16),
+                    uint32_t(r[2]) | (uint32_t(r[3]) << 16));
+            }
+        }
+    }
+    __syncthreads();
+
+    const int ng = int(s_group_count);
+    for (int i = ng + tid; i < total_r; i += blockDim.x) {
+        groups[i] = make_uint4(0u, 0u, 0u, 0u);
+    }
+}
+#endif
+
 void ggml_cuda_mul_mat_vec_q(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
         const ggml_cuda_mm_fusion_args_host * fusion) {
@@ -1074,11 +1137,37 @@ void ggml_cuda_mul_mat_vec_q(
         return;
     }
 
+#if defined(GGML_USE_HIP)
+    ggml_cuda_pool_alloc<uint4> moe_groups_buf(ctx.pool());
+    const uint4 * prev_moe_groups = g_mmvq_moe_groups;
+    const int cc_cur = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+    const int min_cols_group = (src0->type == GGML_TYPE_MXFP4) ? 2 : 5;
+    if (GGML_CUDA_CC_IS_RDNA2(cc_cur) && ids && ncols_dst >= min_cols_group &&
+            nchannels_dst > 0 && nchannels_dst <= 256 && ncols_dst <= 256 &&
+            nchannels_dst * ncols_dst <= 256 &&
+            fusion_local.shared_up == nullptr &&
+            fusion_local.x_scale == nullptr &&
+            fusion_local.gate_scale == nullptr &&
+            (src0->type == GGML_TYPE_MXFP4 || znq_bits_cuda(src0->type) != 0)) {
+        const int total_r = int(nchannels_dst * ncols_dst);
+        moe_groups_buf.alloc(total_r);
+        mmvq_moe_build_groups<<<1, 256, 0, stream>>>(
+            ids_d, moe_groups_buf.get(), int(nchannels_dst), int(ncols_dst), int(ids_stride));
+        g_mmvq_moe_groups = moe_groups_buf.get();
+    } else {
+        g_mmvq_moe_groups = nullptr;
+    }
+#endif
+
     mul_mat_vec_q_switch_type(
         src0->data, src0->type, src1_q8_1_d, ids_d, fusion_local, dst_d, dst->type, ne00,
         ne01,              ncols_dst,     ne0, s01, stride_col_y,     stride_col_dst,
         ne02, nchannels_y, nchannels_dst, s02, stride_channel_y, stride_channel_dst,
         ne03,              ne3,           s03, s13,              s3,               ids_stride, stream);
+
+#if defined(GGML_USE_HIP)
+    g_mmvq_moe_groups = prev_moe_groups;
+#endif
 }
 
 void ggml_cuda_mul_mat_vec_q_pair(ggml_backend_cuda_context & ctx, ggml_tensor * dst0, ggml_tensor * dst1) {
