@@ -576,6 +576,24 @@ static __global__ void mul_mat_vec_glu(
     const int expert = ids ? ids[token*stride_ids + slot] : 0;
     const int channel = slot % channels_x;
     const int row_base = blockIdx.x*rows_per_block;
+    if (expert < 0) {
+        if constexpr (quantize) {
+            if (warp == 0 && lane < QK8_1) {
+                block_q8_1 & out = ((block_q8_1 *) dst)[int64_t(route)*(rows/QK8_1) + blockIdx.x];
+                out.qs[lane] = 0;
+                if (lane == 0) {
+                    out.ds = make_half2(0.0f, 0.0f);
+                }
+            }
+        } else if (warp == 0) {
+            for (int r = lane; r < rows_per_block; r += warp_size) {
+                if (row_base + r < rows) {
+                    ((float *) dst)[int64_t(route)*rows + row_base + r] = 0.0f;
+                }
+            }
+        }
+        return;
+    }
     const mmvq_glu_weights w = (warp & 1) ? up : gate;
     const float * xr = x ? x + token*stride_token_x + channel*stride_x : nullptr;
     const block_q8_1 * xqr = xq ? xq + token*stride_token_xq + channel*stride_xq : nullptr;

@@ -221,6 +221,45 @@ static int ggml_cuda_mmq_select_J(
     return J_best;
 }
 
+static __global__ void mmq_zero_skipped_single(
+        const int32_t * __restrict__ ids,
+        const int n_tokens, const int n_expert_used, const int si1,
+        float * __restrict__ dst, const int nrows, const int64_t s1, const int64_t s2) {
+    for (int it = blockIdx.x; it < n_tokens; it += gridDim.x) {
+        for (int iex = 0; iex < n_expert_used; ++iex) {
+            if (ids[it*si1 + iex] >= 0) {
+                continue;
+            }
+            float * r = dst + it*s2 + iex*s1;
+            for (int i = threadIdx.x; i < nrows; i += blockDim.x) {
+                r[i] = 0.0f;
+            }
+        }
+    }
+}
+
+static __global__ void mmq_zero_skipped_pair(
+        const int32_t * __restrict__ ids,
+        const int n_tokens, const int n_expert_used, const int si1,
+        float * __restrict__ dst0, const int nrows0, const int64_t s1_0, const int64_t s2_0,
+        float * __restrict__ dst1, const int nrows1, const int64_t s1_1, const int64_t s2_1) {
+    for (int it = blockIdx.x; it < n_tokens; it += gridDim.x) {
+        for (int iex = 0; iex < n_expert_used; ++iex) {
+            if (ids[it*si1 + iex] >= 0) {
+                continue;
+            }
+            float * r0 = dst0 + it*s2_0 + iex*s1_0;
+            for (int i = threadIdx.x; i < nrows0; i += blockDim.x) {
+                r0[i] = 0.0f;
+            }
+            float * r1 = dst1 + it*s2_1 + iex*s1_1;
+            for (int i = threadIdx.x; i < nrows1; i += blockDim.x) {
+                r1[i] = 0.0f;
+            }
+        }
+    }
+}
+
 void ggml_cuda_mul_mat_q_pair(ggml_backend_cuda_context & ctx, ggml_tensor * dst0, ggml_tensor * dst1) {
     GGML_ASSERT(dst0->src[1] == dst1->src[1]);
     GGML_ASSERT(dst0->src[2] == dst1->src[2]);
@@ -328,6 +367,13 @@ void ggml_cuda_mul_mat_q_pair(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     ggml_cuda_launch_mm_ids_helper((const int32_t *) ids->data, ids_src1.get(), ids_dst.get(), tile_spec.get(),
         src0->ne[2], n_tokens, n_expert_used, src1->ne[1], J, si1, sis1, /*write_inverse =*/ dedup_bcast,
         nullptr, 0, 0, 0, GGML_TYPE_F32, stream);
+    CUDA_CHECK(cudaGetLastError());
+
+    const int zero_blocks = (int) std::min<int64_t>(n_tokens, 64);
+    mmq_zero_skipped_pair<<<zero_blocks, 256, 0, stream>>>(
+        (const int32_t *) ids->data, n_tokens, n_expert_used, si1,
+        (float *) dsts[0]->data, src0s[0]->ne[1], dsts[0]->nb[1] / sizeof(float), dsts[0]->nb[2] / sizeof(float),
+        (float *) dsts[1]->data, src0s[1]->ne[1], dsts[1]->nb[1] / sizeof(float), dsts[1]->nb[2] / sizeof(float));
     CUDA_CHECK(cudaGetLastError());
 
     ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool(), nbytes_src1_q8_1);
@@ -581,8 +627,11 @@ static void ggml_cuda_mul_mat_q_impl(
         const int si1  = ids->nb[1] / ggml_element_size(ids);
         const int sis1 = nb12 / nb11;
 
+        // When fusing SwiGLU into MMQ, dst may alias gate/up in the compute buffer,
+        // so defer zeroing skipped (id < 0) dst rows until after reading gate/up.
         ggml_cuda_launch_mm_ids_helper((const int32_t *) ids->data, ids_src1.get(), ids_dst.get(), tile_spec.get(),
-            ne02, ne12, n_expert_used, ne11, J_best, si1, sis1, /*write_inverse =*/ dedup_bcast, dst_d, ne0, s1, s2, dst->type, stream);
+            ne02, ne12, n_expert_used, ne11, J_best, si1, sis1, /*write_inverse =*/ dedup_bcast,
+            swiglu ? nullptr : dst_d, swiglu ? 0 : ne0, swiglu ? 0 : s1, swiglu ? 0 : s2, dst->type, stream);
         CUDA_CHECK(cudaGetLastError());
     }
 
@@ -618,6 +667,12 @@ static void ggml_cuda_mul_mat_q_impl(
                 ne10, ne10_padded, ne11_flat, n_expert_used,
                 gate_act->nb[1] / sizeof(float), gate_act->nb[2] / sizeof(float),
                 up_act->nb[1] / sizeof(float), up_act->nb[2] / sizeof(float), stream);
+            CUDA_CHECK(cudaGetLastError());
+            const int si1 = ids->nb[1] / ggml_element_size(ids);
+            const int zero_blocks = (int) std::min<int64_t>(ne12, 64);
+            mmq_zero_skipped_single<<<zero_blocks, 256, 0, stream>>>(
+                (const int32_t *) ids->data, ne12, n_expert_used, si1,
+                (float *) dst_d, ne0, s1, s2);
         } else if (dedup_bcast) {
             quantize_scatter_mmq_q8_1_cuda(src1->data, src1->type, ids_src1.get(), src1_q8_1.get(), src0->type, ne10,
                                     /*stride_token=*/s12, ne10_padded, ne12, ne11_flat, n_expert_used, stream);
