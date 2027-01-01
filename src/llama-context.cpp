@@ -445,6 +445,12 @@ llama_context::llama_context(
         LLAMA_LOG_WARN("%s: %s needs a unified KV cache, the sequences share n_ctx\n", __func__, llm_arch_name(model.arch));
         cparams.kv_unified = true;
     }
+    // qwen4exp's QSA block cache maps one sequence per stream; unified multi-seq batches sharing positions
+    // collide in cur_blk_cells[pos] and overwrite each other's pooled indexer keys
+    if (model.arch == LLM_ARCH_QWEN4EXP && cparams.kv_unified && cparams.n_seq_max > 1) {
+        LLAMA_LOG_WARN("%s: %s needs a non-unified KV cache when n_seq_max > 1, disabling kv_unified\n", __func__, llm_arch_name(model.arch));
+        cparams.kv_unified = false;
+    }
 
     cparams.moe_cache_size      = params.moe_cache_size;
     cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;

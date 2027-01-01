@@ -3944,6 +3944,9 @@ struct ggml_cplan ggml_graph_plan(
                         if (node->src[5]) {
                             cur += sizeof(int32_t)*node->src[5]->ne[0]*n_tasks;
                         }
+                        if (node->src[8]) {
+                            cur += sizeof(int32_t)*node->src[8]->ne[0]*n_tasks;
+                        }
                     } break;
                 case GGML_OP_FLASH_ATTN_BACK:
                     {

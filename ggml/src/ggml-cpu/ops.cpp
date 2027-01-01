@@ -10038,7 +10038,7 @@ static void ggml_compute_forward_flash_attn_ext_f16(
     const int ith = params->ith;
     const int nth = params->nth;
 
-    if (dst->src[5] || dst->src[6]) {
+    if (dst->src[5] || dst->src[6] || dst->src[8] || dst->src[9]) {
         const int64_t rows = neq1 * neq2 * neq3;
         const int64_t per_thread = (rows + nth - 1) / nth;
         const int64_t first = std::min(rows, ith * per_thread);
